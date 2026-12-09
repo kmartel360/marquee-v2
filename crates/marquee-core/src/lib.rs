@@ -9,7 +9,9 @@ pub mod outbox;
 pub mod runtime;
 pub mod tags;
 
-pub use auth::{ALL_PERMISSIONS, ApiKeySummary, AuthPrincipal, AuthService, SetupRequest};
+pub use auth::{
+    ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,
+};
 pub use config_store::ConfigStore;
 pub use crypto::{SecretKey, SecretKeySource};
 pub use error::CoreError;

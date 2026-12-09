@@ -1,7 +1,8 @@
-use std::collections::HashMap;
-
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, sea_query::{Expr, Func},
+};
 use serde::Serialize;
 
 use marquee_db::{
@@ -53,13 +54,19 @@ impl TagService {
             .all(self.db.read().conn())
             .await?;
 
-        let lib_links = library_default_tags::Entity::find()
+        let grouped_counts: Vec<(i64, i64)> = library_default_tags::Entity::find()
+            .select_only()
+            .column(library_default_tags::Column::TagId)
+            .expr_as(Func::count(Expr::col(library_default_tags::Column::LibraryId)), "cnt")
+            .group_by(library_default_tags::Column::TagId)
+            .into_tuple()
             .all(self.db.read().conn())
             .await?;
-        let mut lib_counts: HashMap<i64, u64> = HashMap::new();
-        for link in lib_links {
-            *lib_counts.entry(link.tag_id).or_default() += 1;
-        }
+
+        let lib_counts: std::collections::HashMap<i64, u64> = grouped_counts
+            .into_iter()
+            .map(|(tid, cnt)| (tid, cnt.max(0) as u64))
+            .collect();
 
         Ok(rows
             .into_iter()
@@ -141,17 +148,18 @@ impl TagService {
             })
             .await?;
 
-        let list = self.list().await?;
-        Ok(list
-            .into_iter()
-            .find(|t| t.id == id)
-            .unwrap_or(TagSummary {
-                id,
-                name: updated.name,
-                libraries: 0,
-                total_usages: 0,
-                created_at: updated.created_at.with_timezone(&Utc),
-            }))
+        let libraries = library_default_tags::Entity::find()
+            .filter(library_default_tags::Column::TagId.eq(id.as_i64()))
+            .count(self.db.read().conn())
+            .await?;
+
+        Ok(TagSummary {
+            id,
+            name: updated.name,
+            libraries,
+            total_usages: libraries,
+            created_at: updated.created_at.with_timezone(&Utc),
+        })
     }
 
     pub async fn delete(&self, id: TagId) -> Result<(), CoreError> {

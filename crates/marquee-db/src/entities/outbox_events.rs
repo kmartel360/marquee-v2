@@ -12,6 +12,7 @@ pub struct Model {
     pub state: String,
     pub attempts: i32,
     pub next_attempt_at: DateTimeWithTimeZone,
+    pub leased_until: Option<DateTimeWithTimeZone>,
     pub last_error: Option<String>,
     pub created_at: DateTimeWithTimeZone,
 }

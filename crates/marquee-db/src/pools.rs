@@ -4,11 +4,12 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sea_orm::{
-    AccessMode, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
-    DatabaseTransaction, DatabaseBackend, DbErr, IsolationLevel, SqlxSqliteConnector, Statement,
-    TransactionTrait,
+    AccessMode, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, DbErr, IsolationLevel, SqliteTransactionMode, SqlxSqliteConnector,
+    Statement, TransactionOptions, TransactionTrait,
+    sqlx::ConnectOptions as SqlxConnectOptions,
     sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use serde::Serialize;
@@ -66,15 +67,22 @@ impl DbPools {
 
     /// Connect to SQLite or PostgreSQL, apply migrations, and seed built-in defaults.
     pub async fn connect_and_migrate(database_url: &str) -> Result<Self> {
-        let is_sqlite = database_url.starts_with("sqlite:");
+        let trimmed = database_url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_sqlite = lower.starts_with("sqlite:");
+        let is_postgres = lower.starts_with("postgres://") || lower.starts_with("postgresql://");
+
+        if !is_sqlite && !is_postgres {
+            bail!("Unsupported database URL scheme (expected sqlite: or postgres:// / postgresql://)");
+        }
 
         if is_sqlite {
-            let is_memory = database_url.contains(":memory:");
+            let is_memory = lower.contains(":memory:") || lower.contains("mode=memory");
             if !is_memory {
-                ensure_sqlite_parent_dir(database_url)?;
+                ensure_sqlite_parent_dir(trimmed)?;
             }
 
-            let writer_opts = SqliteConnectOptions::from_str(database_url)
+            let mut writer_opts = SqliteConnectOptions::from_str(trimmed)
                 .context("Invalid SQLite database URL")?
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
@@ -84,6 +92,7 @@ impl DbPools {
                 .pragma("cache_size", "-32000")
                 .pragma("temp_store", "MEMORY")
                 .pragma("mmap_size", "134217728");
+            writer_opts = SqlxConnectOptions::disable_statement_logging(writer_opts);
 
             let writer_pool = SqlitePoolOptions::new()
                 .max_connections(1)
@@ -103,7 +112,7 @@ impl DbPools {
                 writer.clone()
             } else {
                 // Connect the read-only pool AFTER migrations create the DB file & WAL mode.
-                let reader_opts = SqliteConnectOptions::from_str(database_url)
+                let mut reader_opts = SqliteConnectOptions::from_str(trimmed)
                     .context("Invalid SQLite reader URL")?
                     .read_only(true)
                     .foreign_keys(true)
@@ -111,6 +120,7 @@ impl DbPools {
                     .pragma("cache_size", "-32000")
                     .pragma("temp_store", "MEMORY")
                     .pragma("mmap_size", "134217728");
+                reader_opts = SqlxConnectOptions::disable_statement_logging(reader_opts);
 
                 let reader_pool = SqlitePoolOptions::new()
                     .max_connections(8)
@@ -135,9 +145,11 @@ impl DbPools {
             tracing::info!(engine = ?pools.engine, "database connected, migrated, and seeded");
             Ok(pools)
         } else {
-            let mut opts = ConnectOptions::new(database_url.to_string());
+            let mut opts = ConnectOptions::new(trimmed.to_string());
             opts.connect_timeout(Duration::from_secs(10))
                 .acquire_timeout(Duration::from_secs(10))
+                .idle_timeout(Duration::from_secs(300))
+                .max_lifetime(Duration::from_secs(1800))
                 .sqlx_logging(false)
                 .max_connections(20)
                 .min_connections(1);
@@ -167,13 +179,17 @@ impl DbPools {
     /// Begin a serialized write transaction.
     ///
     /// On SQLite this runs on the single-connection writer pool (`max_connections = 1`)
-    /// with `BEGIN IMMEDIATE` semantics (`AccessMode::ReadWrite`), preventing deferred
-    /// read-to-write lock upgrade `SQLITE_BUSY` errors.
+    /// with `BEGIN IMMEDIATE` semantics (`SqliteTransactionMode::Immediate`), preventing
+    /// deferred read-to-write lock upgrade `SQLITE_BUSY` errors.
     pub async fn begin_write(&self) -> Result<DatabaseTransaction, DbErr> {
         match self.engine {
             DbEngine::Sqlite => {
                 self.writer
-                    .begin_with_config(None, Some(AccessMode::ReadWrite))
+                    .begin_with_options(TransactionOptions {
+                        isolation_level: None,
+                        access_mode: None,
+                        sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    })
                     .await
             }
             DbEngine::Postgres => {
@@ -215,6 +231,39 @@ impl DbPools {
             .await
             .context("Database health check query failed")?;
         Ok(DbEngine::from_backend(backend))
+    }
+
+    /// Perform best-effort maintenance and WAL checkpointing without closing active pools.
+    pub async fn checkpoint(&self) {
+        if self.engine == DbEngine::Sqlite {
+            let backend = self.writer.get_database_backend();
+            if let Err(err) = self
+                .writer
+                .execute_raw(Statement::from_string(backend, "PRAGMA optimize;"))
+                .await
+            {
+                tracing::debug!(error = ?err, "sqlite PRAGMA optimize skipped on shutdown");
+            }
+            if let Err(err) = self
+                .writer
+                .execute_raw(Statement::from_string(
+                    backend,
+                    "PRAGMA wal_checkpoint(PASSIVE);",
+                ))
+                .await
+            {
+                tracing::debug!(error = ?err, "sqlite wal_checkpoint skipped on shutdown");
+            }
+        }
+    }
+
+    /// Perform best-effort maintenance/checkpointing and close pools on final process exit.
+    pub async fn close_gracefully(&self) {
+        self.checkpoint().await;
+        let _ = self.reader.clone().close().await;
+        if self.engine == DbEngine::Sqlite {
+            let _ = self.writer.clone().close().await;
+        }
     }
 }
 

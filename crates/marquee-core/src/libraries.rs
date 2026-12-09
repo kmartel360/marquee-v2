@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter,
+    QueryOrder, Set, Statement,
 };
 use serde::Serialize;
 
@@ -15,7 +17,48 @@ use marquee_domain::{
     ScanProfileMode, TagId,
 };
 
-use crate::error::{CoreError, is_unique_violation};
+use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
+
+const MAX_ROOT_FOLDERS_PER_LIBRARY: usize = 64;
+
+fn validate_root_folder_path(raw: &str, field: &str) -> Result<String, CoreError> {
+    let clean = raw.trim();
+    if clean.is_empty() || clean.len() > 512 {
+        return Err(CoreError::validation(
+            "Root folder path must be between 1 and 512 characters",
+            Some(field),
+        ));
+    }
+    if clean.contains('\0') {
+        return Err(CoreError::validation(
+            "Root folder path must not contain NUL bytes",
+            Some(field),
+        ));
+    }
+    if clean
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
+    {
+        return Err(CoreError::validation(
+            "Root folder path must not contain '..' traversal segments",
+            Some(field),
+        ));
+    }
+    let bytes = clean.as_bytes();
+    let is_windows_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let is_unc = clean.starts_with("\\\\");
+    let is_unix_abs = clean.starts_with('/') || Path::new(clean).components().next() == Some(Component::RootDir);
+    if !is_unix_abs && !is_windows_abs && !is_unc {
+        return Err(CoreError::validation(
+            "Root folder path must be an absolute path",
+            Some(field),
+        ));
+    }
+    Ok(clean.to_string())
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryTagRef {
@@ -125,12 +168,32 @@ impl LibraryService {
             ));
         }
 
+        if input.scan_quality_profile_mode == ScanProfileMode::Explicit
+            && input.scan_quality_profile_id.is_none()
+        {
+            return Err(CoreError::validation(
+                "scan_quality_profile_id is required when scan_quality_profile_mode is 'explicit'",
+                Some("scan_quality_profile_id"),
+            ));
+        }
+
+        if input.root_folders.len() > MAX_ROOT_FOLDERS_PER_LIBRARY {
+            return Err(CoreError::validation(
+                format!("Cannot specify more than {MAX_ROOT_FOLDERS_PER_LIBRARY} root folders"),
+                Some("root_folders"),
+            ));
+        }
+
         let mut clean_roots = Vec::new();
         let mut seen_roots = BTreeSet::new();
         for raw in input.root_folders {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen_roots.insert(trimmed.to_string()) {
-                clean_roots.push(trimmed.to_string());
+            if trimmed.is_empty() {
+                continue;
+            }
+            let validated = validate_root_folder_path(trimmed, "root_folders")?;
+            if seen_roots.insert(validated.clone()) {
+                clean_roots.push(validated);
             }
         }
         let tag_ids: Vec<i64> = input
@@ -182,6 +245,11 @@ impl LibraryService {
                     .map_err(|e| {
                         if is_unique_violation(&e) {
                             CoreError::Conflict(format!("Library '{name}' already exists"))
+                        } else if is_foreign_key_violation(&e) {
+                            CoreError::validation(
+                                "Referenced quality profile does not exist",
+                                Some("default_quality_profile_id"),
+                            )
                         } else {
                             CoreError::from(e)
                         }
@@ -296,6 +364,11 @@ impl LibraryService {
                     active.update(tx).await.map_err(|e| {
                         if is_unique_violation(&e) {
                             CoreError::Conflict("Library name already exists".to_string())
+                        } else if is_foreign_key_violation(&e) {
+                            CoreError::validation(
+                                "Referenced quality profile does not exist",
+                                Some("default_quality_profile_id"),
+                            )
                         } else {
                             CoreError::from(e)
                         }
@@ -346,6 +419,23 @@ impl LibraryService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    // Delete version_targets before deleting the library so cascading
+                    // root_folders deletion does not collide with fk_vt_root_folder (RESTRICT).
+                    let backend = tx.get_database_backend();
+                    let stmt = match backend {
+                        DatabaseBackend::Postgres => Statement::from_sql_and_values(
+                            backend,
+                            "DELETE FROM version_targets WHERE library_id = $1",
+                            [id.as_i64().into()],
+                        ),
+                        _ => Statement::from_sql_and_values(
+                            backend,
+                            "DELETE FROM version_targets WHERE library_id = ?",
+                            [id.as_i64().into()],
+                        ),
+                    };
+                    tx.execute_raw(stmt).await?;
+
                     let res = libraries::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
                     if res.rows_affected == 0 {
                         return Err(CoreError::NotFound(format!(
@@ -365,13 +455,7 @@ impl LibraryService {
         path: &str,
         is_default: bool,
     ) -> Result<RootFolderView, CoreError> {
-        let clean = path.trim().to_string();
-        if clean.is_empty() || clean.len() > 512 {
-            return Err(CoreError::validation(
-                "Root folder path must be between 1 and 512 characters",
-                Some("path"),
-            ));
-        }
+        let clean = validate_root_folder_path(path, "path")?;
 
         let now = Utc::now().fixed_offset();
         let inserted = self
@@ -438,7 +522,17 @@ impl LibraryService {
                 Box::pin(async move {
                     let res = root_folders::Entity::delete_by_id(root_folder_id.as_i64())
                         .exec(tx)
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            if is_foreign_key_violation(&e) {
+                                CoreError::Conflict(
+                                    "Cannot delete root folder that is still referenced by media targets"
+                                        .to_string(),
+                                )
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
                     if res.rows_affected == 0 {
                         return Err(CoreError::NotFound(format!(
                             "Root folder {} not found",

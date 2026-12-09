@@ -605,6 +605,13 @@ async fn create_quality_base_tables(manager: &SchemaManager<'_>) -> Result<(), D
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_qp_format_scores_cf",
+        QualityProfileFormatScores::Table,
+        vec![QualityProfileFormatScores::CustomFormatId.into_iden()],
+    )
+    .await?;
 
     // 16. profile_sync_sources
     manager
@@ -652,6 +659,14 @@ async fn create_quality_base_tables(manager: &SchemaManager<'_>) -> Result<(), D
                 .to_owned(),
         )
         .await?;
+    manager
+        .get_connection()
+        .execute_unprepared(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_delay_profiles_single_default \
+             ON delay_profiles (is_default) \
+             WHERE is_default = TRUE",
+        )
+        .await?;
 
     Ok(())
 }
@@ -695,6 +710,20 @@ async fn create_library_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr>
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_libraries_default_qp",
+        Libraries::Table,
+        vec![Libraries::DefaultQualityProfileId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_libraries_scan_qp",
+        Libraries::Table,
+        vec![Libraries::ScanQualityProfileId.into_iden()],
+    )
+    .await?;
 
     // 19. root_folders
     manager
@@ -724,6 +753,14 @@ async fn create_library_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr>
         vec![RootFolders::LibraryId.into_iden()],
     )
     .await?;
+    manager
+        .get_connection()
+        .execute_unprepared(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_root_folders_default_per_library \
+             ON root_folders (library_id) \
+             WHERE is_default = TRUE",
+        )
+        .await?;
 
     // 20. virtual_libraries
     manager
@@ -793,6 +830,27 @@ async fn create_catalog_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr>
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_collections_library",
+        Collections::Table,
+        vec![Collections::LibraryId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_collections_rf",
+        Collections::Table,
+        vec![Collections::RootFolderId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_collections_qp",
+        Collections::Table,
+        vec![Collections::QualityProfileId.into_iden()],
+    )
+    .await?;
 
     // 22. media_items
     manager
@@ -972,13 +1030,6 @@ async fn create_catalog_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr>
             MediaExternalIds::MediaItemId.into_iden(),
             MediaExternalIds::Provider.into_iden(),
         ],
-    )
-    .await?;
-    create_idx(
-        manager,
-        "idx_media_external_ids_item",
-        MediaExternalIds::Table,
-        vec![MediaExternalIds::MediaItemId.into_iden()],
     )
     .await?;
 
@@ -1615,6 +1666,13 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_indexers_dc",
+        Indexers::Table,
+        vec![Indexers::DownloadClientId.into_iden()],
+    )
+    .await?;
 
     // 44. release_profiles
     manager
@@ -1640,6 +1698,13 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_release_profiles_idx",
+        ReleaseProfiles::Table,
+        vec![ReleaseProfiles::IndexerId.into_iden()],
+    )
+    .await?;
 
     // 45-48. Tag joins for indexers, download_clients, delay_profiles, release_profiles
     create_tag_join_table(
@@ -1767,6 +1832,7 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
     .await?;
     create_idx(manager, "idx_td_target", TrackedDownloads::Table, vec![TrackedDownloads::VersionTargetId.into_iden()]).await?;
     create_idx(manager, "idx_td_item", TrackedDownloads::Table, vec![TrackedDownloads::MediaItemId.into_iden()]).await?;
+    create_idx(manager, "idx_td_indexer", TrackedDownloads::Table, vec![TrackedDownloads::IndexerId.into_iden()]).await?;
 
     // 50. tracked_download_episodes
     manager
@@ -1798,6 +1864,13 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_td_episodes_ep",
+        TrackedDownloadEpisodes::Table,
+        vec![TrackedDownloadEpisodes::EpisodeId.into_iden()],
+    )
+    .await?;
 
     // 51. active_download_claims
     manager
@@ -1900,6 +1973,27 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
         vec![PendingDelayedGrabs::VersionTargetId.into_iden()],
     )
     .await?;
+    create_idx(
+        manager,
+        "idx_pdg_media_item",
+        PendingDelayedGrabs::Table,
+        vec![PendingDelayedGrabs::MediaItemId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_pdg_delay_profile",
+        PendingDelayedGrabs::Table,
+        vec![PendingDelayedGrabs::DelayProfileId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_pdg_indexer",
+        PendingDelayedGrabs::Table,
+        vec![PendingDelayedGrabs::IndexerId.into_iden()],
+    )
+    .await?;
 
     // 53. pending_delayed_grab_episodes
     manager
@@ -1931,6 +2025,13 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_pdg_episodes_ep",
+        PendingDelayedGrabEpisodes::Table,
+        vec![PendingDelayedGrabEpisodes::EpisodeId.into_iden()],
+    )
+    .await?;
 
     // 54. download_blocklist
     manager
@@ -2040,6 +2141,27 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
         vec![ActivityHistory::EventType.into_iden(), ActivityHistory::CreatedAt.into_iden()],
     )
     .await?;
+    create_idx(
+        manager,
+        "idx_history_vt",
+        ActivityHistory::Table,
+        vec![ActivityHistory::VersionTargetId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_history_ep",
+        ActivityHistory::Table,
+        vec![ActivityHistory::EpisodeId.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_history_td",
+        ActivityHistory::Table,
+        vec![ActivityHistory::TrackedDownloadId.into_iden()],
+    )
+    .await?;
 
     Ok(())
 }
@@ -2121,6 +2243,7 @@ async fn create_integration_and_job_tables(manager: &SchemaManager<'_>) -> Resul
                 .col(ColumnDef::new(JobSchedules::LastStatus).string_len(16).null())
                 .col(ColumnDef::new(JobSchedules::LastMessage).text().null())
                 .col(ColumnDef::new(JobSchedules::LastDurationMs).big_integer().null())
+                .check(Expr::cust("interval_secs > 0"))
                 .to_owned(),
         )
         .await?;
@@ -2153,6 +2276,7 @@ async fn create_integration_and_job_tables(manager: &SchemaManager<'_>) -> Resul
                 .col(col_ts_null(Jobs::FinishedAt))
                 .check(Expr::cust("queue_class IN ('disk_io', 'external_api', 'fast')"))
                 .check(Expr::cust("state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')"))
+                .check(Expr::cust("max_attempts >= 1"))
                 .foreign_key(
                     ForeignKey::create()
                         .name("fk_jobs_created_by_user")
@@ -2186,6 +2310,34 @@ async fn create_integration_and_job_tables(manager: &SchemaManager<'_>) -> Resul
     )
     .await?;
     create_idx(manager, "idx_jobs_created_at", Jobs::Table, vec![Jobs::CreatedAt.into_iden()]).await?;
+    create_idx(
+        manager,
+        "idx_jobs_lease",
+        Jobs::Table,
+        vec![Jobs::State.into_iden(), Jobs::LeasedUntil.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_jobs_kind_created",
+        Jobs::Table,
+        vec![Jobs::Kind.into_iden(), Jobs::CreatedAt.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_jobs_state_created",
+        Jobs::Table,
+        vec![Jobs::State.into_iden(), Jobs::CreatedAt.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_jobs_created_by",
+        Jobs::Table,
+        vec![Jobs::CreatedByUserId.into_iden()],
+    )
+    .await?;
 
     // 60. outbox_events
     manager
@@ -2200,6 +2352,7 @@ async fn create_integration_and_job_tables(manager: &SchemaManager<'_>) -> Resul
                 .col(ColumnDef::new(OutboxEvents::State).string_len(16).not_null().default("pending"))
                 .col(ColumnDef::new(OutboxEvents::Attempts).integer().not_null().default(0))
                 .col(col_ts(OutboxEvents::NextAttemptAt))
+                .col(col_ts_null(OutboxEvents::LeasedUntil))
                 .col(ColumnDef::new(OutboxEvents::LastError).text().null())
                 .col(col_ts(OutboxEvents::CreatedAt))
                 .check(Expr::cust("state IN ('pending', 'processing', 'sent', 'dead')"))
@@ -2211,6 +2364,13 @@ async fn create_integration_and_job_tables(manager: &SchemaManager<'_>) -> Resul
         "idx_outbox_state_next",
         OutboxEvents::Table,
         vec![OutboxEvents::State.into_iden(), OutboxEvents::NextAttemptAt.into_iden()],
+    )
+    .await?;
+    create_idx(
+        manager,
+        "idx_outbox_lease",
+        OutboxEvents::Table,
+        vec![OutboxEvents::State.into_iden(), OutboxEvents::LeasedUntil.into_iden()],
     )
     .await?;
     create_idx(
@@ -3070,6 +3230,7 @@ enum OutboxEvents {
     State,
     Attempts,
     NextAttemptAt,
+    LeasedUntil,
     LastError,
     CreatedAt,
 }

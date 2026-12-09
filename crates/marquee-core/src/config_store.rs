@@ -6,6 +6,7 @@ use moka::future::Cache;
 use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, de::DeserializeOwned};
+use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::settings};
 
@@ -41,21 +42,36 @@ impl ConfigStore {
     }
 
     async fn load_entry(&self, key: &str) -> Result<Option<CachedSetting>, CoreError> {
-        if let Some(cached) = self.cache.get(key).await {
-            return Ok(cached);
+        let key_owned = key.to_string();
+        let db = self.db.clone();
+        self.cache
+            .try_get_with(key_owned.clone(), async move {
+                let row = settings::Entity::find_by_id(&key_owned)
+                    .one(db.read().conn())
+                    .await?;
+                Ok::<Option<CachedSetting>, CoreError>(row.map(|r| CachedSetting {
+                    schema_version: r.schema_version,
+                    value_text: r.value_text,
+                    encrypted: r.encrypted,
+                }))
+            })
+            .await
+            .map_err(|arc_err| CoreError::Internal(anyhow::anyhow!("{arc_err}")))
+    }
+
+    fn setting_aad(key: &str) -> Vec<u8> {
+        format!("setting:{key}").into_bytes()
+    }
+
+    fn decrypt_entry(&self, key: &str, ciphertext: &str) -> Result<SecretString, CoreError> {
+        let aad = Self::setting_aad(key);
+        if let Ok(sec) = self.secret_key.decrypt_with_aad(ciphertext, &aad) {
+            return Ok(sec);
         }
-
-        let row = settings::Entity::find_by_id(key)
-            .one(self.db.read().conn())
-            .await?;
-
-        let entry = row.map(|r| CachedSetting {
-            schema_version: r.schema_version,
-            value_text: r.value_text,
-            encrypted: r.encrypted,
-        });
-        self.cache.insert(key.to_string(), entry.clone()).await;
-        Ok(entry)
+        // Backward compatibility for legacy `v1:` settings encrypted without AAD.
+        self.secret_key
+            .decrypt_with_aad(ciphertext, b"")
+            .map_err(CoreError::from)
     }
 
     pub async fn get_raw(&self, key: &str) -> Result<Option<String>, CoreError> {
@@ -75,7 +91,7 @@ impl ConfigStore {
             return Ok(None);
         };
         if entry.encrypted {
-            let dec = self.secret_key.decrypt(&entry.value_text)?;
+            let dec = self.decrypt_entry(key, &entry.value_text)?;
             Ok(Some(dec))
         } else {
             Ok(Some(SecretString::from(entry.value_text)))
@@ -98,7 +114,10 @@ impl ConfigStore {
         secret: &SecretString,
         schema_version: i32,
     ) -> Result<(), CoreError> {
-        let encrypted = self.secret_key.encrypt(secret.expose_secret())?;
+        let aad = Self::setting_aad(key);
+        let encrypted = self
+            .secret_key
+            .encrypt_with_aad(secret.expose_secret(), &aad)?;
         self.upsert(key, encrypted, true, schema_version).await
     }
 
@@ -109,17 +128,18 @@ impl ConfigStore {
         let Some(entry) = self.load_entry(key).await? else {
             return Ok(None);
         };
-        let raw = if entry.encrypted {
-            self.secret_key
-                .decrypt(&entry.value_text)?
-                .expose_secret()
-                .to_string()
+        if entry.encrypted {
+            let dec = self.decrypt_entry(key, &entry.value_text)?;
+            let parsed: T = serde_json::from_str(dec.expose_secret()).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("invalid JSON setting '{key}': {e}"))
+            })?;
+            Ok(Some((entry.schema_version, parsed)))
         } else {
-            entry.value_text
-        };
-        let parsed: T = serde_json::from_str(&raw)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("invalid JSON setting '{key}': {e}")))?;
-        Ok(Some((entry.schema_version, parsed)))
+            let parsed: T = serde_json::from_str(&entry.value_text).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("invalid JSON setting '{key}': {e}"))
+            })?;
+            Ok(Some((entry.schema_version, parsed)))
+        }
     }
 
     pub async fn set_json<T: Serialize>(
@@ -128,9 +148,32 @@ impl ConfigStore {
         value: &T,
         schema_version: i32,
     ) -> Result<(), CoreError> {
-        let raw = serde_json::to_string(value)
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("failed serializing setting '{key}': {e}")))?;
+        if let Some(existing) = self.load_entry(key).await?
+            && existing.encrypted
+        {
+            return Err(CoreError::validation(
+                format!("Setting '{key}' is encrypted; use set_secret_json instead of set_json"),
+                Some("key"),
+            ));
+        }
+        let raw = serde_json::to_string(value).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("failed serializing setting '{key}': {e}"))
+        })?;
         self.upsert(key, raw, false, schema_version).await
+    }
+
+    pub async fn set_secret_json<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        let raw = Zeroizing::new(serde_json::to_string(value).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("failed serializing setting '{key}': {e}"))
+        })?);
+        let aad = Self::setting_aad(key);
+        let encrypted = self.secret_key.encrypt_with_aad(&raw, &aad)?;
+        self.upsert(key, encrypted, true, schema_version).await
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), CoreError> {
@@ -157,11 +200,6 @@ impl ConfigStore {
     ) -> Result<(), CoreError> {
         let key_owned = key.to_string();
         let now = Utc::now().fixed_offset();
-        let entry = CachedSetting {
-            schema_version,
-            value_text: value_text.clone(),
-            encrypted,
-        };
 
         self.db
             .write_tx(|tx| {
@@ -193,7 +231,7 @@ impl ConfigStore {
             })
             .await?;
 
-        self.cache.insert(key.to_string(), Some(entry)).await;
+        self.cache.invalidate(key).await;
         Ok(())
     }
 }

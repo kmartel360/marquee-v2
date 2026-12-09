@@ -64,7 +64,23 @@ pub fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
     }
     let msg = err.to_string();
     msg.contains("UNIQUE constraint failed")
+        || msg.contains("PRIMARY KEY constraint failed")
         || msg.contains("duplicate key value violates unique constraint")
         || msg.contains("2067")
+        || msg.contains("1555")
         || msg.contains("23505")
+}
+
+/// Returns `true` when a `sea_orm::DbErr` represents a SQLite or PostgreSQL foreign-key violation.
+pub fn is_foreign_key_violation(err: &sea_orm::DbErr) -> bool {
+    if let Some(sql_err) = err.sql_err()
+        && matches!(sql_err, sea_orm::SqlErr::ForeignKeyConstraintViolation(_))
+    {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("FOREIGN KEY constraint failed")
+        || msg.contains("violates foreign key constraint")
+        || msg.contains("787")
+        || msg.contains("23503")
 }

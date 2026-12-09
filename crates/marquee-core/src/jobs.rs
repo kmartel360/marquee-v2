@@ -1,12 +1,13 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    sea_query::{Expr, LockBehavior, LockType},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use crate::runtime::AppRuntime;
 
 const LEASE_DURATION_SECS: i64 = 60;
 const LEASE_RENEW_INTERVAL_SECS: u64 = 20;
+const PROGRESS_MIN_INTERVAL: StdDuration = StdDuration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct EnqueueJobRequest {
@@ -84,6 +86,7 @@ pub struct JobContext {
     pub payload: Value,
     pub cancel: CancellationToken,
     pub runtime: Arc<AppRuntime>,
+    last_progress_emit: Arc<Mutex<Option<Instant>>>,
 }
 
 impl JobContext {
@@ -93,6 +96,27 @@ impl JobContext {
         total: i32,
         message: Option<String>,
     ) -> Result<(), CoreError> {
+        let is_final = total > 0 && current >= total;
+        let should_emit = if is_final {
+            true
+        } else {
+            let mut guard = self
+                .last_progress_emit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            match *guard {
+                Some(prev) if now.duration_since(prev) < PROGRESS_MIN_INTERVAL => false,
+                _ => {
+                    *guard = Some(now);
+                    true
+                }
+            }
+        };
+        if !should_emit {
+            return Ok(());
+        }
+
         let msg_clone = message.clone();
         self.runtime
             .db
@@ -100,13 +124,14 @@ impl JobContext {
                 let msg = msg_clone.clone();
                 let job_id = self.job_id.as_i64();
                 Box::pin(async move {
-                    if let Some(row) = jobs::Entity::find_by_id(job_id).one(tx).await? {
-                        let mut active: jobs::ActiveModel = row.into();
-                        active.progress_current = Set(current);
-                        active.progress_total = Set(total);
-                        active.progress_message = Set(msg);
-                        active.update(tx).await?;
-                    }
+                    jobs::Entity::update_many()
+                        .col_expr(jobs::Column::ProgressCurrent, Expr::value(current))
+                        .col_expr(jobs::Column::ProgressTotal, Expr::value(total))
+                        .col_expr(jobs::Column::ProgressMessage, Expr::value(msg))
+                        .filter(jobs::Column::Id.eq(job_id))
+                        .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                        .exec(tx)
+                        .await?;
                     Ok::<(), CoreError>(())
                 })
             })
@@ -134,6 +159,7 @@ pub struct JobEngine {
     events: EventBus,
     notify: Arc<Notify>,
     active_cancellations: Arc<RwLock<HashMap<JobId, CancellationToken>>>,
+    pending_cancellations: Arc<RwLock<HashSet<JobId>>>,
     handlers: Arc<RwLock<HashMap<String, Arc<dyn JobHandler>>>>,
 }
 
@@ -144,6 +170,7 @@ impl JobEngine {
             events,
             notify: Arc::new(Notify::new()),
             active_cancellations: Arc::new(RwLock::new(HashMap::new())),
+            pending_cancellations: Arc::new(RwLock::new(HashSet::new())),
             handlers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -169,60 +196,70 @@ impl JobEngine {
             Deduplicated(jobs::Model),
         }
 
-        let outcome = self
-            .db
-            .write_tx(|tx| {
-                let kind = req.kind.clone();
-                let dedup = dedup_key.clone();
-                let payload_json = payload_json.clone();
-                let created_by = req.created_by_user_id.map(|u| u.to_string());
-                Box::pin(async move {
-                    let insert_res = jobs::ActiveModel {
-                        kind: Set(kind),
-                        queue_class: Set(req.queue_class.as_str().to_string()),
-                        dedup_key: Set(dedup.clone()),
-                        priority: Set(req.priority),
-                        payload_json: Set(payload_json),
-                        state: Set(JobState::Queued.as_str().to_string()),
-                        progress_current: Set(0),
-                        progress_total: Set(0),
-                        progress_message: Set(None),
-                        result_json: Set(None),
-                        error_message: Set(None),
-                        attempts: Set(0),
-                        max_attempts: Set(max_attempts),
-                        run_after: Set(now),
-                        leased_until: Set(None),
-                        created_by_user_id: Set(created_by),
-                        created_at: Set(now),
-                        started_at: Set(None),
-                        finished_at: Set(None),
-                        ..Default::default()
-                    }
-                    .insert(tx)
+        let outcome = {
+            let mut attempt = 0u8;
+            loop {
+                attempt += 1;
+                let insert_res = self
+                    .db
+                    .write_tx(|tx| {
+                        let kind = req.kind.clone();
+                        let dedup = dedup_key.clone();
+                        let payload_json = payload_json.clone();
+                        let created_by = req.created_by_user_id.map(|u| u.to_string());
+                        Box::pin(async move {
+                            jobs::ActiveModel {
+                                kind: Set(kind),
+                                queue_class: Set(req.queue_class.as_str().to_string()),
+                                dedup_key: Set(dedup),
+                                priority: Set(req.priority),
+                                payload_json: Set(payload_json),
+                                state: Set(JobState::Queued.as_str().to_string()),
+                                progress_current: Set(0),
+                                progress_total: Set(0),
+                                progress_message: Set(None),
+                                result_json: Set(None),
+                                error_message: Set(None),
+                                attempts: Set(0),
+                                max_attempts: Set(max_attempts),
+                                run_after: Set(now),
+                                leased_until: Set(None),
+                                created_by_user_id: Set(created_by),
+                                created_at: Set(now),
+                                started_at: Set(None),
+                                finished_at: Set(None),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await
+                        })
+                    })
                     .await;
 
-                    match insert_res {
-                        Ok(row) => Ok(InsertOutcome::Inserted(row)),
-                        Err(e) if is_unique_violation(&e) && dedup.is_some() => {
-                            let key = dedup.unwrap();
-                            let existing = jobs::Entity::find()
-                                .filter(jobs::Column::DedupKey.eq(key))
-                                .filter(jobs::Column::State.is_in(["queued", "running"]))
-                                .one(tx)
-                                .await?
-                                .ok_or_else(|| {
-                                    CoreError::Internal(anyhow::anyhow!(
-                                        "dedup conflict occurred but no active job found"
-                                    ))
-                                })?;
-                            Ok(InsertOutcome::Deduplicated(existing))
+                match insert_res {
+                    Ok(row) => break InsertOutcome::Inserted(row),
+                    Err(e) if is_unique_violation(&e) && dedup_key.is_some() => {
+                        // Query outside the rolled-back write_tx so PostgreSQL does not return 25P02.
+                        let key = dedup_key.as_deref().unwrap();
+                        if let Some(existing) = jobs::Entity::find()
+                            .filter(jobs::Column::DedupKey.eq(key))
+                            .filter(jobs::Column::State.is_in(["queued", "running"]))
+                            .one(self.db.read().conn())
+                            .await?
+                        {
+                            break InsertOutcome::Deduplicated(existing);
                         }
-                        Err(e) => Err(CoreError::from(e)),
+                        if attempt < 2 {
+                            continue;
+                        }
+                        return Err(CoreError::Internal(anyhow::anyhow!(
+                            "dedup conflict occurred repeatedly without active job"
+                        )));
                     }
-                })
-            })
-            .await?;
+                    Err(e) => return Err(CoreError::from(e)),
+                }
+            }
+        };
 
         match outcome {
             InsertOutcome::Inserted(row) => {
@@ -309,6 +346,13 @@ impl JobEngine {
 
         if let Some(token) = self.active_cancellations.read().await.get(&id) {
             token.cancel();
+        } else if updated.state == JobState::Running.as_str() {
+            // Close the window between `claim_next` committing `running` and `execute_claimed_job`
+            // inserting its `CancellationToken`.
+            self.pending_cancellations.write().await.insert(id);
+            if let Some(token) = self.active_cancellations.read().await.get(&id) {
+                token.cancel();
+            }
         }
 
         row_to_view(updated)
@@ -362,25 +406,28 @@ impl JobEngine {
         .await
     }
 
-    /// On startup, recover any jobs left in `running` state with expired or missing leases.
+    /// Recover any jobs left in `running` state with expired or missing leases.
     pub async fn recover_stale_leases(&self) -> Result<u64, CoreError> {
         let now = Utc::now().fixed_offset();
         let recovered = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let running = jobs::Entity::find()
+                    let expired = jobs::Entity::find()
                         .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                        .filter(
+                            Condition::any()
+                                .add(jobs::Column::LeasedUntil.is_null())
+                                .add(jobs::Column::LeasedUntil.lte(now)),
+                        )
                         .all(tx)
                         .await?;
 
                     let mut count = 0u64;
-                    for row in running {
-                        let expired = row.leased_until.is_none_or(|l| l <= now);
-                        if !expired {
-                            continue;
-                        }
+                    for row in expired {
                         let can_retry = row.attempts < row.max_attempts;
+                        let row_id = row.id;
+                        let row_attempts = row.attempts;
                         let mut active: jobs::ActiveModel = row.into();
                         active.leased_until = Set(None);
                         if can_retry {
@@ -392,8 +439,9 @@ impl JobEngine {
                             active.state = Set(JobState::Failed.as_str().to_string());
                             active.finished_at = Set(Some(now));
                             active.error_message =
-                                Set(Some("Interrupted by server restart".to_string()));
+                                Set(Some("Interrupted by stale lease / server restart".to_string()));
                         }
+                        let _ = (row_id, row_attempts);
                         active.update(tx).await?;
                         count += 1;
                     }
@@ -403,7 +451,7 @@ impl JobEngine {
             .await?;
 
         if recovered > 0 {
-            tracing::warn!(recovered, "recovered stale running jobs on startup");
+            tracing::warn!(recovered, "recovered stale running jobs");
             self.notify.notify_one();
         }
         Ok(recovered)
@@ -452,8 +500,9 @@ impl JobEngine {
                                 let rt = worker_rt.clone();
                                 let eng = engine.clone();
                                 worker_rt.tasks.spawn(async move {
-                                    let _permit = permit;
                                     eng.execute_claimed_job(rt, job).await;
+                                    drop(permit);
+                                    eng.notify.notify_one();
                                 });
                             }
                             Ok(None) => {
@@ -481,9 +530,16 @@ impl JobEngine {
         runtime.tasks.spawn(async move {
             let mut ticker = tokio::time::interval(StdDuration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut lease_reaper = tokio::time::interval(StdDuration::from_secs(30));
+            lease_reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = sched_rt.shutdown.cancelled() => break,
+                    _ = lease_reaper.tick() => {
+                        if let Err(err) = sched_rt.jobs.recover_stale_leases().await {
+                            tracing::warn!(error = ?err, "periodic stale job lease reaper failed");
+                        }
+                    }
                     _ = ticker.tick() => {
                         if let Err(err) = enqueue_due_schedules(&sched_rt).await {
                             tracing::warn!(error = ?err, "schedule ticker failed");
@@ -502,27 +558,42 @@ impl JobEngine {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let candidate = jobs::Entity::find()
+                    let mut q = jobs::Entity::find()
                         .filter(jobs::Column::State.eq(JobState::Queued.as_str()))
                         .filter(jobs::Column::QueueClass.eq(queue_class.as_str()))
                         .filter(jobs::Column::RunAfter.lte(now_fixed))
                         .order_by_desc(jobs::Column::Priority)
                         .order_by_asc(jobs::Column::Id)
-                        .one(tx)
-                        .await?;
-
-                    let Some(job) = candidate else {
+                        .limit(1);
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
+                    }
+                    let Some(mut job) = q.one(tx).await? else {
                         return Ok(None);
                     };
 
-                    let attempts = job.attempts + 1;
-                    let mut active: jobs::ActiveModel = job.into();
-                    active.state = Set(JobState::Running.as_str().to_string());
-                    active.attempts = Set(attempts);
-                    active.started_at = Set(Some(now_fixed));
-                    active.leased_until = Set(Some(lease_until));
-                    let claimed = active.update(tx).await?;
-                    Ok(Some(claimed))
+                    let next_attempts = job.attempts + 1;
+                    let res = jobs::Entity::update_many()
+                        .col_expr(
+                            jobs::Column::State,
+                            Expr::value(JobState::Running.as_str()),
+                        )
+                        .col_expr(jobs::Column::Attempts, Expr::value(next_attempts))
+                        .col_expr(jobs::Column::StartedAt, Expr::value(Some(now_fixed)))
+                        .col_expr(jobs::Column::LeasedUntil, Expr::value(Some(lease_until)))
+                        .filter(jobs::Column::Id.eq(job.id))
+                        .filter(jobs::Column::State.eq(JobState::Queued.as_str()))
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Ok(None);
+                    }
+
+                    job.state = JobState::Running.as_str().to_string();
+                    job.attempts = next_attempts;
+                    job.started_at = Some(now_fixed);
+                    job.leased_until = Some(lease_until);
+                    Ok(Some(job))
                 })
             })
             .await
@@ -530,6 +601,8 @@ impl JobEngine {
 
     async fn execute_claimed_job(&self, runtime: Arc<AppRuntime>, job: jobs::Model) {
         let job_id = JobId::new(job.id);
+        let job_attempt = job.attempts;
+        let max_attempts = job.max_attempts;
         let kind = job.kind.clone();
         let started = Instant::now();
         let payload: Value = serde_json::from_str(&job.payload_json).unwrap_or(Value::Null);
@@ -548,6 +621,9 @@ impl JobEngine {
             .write()
             .await
             .insert(job_id, cancel.clone());
+        if self.pending_cancellations.write().await.remove(&job_id) {
+            cancel.cancel();
+        }
 
         self.events.publish(DomainEvent::JobStarted {
             job_id,
@@ -568,13 +644,13 @@ impl JobEngine {
                         let _ = heartbeat_db.write_tx(|tx| {
                             let id = job_id.as_i64();
                             Box::pin(async move {
-                                if let Some(row) = jobs::Entity::find_by_id(id).one(tx).await?
-                                    && row.state == JobState::Running.as_str()
-                                {
-                                    let mut active: jobs::ActiveModel = row.into();
-                                    active.leased_until = Set(Some(new_lease));
-                                    active.update(tx).await?;
-                                }
+                                jobs::Entity::update_many()
+                                    .col_expr(jobs::Column::LeasedUntil, Expr::value(Some(new_lease)))
+                                    .filter(jobs::Column::Id.eq(id))
+                                    .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                                    .filter(jobs::Column::Attempts.eq(job_attempt))
+                                    .exec(tx)
+                                    .await?;
                                 Ok::<(), sea_orm::DbErr>(())
                             })
                         }).await;
@@ -590,6 +666,7 @@ impl JobEngine {
             payload,
             cancel: cancel.clone(),
             runtime: runtime.clone(),
+            last_progress_emit: Arc::new(Mutex::new(None)),
         };
 
         let exec_handle = tokio::spawn(async move {
@@ -607,94 +684,163 @@ impl JobEngine {
 
         heartbeat_handle.abort();
         self.active_cancellations.write().await.remove(&job_id);
+        self.pending_cancellations.write().await.remove(&job_id);
 
         let duration_ms = started.elapsed().as_millis() as i64;
         let finished_at = Utc::now().fixed_offset();
         let cancelled = cancel.is_cancelled();
 
-        let (final_state, result_json, error_message, sched_status, sched_message) = match outcome {
-            Ok(val) if !cancelled => {
-                let msg = val
-                    .as_ref()
-                    .and_then(|v| v.get("message").and_then(Value::as_str))
-                    .map(str::to_string);
-                let rjson = val
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok());
-                (
-                    JobState::Succeeded,
-                    rjson,
-                    None,
-                    "ok".to_string(),
-                    msg,
-                )
-            }
-            Ok(_) => (
-                JobState::Cancelled,
-                None,
-                Some("Cancelled".to_string()),
-                "error".to_string(),
-                Some("Cancelled".to_string()),
-            ),
-            Err(err) => {
-                let err_str = err.to_string();
-                let state = if cancelled {
-                    JobState::Cancelled
-                } else {
-                    JobState::Failed
-                };
-                (
-                    state,
-                    None,
-                    Some(err_str.clone()),
-                    "error".to_string(),
-                    Some(err_str),
-                )
-            }
-        };
-
-        let _ = self
-            .db
-            .write_tx(|tx| {
-                let schedule_key = schedule_key.clone();
-                let result_json = result_json.clone();
-                let error_message = error_message.clone();
-                let sched_status = sched_status.clone();
-                let sched_message = sched_message.clone();
-                Box::pin(async move {
-                    if let Some(row) = jobs::Entity::find_by_id(job_id.as_i64()).one(tx).await? {
-                        let mut active: jobs::ActiveModel = row.into();
-                        active.leased_until = Set(None);
-                        active.finished_at = Set(Some(finished_at));
-                        active.state = Set(final_state.as_str().to_string());
-                        active.result_json = Set(result_json);
-                        active.error_message = Set(error_message);
-                        active.update(tx).await?;
+        let (final_state, retry_run_after, result_json, error_message, sched_status, sched_message) =
+            match outcome {
+                Ok(val) => {
+                    let msg = val
+                        .as_ref()
+                        .and_then(|v| v.get("message").and_then(Value::as_str))
+                        .map(str::to_string);
+                    let rjson = val.as_ref().and_then(|v| serde_json::to_string(v).ok());
+                    (
+                        JobState::Succeeded,
+                        None,
+                        rjson,
+                        None,
+                        "ok".to_string(),
+                        msg,
+                    )
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if cancelled {
+                        (
+                            JobState::Cancelled,
+                            None,
+                            None,
+                            Some(err_str.clone()),
+                            "error".to_string(),
+                            Some(err_str),
+                        )
+                    } else if job_attempt < max_attempts {
+                        let exp = (job_attempt - 1).clamp(0, 6) as u32;
+                        let backoff_secs = (10i64.saturating_mul(1i64 << exp)).min(600);
+                        let next_run = (Utc::now() + Duration::seconds(backoff_secs)).fixed_offset();
+                        (
+                            JobState::Queued,
+                            Some(next_run),
+                            None,
+                            Some(err_str.clone()),
+                            "error".to_string(),
+                            Some(err_str),
+                        )
+                    } else {
+                        (
+                            JobState::Failed,
+                            None,
+                            None,
+                            Some(err_str.clone()),
+                            "error".to_string(),
+                            Some(err_str),
+                        )
                     }
+                }
+            };
 
-                    if let Some(sk) = schedule_key
-                        && let Some(sched) = job_schedules::Entity::find_by_id(&sk).one(tx).await?
-                    {
-                        let next_run =
-                            (Utc::now() + Duration::seconds(i64::from(sched.interval_secs.max(15))))
-                                .fixed_offset();
-                        let mut active: job_schedules::ActiveModel = sched.into();
-                        active.last_run_at = Set(Some(finished_at));
-                        active.next_run_at = Set(next_run);
-                        active.last_duration_ms = Set(Some(duration_ms));
-                        active.last_status = Set(Some(sched_status));
-                        active.last_message = Set(sched_message);
-                        active.update(tx).await?;
-                    }
+        let mut commit_ok = false;
+        for attempt_idx in 0..2 {
+            let db_res = self
+                .db
+                .write_tx(|tx| {
+                    let schedule_key = schedule_key.clone();
+                    let result_json = result_json.clone();
+                    let error_message = error_message.clone();
+                    let sched_status = sched_status.clone();
+                    let sched_message = sched_message.clone();
+                    Box::pin(async move {
+                        let mut q = jobs::Entity::update_many()
+                            .col_expr(
+                                jobs::Column::LeasedUntil,
+                                Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                            )
+                            .col_expr(jobs::Column::State, Expr::value(final_state.as_str()))
+                            .col_expr(jobs::Column::ResultJson, Expr::value(result_json))
+                            .col_expr(jobs::Column::ErrorMessage, Expr::value(error_message));
 
-                    Ok::<(), CoreError>(())
+                        if let Some(next_run) = retry_run_after {
+                            q = q
+                                .col_expr(jobs::Column::RunAfter, Expr::value(next_run))
+                                .col_expr(
+                                    jobs::Column::FinishedAt,
+                                    Expr::value(
+                                        Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                                    ),
+                                );
+                        } else {
+                            q = q.col_expr(jobs::Column::FinishedAt, Expr::value(Some(finished_at)));
+                        }
+
+                        q.filter(jobs::Column::Id.eq(job_id.as_i64()))
+                            .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                            .filter(jobs::Column::Attempts.eq(job_attempt))
+                            .exec(tx)
+                            .await?;
+
+                        if final_state != JobState::Queued
+                            && let Some(sk) = schedule_key
+                            && let Some(sched) = job_schedules::Entity::find_by_id(&sk).one(tx).await?
+                        {
+                            let next_run =
+                                (Utc::now() + Duration::seconds(i64::from(sched.interval_secs.max(15))))
+                                    .fixed_offset();
+                            let mut active: job_schedules::ActiveModel = sched.into();
+                            active.last_run_at = Set(Some(finished_at));
+                            active.next_run_at = Set(next_run);
+                            active.last_duration_ms = Set(Some(duration_ms));
+                            active.last_status = Set(Some(sched_status));
+                            active.last_message = Set(sched_message);
+                            active.update(tx).await?;
+                        }
+
+                        Ok::<(), CoreError>(())
+                    })
                 })
-            })
-            .await;
+                .await;
+
+            match db_res {
+                Ok(()) => {
+                    commit_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        job_id = %job_id,
+                        kind = %kind,
+                        attempt_idx,
+                        error = ?err,
+                        "failed committing job completion state"
+                    );
+                    if attempt_idx == 0 {
+                        tokio::time::sleep(StdDuration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+
+        if !commit_ok {
+            return;
+        }
 
         match final_state {
             JobState::Succeeded => {
                 self.events.publish(DomainEvent::JobCompleted { job_id, kind });
+            }
+            JobState::Queued => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    kind = %kind,
+                    attempt = job_attempt,
+                    max_attempts,
+                    error = %error_message.unwrap_or_default(),
+                    "job failed; scheduled retry"
+                );
+                self.notify.notify_one();
             }
             JobState::Cancelled | JobState::Failed => {
                 let err_msg = error_message.unwrap_or_else(|| "Job failed".to_string());
@@ -735,9 +881,7 @@ async fn run_builtin_job(ctx: JobContext) -> Result<Option<Value>, anyhow::Error
                 "message": "Library scan completed (Phase 1B baseline)",
             })))
         }
-        other => Ok(Some(json!({
-            "message": format!("Task '{other}' executed (Phase 1B baseline)"),
-        }))),
+        other => anyhow::bail!("Unknown job kind '{other}' (no handler registered)"),
     }
 }
 

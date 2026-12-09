@@ -307,3 +307,43 @@ async fn postgres_parity_when_configured() {
     assert_eq!(pools.engine(), marquee_db::DbEngine::Postgres);
     assert_schema_and_constraints(&pools).await;
 }
+
+#[tokio::test]
+async fn seed_preserves_revoked_moderator_permissions_across_restart() {
+    use marquee_db::entities::role_permissions;
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let (_dir, pools) = open_sqlite_temp().await;
+    let mod_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Moderator"))
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("Moderator role seeded");
+
+    pools
+        .write_tx(|tx| {
+            let role_id = mod_role.id;
+            Box::pin(async move {
+                role_permissions::Entity::delete_many()
+                    .filter(role_permissions::Column::RoleId.eq(role_id))
+                    .filter(role_permissions::Column::Permission.eq("system.audit"))
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+
+    // Re-running seed_defaults (simulating server restart) must NOT re-grant revoked perms.
+    marquee_db::seed::seed_defaults(&pools).await.unwrap();
+
+    let still_absent = role_permissions::Entity::find()
+        .filter(role_permissions::Column::RoleId.eq(mod_role.id))
+        .filter(role_permissions::Column::Permission.eq("system.audit"))
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .is_none();
+    assert!(still_absent, "revoked Moderator permission must stay revoked");
+}

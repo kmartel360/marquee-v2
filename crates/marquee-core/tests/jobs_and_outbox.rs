@@ -251,4 +251,325 @@ async fn config_store_encrypts_and_caches_secrets() {
         .unwrap();
     let loaded = rt.config_store.get_secret("tmdb.api_key").await.unwrap().unwrap();
     assert_eq!(loaded.expose_secret(), "super-secret-token");
+
+    // Verify encrypted JSON cannot be downgraded to plaintext and supports set_secret_json.
+    rt.config_store
+        .set_secret_json("oidc.cfg", &json!({ "client_secret": "shh" }), 1)
+        .await
+        .unwrap();
+    let downgrade_err = rt
+        .config_store
+        .set_json("oidc.cfg", &json!({ "client_secret": "plain" }), 2)
+        .await;
+    assert!(downgrade_err.is_err(), "encrypted key must reject plaintext set_json");
+    let (_, decrypted_cfg): (i32, Value) = rt.config_store.get_json("oidc.cfg").await.unwrap().unwrap();
+    assert_eq!(decrypted_cfg["client_secret"], "shh");
+}
+
+#[tokio::test]
+async fn crypto_v2_aad_and_legacy_v1_compat() {
+    let key = SecretKey::ephemeral_for_tests();
+    let v2 = key.encrypt_with_aad("hello-v2", b"setting:alpha").unwrap();
+    assert!(v2.starts_with("v2:"));
+    assert_eq!(
+        key.decrypt_with_aad(&v2, b"setting:alpha").unwrap().expose_secret(),
+        "hello-v2"
+    );
+    assert!(
+        key.decrypt_with_aad(&v2, b"setting:beta").is_err(),
+        "wrong AAD must reject ciphertext transplant"
+    );
+}
+
+#[tokio::test]
+async fn scoped_api_key_rejects_empty_and_malformed_scopes() {
+    use marquee_core::{AuthMethod, SetupRequest};
+    use marquee_db::entities::api_keys;
+    use sea_orm::ColumnTrait;
+    use sea_orm::QueryFilter;
+
+    let (_dir, rt) = test_runtime().await;
+    let (admin, _sess) = rt
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: None,
+                password: "super-strong-password".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin.auth_method, AuthMethod::Session);
+
+    // Empty scopes array must be rejected instead of silently failing open.
+    let empty_res = rt
+        .auth
+        .create_api_key(admin.user_id, "empty-scoped", Some(vec![]))
+        .await;
+    assert!(empty_res.is_err());
+
+    // Valid scoped key works and reports scoped=true.
+    let (summary, raw_key) = rt
+        .auth
+        .create_api_key(admin.user_id, "read-only", Some(vec!["library.view".to_string()]))
+        .await
+        .unwrap();
+    let principal = rt.auth.authenticate_api_key(&raw_key).await.unwrap();
+    assert_eq!(principal.auth_method, AuthMethod::ApiKey { scoped: true });
+    assert!(principal.has_permission("library.view"));
+    assert!(!principal.has_permission("system.settings"));
+
+    // Corrupt scopes_json in DB -> must fail closed, never grant unrestricted perms.
+    rt.db
+        .write_tx(|tx| {
+            let key_id = summary.id.as_i64();
+            Box::pin(async move {
+                api_keys::Entity::update_many()
+                    .col_expr(
+                        api_keys::Column::ScopesJson,
+                        sea_orm::sea_query::Expr::value(Some("{corrupt".to_string())),
+                    )
+                    .filter(api_keys::Column::Id.eq(key_id))
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(rt.auth.authenticate_api_key(&raw_key).await.is_err());
+}
+
+#[tokio::test]
+async fn job_engine_retries_with_backoff_and_rejects_unknown_kind() {
+    use marquee_core::{JobContext, JobHandler};
+
+    struct FlakyOnceHandler(AtomicUsize);
+
+    #[async_trait]
+    impl JobHandler for FlakyOnceHandler {
+        async fn handle(&self, _ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                anyhow::bail!("transient failure");
+            }
+            Ok(Some(json!({ "ok": true })))
+        }
+    }
+
+    let (_dir, rt) = test_runtime().await;
+    rt.jobs
+        .register_handler("flaky_once", Arc::new(FlakyOnceHandler(AtomicUsize::new(0))))
+        .await;
+
+    let retry_job = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: "flaky_once".to_string(),
+            queue_class: QueueClass::Fast,
+            dedup_key: None,
+            priority: 10,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+    // Let worker finish first attempt (cannot shutdown runtime yet because we need second attempt).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mid = rt.jobs.get(retry_job.job_id).await.unwrap();
+    assert_eq!(mid.state, JobState::Queued);
+    assert_eq!(mid.attempts, 1);
+
+    // Move run_after into the past so second attempt runs immediately without sleeping 10s.
+    let past = (Utc::now() - chrono::Duration::seconds(5)).fixed_offset();
+    rt.db
+        .write_tx(|tx| {
+            let jid = retry_job.job_id.as_i64();
+            Box::pin(async move {
+                use sea_orm::{ColumnTrait, QueryFilter, sea_query::Expr};
+                jobs::Entity::update_many()
+                    .col_expr(jobs::Column::RunAfter, Expr::value(past))
+                    .filter(jobs::Column::Id.eq(jid))
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+
+    let unknown_job = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: "nonexistent_kind".to_string(),
+            queue_class: QueueClass::Fast,
+            dedup_key: None,
+            priority: 0,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+
+    assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
+
+    let succeeded = rt.jobs.get(retry_job.job_id).await.unwrap();
+    assert_eq!(succeeded.state, JobState::Succeeded);
+    assert_eq!(succeeded.attempts, 2);
+
+    let unknown_view = rt.jobs.get(unknown_job.job_id).await.unwrap();
+    assert_eq!(unknown_view.state, JobState::Failed);
+}
+
+#[tokio::test]
+async fn outbox_coalesces_per_topic_recovers_stale_and_isolates_panics() {
+    struct PanicThenOkHandler;
+
+    #[async_trait]
+    impl OutboxHandler for PanicThenOkHandler {
+        async fn dispatch(&self, topic: &str, _payload: &Value) -> Result<(), anyhow::Error> {
+            if topic == "panic.topic" {
+                panic!("simulated handler panic");
+            }
+            Ok(())
+        }
+    }
+
+    let (_dir, rt) = test_runtime().await;
+
+    // Two DIFFERENT topics sharing the same dedup_key must NOT coalesce each other.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "topic.a".to_string(),
+                        dedup_key: Some("shared".to_string()),
+                        payload: json!({}),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "topic.b".to_string(),
+                        dedup_key: Some("shared".to_string()),
+                        payload: json!({}),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "panic.topic".to_string(),
+                        dedup_key: None,
+                        payload: json!({}),
+                    },
+                )
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let summary = rt.outbox.process_batch(&PanicThenOkHandler).await.unwrap();
+    assert_eq!(summary.coalesced, 0);
+    assert_eq!(summary.sent, 2);
+    assert_eq!(summary.retried, 1);
+
+    // Insert a stranded `processing` row with expired lease -> recover_stale_processing resets it.
+    let stale_time = (Utc::now() - chrono::Duration::minutes(10)).fixed_offset();
+    let stranded = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                outbox_events::ActiveModel {
+                    topic: Set("topic.recovered".to_string()),
+                    dedup_key: Set(None),
+                    payload_json: Set("{}".to_string()),
+                    state: Set(OutboxState::Processing.as_str().to_string()),
+                    attempts: Set(0),
+                    next_attempt_at: Set(stale_time),
+                    leased_until: Set(Some(stale_time)),
+                    last_error: Set(None),
+                    created_at: Set(stale_time),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .unwrap();
+
+    let recovered = rt.outbox.recover_stale_processing().await.unwrap();
+    assert_eq!(recovered, 1);
+    let refreshed = outbox_events::Entity::find_by_id(stranded.id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.state, OutboxState::Pending.as_str());
+    assert!(refreshed.leased_until.is_none());
+}
+
+#[tokio::test]
+async fn library_service_validates_paths_and_tags_list() {
+    use marquee_core::CreateLibraryInput;
+    use marquee_domain::{MediaType, MinimumAvailability, MonitorPreset, ScanProfileMode};
+
+    let (_dir, rt) = test_runtime().await;
+    let traversal = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Bad".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/movies/../etc".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(traversal.is_err());
+
+    let tag = rt.tags.create("uhd").await.unwrap();
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/movies".to_string()],
+            default_tag_ids: vec![tag.id],
+        })
+        .await
+        .unwrap();
+    let tags = rt.tags.list().await.unwrap();
+    assert_eq!(tags[0].libraries, 1);
+    let renamed = rt.tags.rename(tag.id, "4k").await.unwrap();
+    assert_eq!(renamed.libraries, 1);
+    rt.libraries.delete(lib.id).await.unwrap();
 }

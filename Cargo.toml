@@ -78,6 +78,7 @@ base64 = "0.23"
 hex = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 secrecy = { version = "0.10", features = ["serde"] }
+zeroize = { version = "1", features = ["derive"] }
 
 # Domain, Serialization & Utilities
 serde = { version = "1", features = ["derive"] }

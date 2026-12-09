@@ -1,13 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use moka::future::Cache;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use marquee_db::{
     DbPools,
@@ -24,14 +26,26 @@ pub use marquee_domain::permissions::{
 };
 use marquee_domain::{ApiKeyId, PermissionEffect, SessionId, UserId};
 
-use crate::crypto::{generate_opaque_token, hash_password, sha256_hex, verify_password};
+use crate::crypto::{
+    MAX_PASSWORD_BYTES, generate_opaque_token, hash_password, sha256_hex, verify_password,
+};
 use crate::error::{CoreError, is_unique_violation};
 
+// Valid 32-byte Argon2id dummy hash used to equalize work when a username does not exist.
 const DUMMY_PASSWORD_HASH: &str =
-    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRmb3J0aW1pbmc$AAAAAAAAAAAAAAAAAAAAAA";
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRmb3J0aW1pbmc$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 const SESSION_LIFETIME_DAYS: i64 = 30;
 const API_KEY_PREFIX: &str = "mqk_";
+const MAX_API_KEYS_PER_USER: u64 = 50;
+const MAX_PASSWORD_CONCURRENCY: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    Session,
+    ApiKey { scoped: bool },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthPrincipal {
@@ -40,6 +54,7 @@ pub struct AuthPrincipal {
     pub email: Option<String>,
     pub roles: Vec<String>,
     pub permissions: BTreeSet<String>,
+    pub auth_method: AuthMethod,
 }
 
 impl AuthPrincipal {
@@ -91,13 +106,20 @@ impl SessionStore {
         Self {
             cache: Cache::builder()
                 .max_capacity(2048)
-                .time_to_live(Duration::from_secs(300))
+                .time_to_live(Duration::from_secs(30))
                 .build(),
         }
     }
 
     pub async fn invalidate(&self, token_hash: &str) {
         self.cache.invalidate(token_hash).await;
+    }
+
+    pub async fn invalidate_user(&self, user_id: UserId) {
+        let _ = self
+            .cache
+            .invalidate_entries_if(move |_, v| v.principal.user_id == user_id);
+        self.cache.run_pending_tasks().await;
     }
 
     pub async fn invalidate_all(&self) {
@@ -116,6 +138,7 @@ pub struct AuthService {
     db: DbPools,
     sessions: SessionStore,
     api_key_touch_cache: Cache<i64, ()>,
+    password_semaphore: Arc<Semaphore>,
 }
 
 impl AuthService {
@@ -127,11 +150,47 @@ impl AuthService {
                 .max_capacity(4096)
                 .time_to_live(Duration::from_secs(300))
                 .build(),
+            password_semaphore: Arc::new(Semaphore::new(MAX_PASSWORD_CONCURRENCY)),
         }
     }
 
     pub fn sessions(&self) -> &SessionStore {
         &self.sessions
+    }
+
+    async fn hash_password_offloaded(&self, password: &str) -> Result<String, CoreError> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(CoreError::validation(
+                format!("Password must not exceed {MAX_PASSWORD_BYTES} bytes"),
+                Some("password"),
+            ));
+        }
+        let _permit = self
+            .password_semaphore
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Internal(anyhow::anyhow!("Password semaphore closed")))?;
+        let pw = password.to_string();
+        tokio::task::spawn_blocking(move || hash_password(&pw))
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Argon2 worker join failed: {e}")))?
+            .map_err(|e| CoreError::validation(e.to_string(), Some("password")))
+    }
+
+    async fn verify_password_offloaded(&self, password: &str, pw_hash: &str) -> Result<bool, CoreError> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Ok(false);
+        }
+        let _permit = self
+            .password_semaphore
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Internal(anyhow::anyhow!("Password semaphore closed")))?;
+        let pw = password.to_string();
+        let hash = pw_hash.to_string();
+        tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Argon2 worker join failed: {e}")))
     }
 
     pub async fn is_initialized(&self) -> Result<bool, CoreError> {
@@ -165,8 +224,7 @@ impl AuthService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let pw_hash = hash_password(&req.password)
-            .map_err(|e| CoreError::validation(e.to_string(), Some("password")))?;
+        let pw_hash = self.hash_password_offloaded(&req.password).await?;
         let raw_token = generate_opaque_token();
         let token_hash = sha256_hex(&raw_token);
         let session_id = SessionId::new_v4();
@@ -185,19 +243,23 @@ impl AuthService {
                 let ip = ip.clone();
                 let ua = ua.clone();
                 Box::pin(async move {
-                    if users::Entity::find().count(tx).await? > 0 {
-                        return Err(CoreError::Conflict(
-                            "Initial setup has already been completed".to_string(),
-                        ));
+                    let mut admin_query = roles::Entity::find()
+                        .filter(roles::Column::Name.eq(ROLE_ADMIN));
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        admin_query = admin_query.lock_exclusive();
                     }
-
-                    let admin_role = roles::Entity::find()
-                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
+                    let admin_role = admin_query
                         .one(tx)
                         .await?
                         .ok_or_else(|| {
                             CoreError::Internal(anyhow::anyhow!("Built-in Admin role not seeded"))
                         })?;
+
+                    if users::Entity::find().count(tx).await? > 0 {
+                        return Err(CoreError::Conflict(
+                            "Initial setup has already been completed".to_string(),
+                        ));
+                    }
 
                     let user = users::ActiveModel {
                         id: Set(user_id.to_string()),
@@ -283,20 +345,60 @@ impl AuthService {
             .await?;
 
         let Some(user) = found else {
-            let _ = verify_password(password, DUMMY_PASSWORD_HASH);
+            let _ = self.verify_password_offloaded(password, DUMMY_PASSWORD_HASH).await;
+            let _ = self
+                .db
+                .write_tx(|tx| {
+                    let ip = ip.clone();
+                    let ua = ua.clone();
+                    Box::pin(async move {
+                        record_audit_tx(
+                            tx,
+                            None,
+                            "auth.login_failed",
+                            Some("local"),
+                            ip.as_deref(),
+                            ua.as_deref(),
+                            None,
+                        )
+                        .await
+                    })
+                })
+                .await;
             return Err(CoreError::Unauthorized(
                 "Invalid username or password".to_string(),
             ));
         };
 
         let Some(ref pw_hash) = user.password_hash else {
-            let _ = verify_password(password, DUMMY_PASSWORD_HASH);
+            let _ = self.verify_password_offloaded(password, DUMMY_PASSWORD_HASH).await;
+            let uid = user.id.clone();
+            let _ = self
+                .db
+                .write_tx(|tx| {
+                    let uid = uid.clone();
+                    let ip = ip.clone();
+                    let ua = ua.clone();
+                    Box::pin(async move {
+                        record_audit_tx(
+                            tx,
+                            Some(&uid),
+                            "auth.login_failed",
+                            Some("local"),
+                            ip.as_deref(),
+                            ua.as_deref(),
+                            None,
+                        )
+                        .await
+                    })
+                })
+                .await;
             return Err(CoreError::Unauthorized(
                 "Invalid username or password".to_string(),
             ));
         };
 
-        if !verify_password(password, pw_hash) {
+        if !self.verify_password_offloaded(password, pw_hash).await? {
             let uid = user.id.clone();
             let _ = self
                 .db
@@ -324,7 +426,30 @@ impl AuthService {
         }
 
         if user.disabled {
-            return Err(CoreError::Forbidden("Account is disabled".to_string()));
+            let uid = user.id.clone();
+            let _ = self
+                .db
+                .write_tx(|tx| {
+                    let uid = uid.clone();
+                    let ip = ip.clone();
+                    let ua = ua.clone();
+                    Box::pin(async move {
+                        record_audit_tx(
+                            tx,
+                            Some(&uid),
+                            "auth.login_failed",
+                            Some("local"),
+                            ip.as_deref(),
+                            ua.as_deref(),
+                            None,
+                        )
+                        .await
+                    })
+                })
+                .await;
+            return Err(CoreError::Unauthorized(
+                "Invalid username or password".to_string(),
+            ));
         }
 
         let raw_token = generate_opaque_token();
@@ -459,6 +584,18 @@ impl AuthService {
         name: &str,
         scopes: Option<Vec<String>>,
     ) -> Result<(ApiKeySummary, String), CoreError> {
+        self.create_api_key_with_audit(user_id, name, scopes, None, None)
+            .await
+    }
+
+    pub async fn create_api_key_with_audit(
+        &self,
+        user_id: UserId,
+        name: &str,
+        scopes: Option<Vec<String>>,
+        ip: Option<&str>,
+        ua: Option<&str>,
+    ) -> Result<(ApiKeySummary, String), CoreError> {
         let clean_name = name.trim();
         if clean_name.is_empty() || clean_name.len() > 128 {
             return Err(CoreError::validation(
@@ -467,33 +604,43 @@ impl AuthService {
             ));
         }
 
-        let clean_scopes = scopes.map(|list| {
-            list.into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-        });
-        if let Some(ref s) = clean_scopes {
-            for perm in s {
-                if !ALL_PERMISSIONS.contains(&perm.as_str()) {
+        let clean_scopes = match scopes {
+            Some(list) => {
+                let mut deduped = BTreeSet::new();
+                for item in list {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        if !ALL_PERMISSIONS.contains(&trimmed) {
+                            return Err(CoreError::validation(
+                                format!("Unknown permission scope '{trimmed}'"),
+                                Some("scopes"),
+                            ));
+                        }
+                        deduped.insert(trimmed.to_string());
+                    }
+                }
+                if deduped.is_empty() {
                     return Err(CoreError::validation(
-                        format!("Unknown permission scope '{perm}'"),
+                        "Scoped API keys must include at least one valid permission; omit scopes for an unrestricted key",
                         Some("scopes"),
                     ));
                 }
+                Some(deduped.into_iter().collect::<Vec<_>>())
             }
-        }
+            None => None,
+        };
 
         let raw_key = format!("{API_KEY_PREFIX}{}", generate_opaque_token());
         let key_prefix: String = raw_key.chars().take(12).collect();
         let key_hash = sha256_hex(&raw_key);
         let scopes_json = clean_scopes
             .as_ref()
-            .filter(|s| !s.is_empty())
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| CoreError::Internal(e.into()))?;
         let now = Utc::now().fixed_offset();
+        let ip_owned = ip.map(str::to_string);
+        let ua_owned = ua.map(str::to_string);
 
         let inserted = self
             .db
@@ -503,7 +650,20 @@ impl AuthService {
                 let prefix = key_prefix.clone();
                 let hash = key_hash.clone();
                 let scopes_json = scopes_json.clone();
+                let ip = ip_owned.clone();
+                let ua = ua_owned.clone();
                 Box::pin(async move {
+                    let existing_count = api_keys::Entity::find()
+                        .filter(api_keys::Column::UserId.eq(&uid))
+                        .count(tx)
+                        .await?;
+                    if existing_count >= MAX_API_KEYS_PER_USER {
+                        return Err(CoreError::validation(
+                            format!("Cannot exceed {MAX_API_KEYS_PER_USER} API keys per user"),
+                            Some("name"),
+                        ));
+                    }
+
                     let row = api_keys::ActiveModel {
                         user_id: Set(uid.clone()),
                         name: Set(name),
@@ -521,8 +681,8 @@ impl AuthService {
                         Some(&uid),
                         "api_key.created",
                         None,
-                        None,
-                        None,
+                        ip.as_deref(),
+                        ua.as_deref(),
                         Some(serde_json::json!({ "api_key_id": row.id, "name": row.name })),
                     )
                     .await?;
@@ -536,7 +696,7 @@ impl AuthService {
                 id: ApiKeyId::new(inserted.id),
                 name: inserted.name,
                 key_prefix: inserted.key_prefix,
-                scopes: clean_scopes.filter(|s| !s.is_empty()),
+                scopes: clean_scopes,
                 last_used_at: None,
                 created_at: inserted.created_at.with_timezone(&Utc),
             },
@@ -568,9 +728,23 @@ impl AuthService {
     }
 
     pub async fn delete_api_key(&self, user_id: UserId, id: ApiKeyId) -> Result<(), CoreError> {
+        self.delete_api_key_with_audit(user_id, id, None, None).await
+    }
+
+    pub async fn delete_api_key_with_audit(
+        &self,
+        user_id: UserId,
+        id: ApiKeyId,
+        ip: Option<&str>,
+        ua: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let ip_owned = ip.map(str::to_string);
+        let ua_owned = ua.map(str::to_string);
         self.db
             .write_tx(|tx| {
                 let uid = user_id.to_string();
+                let ip = ip_owned.clone();
+                let ua = ua_owned.clone();
                 Box::pin(async move {
                     let res = api_keys::Entity::delete_many()
                         .filter(api_keys::Column::Id.eq(id.as_i64()))
@@ -585,8 +759,8 @@ impl AuthService {
                         Some(&uid),
                         "api_key.deleted",
                         None,
-                        None,
-                        None,
+                        ip.as_deref(),
+                        ua.as_deref(),
                         Some(serde_json::json!({ "api_key_id": id.as_i64() })),
                     )
                     .await?;
@@ -617,31 +791,46 @@ impl AuthService {
         }
 
         let mut principal = load_principal_conn(self.db.read().conn(), &user).await?;
-        if let Some(scopes_raw) = key_row.scopes_json.as_deref()
-            && let Ok(scopes) = serde_json::from_str::<Vec<String>>(scopes_raw)
-            && !scopes.is_empty()
-        {
+        if let Some(scopes_raw) = key_row.scopes_json.as_deref() {
+            let Ok(scopes) = serde_json::from_str::<Vec<String>>(scopes_raw) else {
+                return Err(CoreError::Unauthorized(
+                    "API key has invalid scopes".to_string(),
+                ));
+            };
+            if scopes.is_empty() {
+                return Err(CoreError::Unauthorized(
+                    "API key has empty scopes".to_string(),
+                ));
+            }
             let allowed: BTreeSet<String> = scopes.into_iter().collect();
             principal.permissions.retain(|p| allowed.contains(p));
+            principal.auth_method = AuthMethod::ApiKey { scoped: true };
+        } else {
+            principal.auth_method = AuthMethod::ApiKey { scoped: false };
         }
 
         if self.api_key_touch_cache.get(&key_row.id).await.is_none() {
             self.api_key_touch_cache.insert(key_row.id, ()).await;
             let key_id = key_row.id;
-            let now = Utc::now().fixed_offset();
-            let _ = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        if let Some(row) = api_keys::Entity::find_by_id(key_id).one(tx).await? {
-                            let mut active: api_keys::ActiveModel = row.into();
-                            active.last_used_at = Set(Some(now));
-                            active.update(tx).await?;
-                        }
-                        Ok::<(), sea_orm::DbErr>(())
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                let now = Utc::now().fixed_offset();
+                let _ = db
+                    .write_tx(|tx| {
+                        Box::pin(async move {
+                            api_keys::Entity::update_many()
+                                .col_expr(
+                                    api_keys::Column::LastUsedAt,
+                                    sea_orm::sea_query::Expr::value(Some(now)),
+                                )
+                                .filter(api_keys::Column::Id.eq(key_id))
+                                .exec(tx)
+                                .await?;
+                            Ok::<(), sea_orm::DbErr>(())
+                        })
                     })
-                })
-                .await;
+                    .await;
+            });
         }
 
         Ok(principal)
@@ -696,11 +885,11 @@ pub async fn ensure_not_last_admin(
         return Ok(());
     }
 
-    let Some(admin_role) = roles::Entity::find()
-        .filter(roles::Column::Name.eq(ROLE_ADMIN))
-        .one(tx)
-        .await?
-    else {
+    let mut admin_query = roles::Entity::find().filter(roles::Column::Name.eq(ROLE_ADMIN));
+    if tx.get_database_backend() == DatabaseBackend::Postgres {
+        admin_query = admin_query.lock_exclusive();
+    }
+    let Some(admin_role) = admin_query.one(tx).await? else {
         return Ok(());
     };
 
@@ -816,6 +1005,7 @@ async fn load_principal_conn<C: ConnectionTrait>(
         email: user.email.clone(),
         roles: role_names,
         permissions,
+        auth_method: AuthMethod::Session,
     })
 }
 

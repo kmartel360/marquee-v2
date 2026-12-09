@@ -7,11 +7,15 @@ pub struct PageRequest {
     pub page_size: Option<u64>,
 }
 
+const MAX_PAGE_NUMBER: u64 = 10_000;
+
 impl PageRequest {
     pub fn normalized(self) -> NormalizedPage {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = self.page.unwrap_or(1).clamp(1, MAX_PAGE_NUMBER);
         let page_size = self.page_size.unwrap_or(50).clamp(1, 200);
-        let offset = (page - 1).saturating_mul(page_size);
+        let offset = (page - 1)
+            .saturating_mul(page_size)
+            .min(i64::MAX as u64);
         NormalizedPage {
             page,
             page_size,

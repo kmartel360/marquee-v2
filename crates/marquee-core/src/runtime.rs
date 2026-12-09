@@ -64,12 +64,14 @@ impl AppRuntime {
     }
 
     /// Initiate cooperative shutdown and wait up to `drain_timeout` for background
-    /// tasks tracked by `TaskTracker` to finish cleanly.
+    /// tasks tracked by `TaskTracker` to finish cleanly, then run SQLite maintenance/checkpoint.
     pub async fn shutdown_gracefully(&self, drain_timeout: Duration) -> bool {
         self.shutdown.cancel();
         self.tasks.close();
-        tokio::time::timeout(drain_timeout, self.tasks.wait())
+        let drained = tokio::time::timeout(drain_timeout, self.tasks.wait())
             .await
-            .is_ok()
+            .is_ok();
+        self.db.checkpoint().await;
+        drained
     }
 }

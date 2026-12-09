@@ -1,8 +1,8 @@
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    Set, sea_query::OnConflict,
+    ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    sea_query::OnConflict,
 };
 
 use crate::entities::{delay_profiles, job_schedules, quality_definitions, role_permissions, roles};
@@ -137,24 +137,40 @@ pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
 async fn seed_roles_tx(tx: &DatabaseTransaction) -> Result<()> {
     let now = Utc::now().fixed_offset();
     for spec in ROLE_SPECS {
-        let role_id = if let Some(existing) = roles::Entity::find()
-            .filter(roles::Column::Name.eq(spec.name))
-            .one(tx)
-            .await?
-        {
-            existing.id
+        let inserted = roles::Entity::insert(roles::ActiveModel {
+            name: Set(spec.name.to_string()),
+            description: Set(spec.description.to_string()),
+            is_system: Set(spec.is_system),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::column(roles::Column::Name)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_with_returning_keys(tx)
+        .await?;
+
+        let newly_created = !inserted.is_empty();
+        // Only seed permissions for newly created roles OR the immutable `is_system` role (`Admin`),
+        // so admin permission revocations on non-system roles persist across restarts.
+        if !newly_created && !spec.is_system {
+            continue;
+        }
+
+        let role_id = if let Some(id) = inserted.into_iter().next() {
+            id
         } else {
-            let inserted = roles::ActiveModel {
-                name: Set(spec.name.to_string()),
-                description: Set(spec.description.to_string()),
-                is_system: Set(spec.is_system),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            }
-            .insert(tx)
-            .await?;
-            inserted.id
+            let Some(existing) = roles::Entity::find()
+                .filter(roles::Column::Name.eq(spec.name))
+                .one(tx)
+                .await?
+            else {
+                continue;
+            };
+            existing.id
         };
 
         for perm in spec.permissions {
@@ -176,7 +192,7 @@ async fn seed_delay_profile_tx(tx: &DatabaseTransaction) -> Result<()> {
         return Ok(());
     }
     let now = Utc::now().fixed_offset();
-    delay_profiles::ActiveModel {
+    let model = delay_profiles::ActiveModel {
         name: Set("Default".to_string()),
         priority: Set(100),
         enabled: Set(true),
@@ -191,9 +207,11 @@ async fn seed_delay_profile_tx(tx: &DatabaseTransaction) -> Result<()> {
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
-    }
-    .insert(tx)
-    .await?;
+    };
+    delay_profiles::Entity::insert(model)
+        .on_conflict_do_nothing()
+        .exec(tx)
+        .await?;
     Ok(())
 }
 
