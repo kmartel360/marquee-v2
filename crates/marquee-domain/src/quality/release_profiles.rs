@@ -1,0 +1,278 @@
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::{IndexerId, ReleaseProfileId, TagId};
+
+use super::compiled::{CompiledRuleset, CompiledTerm};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReleaseProfileRule {
+    pub id: ReleaseProfileId,
+    pub name: String,
+    pub enabled: bool,
+    pub required: Vec<String>,
+    pub ignored: Vec<String>,
+    pub indexer_id: Option<IndexerId>,
+    pub tag_ids: Vec<TagId>,
+}
+
+/// Normalize and deduplicate a list of terms (trimming whitespace and dropping blanks).
+pub fn normalize_terms(terms: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in terms {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Validate a single release profile term. If written as `/pattern/[flags]`, verify the regex compiles.
+pub fn validate_term(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some((pattern, case_sensitive)) = parse_regex_literal(trimmed) {
+        let full = if case_sensitive {
+            pattern.to_string()
+        } else {
+            format!("(?i){pattern}")
+        };
+        RegexBuilder::new(&full)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| format!("Invalid regex term `{trimmed}`: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn parse_regex_literal(term: &str) -> Option<(&str, bool)> {
+    if !term.starts_with('/') || term.len() < 3 {
+        return None;
+    }
+    let last_slash = term.rfind('/')?;
+    if last_slash == 0 {
+        return None;
+    }
+    let pattern = &term[1..last_slash];
+    let flags = &term[last_slash + 1..];
+    if pattern.is_empty() {
+        return None;
+    }
+    // Only treat as regex literal if trailing flags are valid regex flag characters.
+    if !flags
+        .chars()
+        .all(|c| matches!(c, 'i' | 'c' | 'm' | 's' | 'u' | 'g'))
+    {
+        return None;
+    }
+    let case_sensitive = flags.contains('c') && !flags.contains('i');
+    Some((pattern, case_sensitive))
+}
+
+/// Match a release title against a single Release Profile term.
+/// Supports `/regex/` or `/regex/i` (case-insensitive by default, `/regex/c` for case-sensitive)
+/// as well as plain case-insensitive substring terms.
+///
+/// For batch evaluations over stored profiles, prefer [`evaluate_release_profiles`] with a
+/// pre-compiled [`CompiledRuleset`].
+pub fn term_matches(title: &str, raw_term: &str) -> bool {
+    let compiled = CompiledTerm::compile(raw_term);
+    if compiled.is_empty() {
+        return false;
+    }
+    compiled.is_match(title, &title.to_lowercase())
+}
+
+/// Evaluate all applicable enabled Release Profiles in `ruleset` against a release title.
+/// Returns a list of human-readable rejection reasons (empty = accepted).
+pub fn evaluate_release_profiles(
+    title: &str,
+    indexer_id: Option<IndexerId>,
+    item_tags: &[TagId],
+    ruleset: &CompiledRuleset,
+) -> Vec<String> {
+    let mut rejections = Vec::new();
+    let title_lower = title.to_lowercase();
+
+    for compiled in &ruleset.release_profiles {
+        let profile = &compiled.rule;
+        if !profile.enabled {
+            continue;
+        }
+        if let Some(scoped_idx) = profile.indexer_id
+            && indexer_id != Some(scoped_idx)
+        {
+            continue;
+        }
+        if !profile.tag_ids.is_empty() {
+            let tag_hit = profile.tag_ids.iter().any(|pt| item_tags.contains(pt));
+            if !tag_hit {
+                continue;
+            }
+        }
+
+        if !compiled.required.is_empty()
+            && !compiled
+                .required
+                .iter()
+                .any(|term| term.is_match(title, &title_lower))
+        {
+            let required_labels: Vec<&str> = profile
+                .required
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            rejections.push(format!(
+                "Release profile \"{}\" requires one of: {}",
+                profile.name,
+                required_labels.join(", ")
+            ));
+        }
+
+        for (raw_term, term_matcher) in profile
+            .ignored
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .zip(&compiled.ignored)
+        {
+            if term_matcher.is_match(title, &title_lower) {
+                rejections.push(format!(
+                    "Release profile \"{}\" ignores term: {}",
+                    profile.name, raw_term
+                ));
+            }
+        }
+    }
+
+    rejections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(
+        id: i64,
+        name: &str,
+        required: &[&str],
+        ignored: &[&str],
+        indexer_id: Option<IndexerId>,
+        tag_ids: &[i64],
+    ) -> ReleaseProfileRule {
+        ReleaseProfileRule {
+            id: ReleaseProfileId::new(id),
+            name: name.to_string(),
+            enabled: true,
+            required: required.iter().map(|s| (*s).to_string()).collect(),
+            ignored: ignored.iter().map(|s| (*s).to_string()).collect(),
+            indexer_id,
+            tag_ids: tag_ids.iter().copied().map(TagId::new).collect(),
+        }
+    }
+
+    #[test]
+    fn required_and_ignored_plain_and_regex_terms() {
+        let profiles = vec![
+            rule(
+                1,
+                "Anime Subs",
+                &["SubsPlease", "/erai[-.]raws/i"],
+                &["/\\bRAW\\b/"],
+                None,
+                &[10],
+            ),
+            rule(2, "No Hardsubs", &[], &["KORSUB", "HC"], None, &[]),
+        ];
+        let ruleset = CompiledRuleset::from_release_profiles(&profiles);
+
+        // Matches required + no ignored
+        let r1 = evaluate_release_profiles(
+            "[Erai-raws] Frieren - 01 [1080p].mkv",
+            Some(IndexerId::new(1)),
+            &[TagId::new(10)],
+            &ruleset,
+        );
+        assert!(r1.is_empty(), "expected accept, got {r1:?}");
+
+        // Fails required for anime-tagged item
+        let r2 = evaluate_release_profiles(
+            "[RandomGroup] Frieren - 01 [1080p].mkv",
+            Some(IndexerId::new(1)),
+            &[TagId::new(10)],
+            &ruleset,
+        );
+        assert_eq!(r2.len(), 1);
+        assert!(r2[0].contains("requires one of"));
+
+        // Non-anime item skips anime-tagged profile, but hits global ignored rule
+        let r3 = evaluate_release_profiles(
+            "Dune.Part.Two.2024.1080p.KORSUB.WEBRip",
+            Some(IndexerId::new(1)),
+            &[TagId::new(20)],
+            &ruleset,
+        );
+        assert_eq!(r3.len(), 1);
+        assert!(r3[0].contains("KORSUB"));
+    }
+
+    #[test]
+    fn indexer_scoped_and_disabled_profiles() {
+        let mut disabled = rule(1, "Disabled", &[], &["1080p"], None, &[]);
+        disabled.enabled = false;
+        let profiles = vec![
+            disabled,
+            rule(2, "Nyaa Only", &[], &["HEVC"], Some(IndexerId::new(7)), &[]),
+        ];
+        let ruleset = CompiledRuleset::from_release_profiles(&profiles);
+
+        // Different indexer is unaffected
+        assert!(
+            evaluate_release_profiles(
+                "Show.S01E01.1080p.HEVC",
+                Some(IndexerId::new(8)),
+                &[],
+                &ruleset,
+            )
+            .is_empty()
+        );
+        // Scoped indexer rejects HEVC
+        let rej = evaluate_release_profiles(
+            "Show.S01E01.1080p.HEVC",
+            Some(IndexerId::new(7)),
+            &[],
+            &ruleset,
+        );
+        assert_eq!(rej.len(), 1);
+        assert!(rej[0].contains("Nyaa Only"));
+    }
+
+    #[test]
+    fn validates_and_normalizes_terms_with_case_sensitivity() {
+        assert!(validate_term("  SubsPlease  ").is_ok());
+        assert!(validate_term("/^Show\\.S\\d+E\\d+/c").is_ok());
+        assert!(validate_term("/[unclosed/").is_err());
+
+        assert_eq!(
+            normalize_terms(&[
+                "  SubsPlease ".to_string(),
+                "".to_string(),
+                "SubsPlease".to_string(),
+                "FLUX".to_string(),
+            ]),
+            vec!["SubsPlease".to_string(), "FLUX".to_string()]
+        );
+
+        assert!(term_matches("Show.S01E01.PROPER", "/PROPER/c"));
+        assert!(!term_matches("Show.S01E01.proper", "/PROPER/c"));
+        assert!(term_matches("Show.S01E01.proper", "/PROPER/i"));
+    }
+}

@@ -16,29 +16,17 @@ use marquee_db::{
         user_roles, users,
     },
 };
+use marquee_domain::permissions::{
+    PermissionOverride, RolePolicy, compute_effective_permissions,
+};
+pub use marquee_domain::permissions::{
+    ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER,
+};
 use marquee_domain::{ApiKeyId, PermissionEffect, SessionId, UserId};
 
 use crate::crypto::{generate_opaque_token, hash_password, sha256_hex, verify_password};
 use crate::error::{CoreError, is_unique_violation};
 
-pub const ROLE_ADMIN: &str = "Admin";
-pub const ROLE_MODERATOR: &str = "Moderator";
-pub const ROLE_USER: &str = "User";
-pub const ROLE_VIEWER: &str = "Viewer";
-
-pub const ALL_PERMISSIONS: &[&str] = &[
-    "library.view",
-    "library.manage",
-    "library.delete",
-    "calendar.view",
-    "queue.view",
-    "queue.manage",
-    "system.settings",
-    "system.users",
-    "system.audit",
-];
-
-// Precomputed valid Argon2id PHC string used strictly to equalize latency on missing/disabled users.
 const DUMMY_PASSWORD_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRmb3J0aW1pbmc$AAAAAAAAAAAAAAAAAAAAAA";
 
@@ -793,39 +781,34 @@ async fn load_principal_conn<C: ConnectionTrait>(
             .push(rp.permission);
     }
 
-    let mut is_system_admin = false;
-    let mut permissions = BTreeSet::new();
-    let mut role_names = Vec::with_capacity(assigned_roles.len());
-
-    for role in &assigned_roles {
-        role_names.push(role.name.clone());
-        if role.is_system && role.name == ROLE_ADMIN {
-            is_system_admin = true;
-            for p in ALL_PERMISSIONS {
-                permissions.insert((*p).to_string());
+    let role_names: Vec<String> = assigned_roles.iter().map(|r| r.name.clone()).collect();
+    let role_policies: Vec<RolePolicy> = assigned_roles
+        .into_iter()
+        .map(|role| {
+            let perms = perms_by_role.remove(&role.id).unwrap_or_default();
+            RolePolicy {
+                name: role.name,
+                is_system: role.is_system,
+                permissions: perms,
             }
-        } else if let Some(list) = perms_by_role.get(&role.id) {
-            for p in list {
-                permissions.insert(p.clone());
-            }
-        }
-    }
+        })
+        .collect();
 
-    let overrides = user_permission_overrides::Entity::find()
+    let override_rows = user_permission_overrides::Entity::find()
         .filter(user_permission_overrides::Column::UserId.eq(&user.id))
         .all(conn)
         .await?;
-    for ov in overrides {
-        match ov.effect.parse::<PermissionEffect>() {
-            Ok(PermissionEffect::Grant) => {
-                permissions.insert(ov.permission);
-            }
-            Ok(PermissionEffect::Deny) if !is_system_admin => {
-                permissions.remove(&ov.permission);
-            }
-            _ => {}
+    let mut overrides = Vec::with_capacity(override_rows.len());
+    for ov in override_rows {
+        if let Ok(effect) = ov.effect.parse::<PermissionEffect>() {
+            overrides.push(PermissionOverride {
+                permission: ov.permission,
+                effect,
+            });
         }
     }
+
+    let permissions = compute_effective_permissions(&role_policies, &overrides);
 
     Ok(AuthPrincipal {
         user_id,
