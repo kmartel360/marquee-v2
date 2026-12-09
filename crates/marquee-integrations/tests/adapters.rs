@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use marquee_domain::{DownloadClientType, DownloadProtocol, MediaServerType, NotificationChannelType};
 use marquee_integrations::downloads::{
-    AddDownloadRequest, ClientConnection, build_download_client,
+    AddDownloadRequest, ClientConnection, ResolvedTorrentPayload, build_download_client,
+    extract_torrent_infohash, resolve_torrent_payload,
 };
-use marquee_integrations::http::{HttpClientFactory, reject_cloud_metadata_url};
+use marquee_integrations::http::{
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_bytes, reject_cloud_metadata_url,
+};
 use marquee_integrations::media_servers::{
     HttpMediaServerClient, MediaServerClient, MediaServerEvent, PathMapping,
 };
@@ -705,9 +708,10 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
         })))
         .mount(&sab_srv)
         .await;
-    Mock::given(method("GET"))
+    Mock::given(method("POST"))
         .and(path("/api"))
-        .and(query_param("mode", "addurl"))
+        .and(body_string_contains("mode=addurl"))
+        .and(body_string_contains("apikey=sab-key"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({ "status": true, "nzo_ids": ["SABnzbd_nzo_99"] })),
@@ -849,4 +853,192 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
         .await
         .unwrap();
     assert!(!completed_dir.join("Done.Movie.2024.mkv").exists());
+}
+
+#[tokio::test]
+async fn phase_2h3_session_caching_and_hardening_regression_tests() {
+    let http = HttpClientFactory::new_default();
+
+    // 1. qBittorrent session SID caching across test() + list_queue() (auth/login hit ONCE)
+    let qbit_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "SID=cached-qbit-sid; Path=/; HttpOnly")
+                .set_body_string("Ok."),
+        )
+        .expect(1)
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/version"))
+        .and(header("Cookie", "SID=cached-qbit-sid"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("v5.1.0"))
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(header("Cookie", "SID=cached-qbit-sid"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbit_srv)
+        .await;
+
+    let qbit_client = build_download_client(
+        http.clone(),
+        "qbit-cache",
+        "qBit Cached",
+        ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    assert!(qbit_client.test().await.unwrap().ok);
+    assert!(qbit_client.list_queue().await.unwrap().is_empty());
+
+    // 2. Transmission X-Transmission-Session-Id caching across test() + list_queue() (409 hit ONCE)
+    let tx_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("X-Transmission-Session-Id", "tx-cached-99"))
+        .and(body_partial_json(json!({ "method": "session-get" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": { "version": "4.0.6" }
+        })))
+        .mount(&tx_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("X-Transmission-Session-Id", "tx-cached-99"))
+        .and(body_partial_json(json!({ "method": "torrent-get" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": { "torrents": [] }
+        })))
+        .mount(&tx_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .respond_with(
+            ResponseTemplate::new(409).insert_header("X-Transmission-Session-Id", "tx-cached-99"),
+        )
+        .expect(1)
+        .with_priority(10)
+        .mount(&tx_srv)
+        .await;
+
+    let tx_client = build_download_client(
+        http.clone(),
+        "tx-cache",
+        "Transmission Cached",
+        ClientConnection {
+            client_type: DownloadClientType::Transmission,
+            base_url: tx_srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    assert!(tx_client.test().await.unwrap().ok);
+    assert!(tx_client.list_queue().await.unwrap().is_empty());
+
+    // 3. rTorrent rejects injected inline category syntax
+    let rt_client = build_download_client(
+        http.clone(),
+        "rt-sec",
+        "rTorrent",
+        ClientConnection {
+            client_type: DownloadClientType::Rtorrent,
+            base_url: "http://127.0.0.1:9".to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    let rt_err = rt_client
+        .add(&AddDownloadRequest {
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+                .to_string(),
+            torrent_bytes: None,
+            title: "Test".to_string(),
+            category: "movies;d.erase=".to_string(),
+            tags: Vec::new(),
+            paused: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+        })
+        .await
+        .expect_err("rTorrent must reject command-injection characters in category");
+    assert!(rt_err.to_string().contains("category"));
+
+    // 4. SABnzbd rejects destructive wildcards / comma lists in remove()
+    let sab_client = build_download_client(
+        http.clone(),
+        "sab-sec",
+        "SABnzbd",
+        ClientConnection {
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: "http://127.0.0.1:9".to_string(),
+            username: None,
+            secret: Some("k".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    assert!(sab_client.remove("all", true).await.is_err());
+    assert!(sab_client.remove("nzo_1,nzo_2", true).await.is_err());
+
+    // 5. Bencode .torrent infohash extraction + non-ASCII UTF-8 safety
+    let torrent_bytes =
+        b"d8:announce15:http://ex.local4:infod4:name4:test12:piece lengthi16384e6:pieces20:0123456789abcdefghijee";
+    let hash = extract_torrent_infohash(torrent_bytes).expect("infohash extracted");
+    assert_eq!(hash.len(), 40);
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let non_ascii = resolve_torrent_payload(&http, "日本語magnet:", false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        non_ascii,
+        ResolvedTorrentPayload::Url(ref s) if s == "日本語magnet:"
+    ));
+
+    // 6. resolve_torrent_payload blocks cloud metadata redirect (does NOT fall back to URL)
+    let ssrf_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redirect"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "http://169.254.169.254/latest/meta-data"),
+        )
+        .mount(&ssrf_srv)
+        .await;
+    assert!(
+        resolve_torrent_payload(&http, &format!("{}/redirect", ssrf_srv.uri()), false)
+            .await
+            .is_err()
+    );
+
+    // 7. read_limited_bytes enforces hard upper bound
+    let big_srv = MockServer::start().await;
+    let oversized = vec![b'x'; SMALL_MAX_RESPONSE_BYTES + 128];
+    Mock::given(method("GET"))
+        .and(path("/big"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+        .mount(&big_srv)
+        .await;
+    let client = http.get_or_build_no_redirects(false, None).await.unwrap();
+    let res = client
+        .get(format!("{}/big", big_srv.uri()))
+        .send()
+        .await
+        .unwrap();
+    assert!(read_limited_bytes(res, SMALL_MAX_RESPONSE_BYTES).await.is_err());
 }

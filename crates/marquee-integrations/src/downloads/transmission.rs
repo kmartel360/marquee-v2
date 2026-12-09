@@ -10,6 +10,9 @@ use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
     normalize_client_tags,
 };
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, cache_secret_digest, read_limited_json,
+};
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 
@@ -29,13 +32,22 @@ fn rpc_url(base_url: &str) -> String {
     }
 }
 
+fn session_cache_key(conn: &ClientConnection) -> String {
+    let url = rpc_url(&conn.base_url);
+    let user = conn.username.as_deref().unwrap_or("").trim();
+    let digest = cache_secret_digest(conn.secret.as_deref().unwrap_or(""));
+    format!("tx:{url}:{user}:{digest}")
+}
+
 async fn rpc_call(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     method: &str,
     arguments: Value,
 ) -> Result<Value> {
     let url = rpc_url(&conn.base_url);
+    let cache_key = session_cache_key(conn);
     let payload = json!({ "method": method, "arguments": arguments });
 
     let send = |session_id: Option<&str>| {
@@ -49,7 +61,8 @@ async fn rpc_call(
         req.send()
     };
 
-    let mut res = send(None)
+    let cached_sid = factory.cached_session_get(&cache_key).await;
+    let mut res = send(cached_sid.as_deref())
         .await
         .map_err(|e| e.without_url())
         .context("Transmission RPC request failed")?;
@@ -58,8 +71,11 @@ async fn rpc_call(
             .headers()
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
             .context("Transmission 409 missing X-Transmission-Session-Id header")?;
+        factory.cached_session_put(cache_key, sid.clone()).await;
         res = send(Some(&sid))
             .await
             .map_err(|e| e.without_url())
@@ -70,10 +86,8 @@ async fn rpc_call(
         bail!("Transmission RPC returned HTTP {}", res.status());
     }
 
-    let parsed: RpcResponse = res
-        .json()
+    let parsed: RpcResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid Transmission JSON")?;
     if parsed.result != "success" {
         bail!("Transmission RPC error: {}", parsed.result);
@@ -81,8 +95,12 @@ async fn rpc_call(
     Ok(parsed.arguments)
 }
 
-pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
-    let args = rpc_call(http, conn, "session-get", json!({})).await?;
+pub async fn test(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+) -> Result<ClientTestResult> {
+    let args = rpc_call(http, factory, conn, "session-get", json!({})).await?;
     let version = args
         .get("version")
         .and_then(Value::as_str)
@@ -98,6 +116,7 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
 
 pub async fn add_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
@@ -120,7 +139,7 @@ pub async fn add_download(
     raw_labels.extend(add.tags.iter().cloned());
     let labels = normalize_client_tags(&raw_labels);
 
-    let resp = rpc_call(http, conn, "torrent-add", args).await?;
+    let resp = rpc_call(http, factory, conn, "torrent-add", args).await?;
     let hash = resp
         .get("torrent-added")
         .or_else(|| resp.get("torrent-duplicate"))
@@ -128,11 +147,8 @@ pub async fn add_download(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    // Transmission does not accept `labels` on `torrent-add`; apply labels and ratio limits via
-    // `torrent-set`. (`seedIdleLimit` is an inactivity timeout, not total seeding time, so total
-    // seed-time limits are enforced by CDH via `secondsSeeding`.)
     if let Some(ref h) = hash {
-        let ratio_opt = add.seed_ratio_limit.filter(|r| *r >= 0.0);
+        let ratio_opt = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0);
         if !labels.is_empty() || ratio_opt.is_some() {
             let mut set_args = json!({ "ids": [h] });
             if !labels.is_empty() {
@@ -142,7 +158,12 @@ pub async fn add_download(
                 set_args["seedRatioLimit"] = json!(ratio);
                 set_args["seedRatioMode"] = json!(1);
             }
-            let _ = rpc_call(http, conn, "torrent-set", set_args).await;
+            if let Err(err) = rpc_call(http, factory, conn, "torrent-set", set_args).await {
+                if ratio_opt.is_some() {
+                    return Err(err).context("Transmission failed applying seed ratio limits");
+                }
+                tracing::warn!(hash = %h, error = ?err, "Transmission torrent-set labels ignored (server may be <3.0)");
+            }
         }
     }
 
@@ -151,12 +172,14 @@ pub async fn add_download(
 
 pub async fn fetch_queue(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     client_id: &str,
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
     let args = rpc_call(
         http,
+        factory,
         conn,
         "torrent-get",
         json!({
@@ -197,14 +220,14 @@ pub async fn fetch_queue(
                 .map(str::to_string);
             let status_num = t.get("status").and_then(Value::as_i64).unwrap_or(0);
             let pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
-            // Transmission error codes: 0 = OK, 1 = tracker warning, 2 = tracker error, 3 = local error.
             let status = if err_code >= 3 && pct < 1.0 {
                 "failed"
             } else {
                 match status_num {
                     0 if pct >= 1.0 => "completed",
                     0 => "paused",
-                    1..=3 => "queued",
+                    2 => "verifying",
+                    1 | 3 => "queued",
                     4 => "downloading",
                     5 | 6 => "seeding",
                     _ => "downloading",
@@ -258,7 +281,10 @@ pub async fn fetch_queue(
                 progress_pct: (pct * 100.0).clamp(0.0, 100.0),
                 download_speed_bps: rate_dl,
                 eta_seconds: eta,
-                seed_ratio: t.get("uploadRatio").and_then(Value::as_f64).filter(|r| *r >= 0.0),
+                seed_ratio: t
+                    .get("uploadRatio")
+                    .and_then(Value::as_f64)
+                    .filter(|r| r.is_finite() && *r >= 0.0),
                 seed_time_secs: t
                     .get("secondsSeeding")
                     .and_then(Value::as_i64)
@@ -276,12 +302,14 @@ pub async fn fetch_queue(
 
 pub async fn remove_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
     rpc_call(
         http,
+        factory,
         conn,
         "torrent-remove",
         json!({
@@ -295,11 +323,13 @@ pub async fn remove_download(
 
 pub async fn fetch_torrent_files(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
     let args = rpc_call(
         http,
+        factory,
         conn,
         "torrent-get",
         json!({
@@ -331,12 +361,14 @@ pub async fn fetch_torrent_files(
 
 pub async fn relocate_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     destination_path: &str,
 ) -> Result<()> {
     rpc_call(
         http,
+        factory,
         conn,
         "torrent-set-location",
         json!({
@@ -351,14 +383,16 @@ pub async fn relocate_download(
 
 pub async fn set_seed_limits(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     ratio: Option<f64>,
     _mins: Option<i32>,
 ) -> Result<()> {
-    if let Some(r) = ratio.filter(|r| *r >= 0.0) {
+    if let Some(r) = ratio.filter(|r| r.is_finite() && *r >= 0.0) {
         rpc_call(
             http,
+            factory,
             conn,
             "torrent-set",
             json!({

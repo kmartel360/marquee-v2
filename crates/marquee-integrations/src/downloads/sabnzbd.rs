@@ -4,7 +4,7 @@ use serde_json::Value;
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
-use crate::http::redact_url_secrets;
+use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_url_secrets};
 
 fn api_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
@@ -15,21 +15,25 @@ fn api_url(base_url: &str) -> String {
     }
 }
 
-async fn sab_get(
+async fn sab_request(
     http: &reqwest::Client,
     conn: &ClientConnection,
     params: &[(&str, String)],
+    use_post: bool,
 ) -> Result<Value> {
     let url = api_url(&conn.base_url);
-    let mut query: Vec<(&str, String)> = vec![("output", "json".to_string())];
+    let mut payload: Vec<(&str, String)> = vec![("output", "json".to_string())];
     if let Some(key) = conn.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        query.push(("apikey", key.to_string()));
+        payload.push(("apikey", key.to_string()));
     }
-    query.extend_from_slice(params);
+    payload.extend_from_slice(params);
 
-    let res = http
-        .get(&url)
-        .query(&query)
+    let req = if use_post {
+        http.post(&url).form(&payload)
+    } else {
+        http.get(&url).query(&payload)
+    };
+    let res = req
         .send()
         .await
         .map_err(|e| e.without_url())
@@ -38,15 +42,43 @@ async fn sab_get(
         bail!("SABnzbd returned HTTP {}", res.status());
     }
 
-    let val: Value = res
-        .json()
+    let val: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid SABnzbd JSON")?;
     if let Some(err) = val.get("error").and_then(Value::as_str) {
         bail!("SABnzbd error: {err}");
     }
     Ok(val)
+}
+
+async fn sab_get(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    params: &[(&str, String)],
+) -> Result<Value> {
+    sab_request(http, conn, params, false).await
+}
+
+async fn sab_post(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    params: &[(&str, String)],
+) -> Result<Value> {
+    sab_request(http, conn, params, true).await
+}
+
+fn validate_sab_nzo_id(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("all")
+        || trimmed.eq_ignore_ascii_case("failed")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("Invalid SABnzbd nzo_id");
+    }
+    Ok(trimmed)
 }
 
 pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
@@ -95,7 +127,7 @@ pub async fn add_download(
         params.push(("priority", "-2".to_string()));
     }
 
-    let val = sab_get(http, conn, &params).await?;
+    let val = sab_post(http, conn, &params).await?;
     if val.get("status").and_then(Value::as_bool) == Some(false) {
         bail!("SABnzbd rejected NZB URL");
     }
@@ -167,13 +199,30 @@ pub async fn fetch_queue(
                     .and_then(Value::as_str)
                     .unwrap_or("Unknown")
                     .to_string(),
-                category: s.get("cat").and_then(Value::as_str).map(str::to_string),
+                category: s
+                    .get("cat")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && *c != "*")
+                    .map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
                 status_detail,
-                size_bytes: (mb.max(0.0) * 1024.0 * 1024.0) as u64,
-                remaining_bytes: (mbleft.max(0.0) * 1024.0 * 1024.0) as u64,
-                progress_pct: pct.clamp(0.0, 100.0),
+                size_bytes: if mb.is_finite() {
+                    (mb.max(0.0) * 1024.0 * 1024.0) as u64
+                } else {
+                    0
+                },
+                remaining_bytes: if mbleft.is_finite() {
+                    (mbleft.max(0.0) * 1024.0 * 1024.0) as u64
+                } else {
+                    0
+                },
+                progress_pct: if pct.is_finite() {
+                    pct.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                },
                 download_speed_bps: slot_speed,
                 eta_seconds,
                 seed_ratio: None,
@@ -189,16 +238,16 @@ pub async fn fetch_queue(
     }
 
     // 2. Recent history (completed & failed jobs)
-    if let Ok(h_val) = sab_get(
+    let h_val = sab_get(
         http,
         conn,
         &[("mode", "history".to_string()), ("limit", "30".to_string())],
     )
-    .await
-        && let Some(slots) = h_val
-            .get("history")
-            .and_then(|h| h.get("slots"))
-            .and_then(Value::as_array)
+    .await?;
+    if let Some(slots) = h_val
+        .get("history")
+        .and_then(|h| h.get("slots"))
+        .and_then(Value::as_array)
     {
         for s in slots {
             let nzo_id = s
@@ -255,7 +304,12 @@ pub async fn fetch_queue(
                     .and_then(Value::as_str)
                     .unwrap_or("Unknown")
                     .to_string(),
-                category: s.get("category").and_then(Value::as_str).map(str::to_string),
+                category: s
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && *c != "*")
+                    .map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
                 status_detail,
@@ -289,25 +343,15 @@ pub async fn remove_download(
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
+    let nzo_id = validate_sab_nzo_id(external_id)?;
     let del_files = if delete_files { "1" } else { "0" };
-    let queue_res = sab_get(
+    let queue_res = sab_post(
         http,
         conn,
         &[
             ("mode", "queue".to_string()),
             ("name", "delete".to_string()),
-            ("value", external_id.to_string()),
-            ("del_files", del_files.to_string()),
-        ],
-    )
-    .await;
-    let hist_res = sab_get(
-        http,
-        conn,
-        &[
-            ("mode", "history".to_string()),
-            ("name", "delete".to_string()),
-            ("value", external_id.to_string()),
+            ("value", nzo_id.to_string()),
             ("del_files", del_files.to_string()),
         ],
     )
@@ -317,15 +361,30 @@ pub async fn remove_download(
         .ok()
         .and_then(|v| v.get("status").and_then(Value::as_bool))
         .unwrap_or(false);
+    if queue_ok {
+        return Ok(());
+    }
+
+    let hist_res = sab_post(
+        http,
+        conn,
+        &[
+            ("mode", "history".to_string()),
+            ("name", "delete".to_string()),
+            ("value", nzo_id.to_string()),
+            ("del_files", del_files.to_string()),
+        ],
+    )
+    .await;
     let hist_ok = hist_res
         .as_ref()
         .ok()
         .and_then(|v| v.get("status").and_then(Value::as_bool))
         .unwrap_or(false);
-    if !queue_ok && !hist_ok {
+    if !hist_ok {
         queue_res?;
         hist_res?;
-        bail!("SABnzbd did not delete item '{external_id}' from queue or history");
+        bail!("SABnzbd did not delete item '{nzo_id}' from queue or history");
     }
     Ok(())
 }

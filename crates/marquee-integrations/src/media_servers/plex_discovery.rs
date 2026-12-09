@@ -8,7 +8,10 @@ use url::form_urlencoded;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::http::{HttpClientFactory, reject_cloud_metadata_url};
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, read_limited_text,
+    reject_cloud_metadata_url,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlexPinResponse {
@@ -189,7 +192,7 @@ pub async fn create_discovery_pin(
 ) -> Result<PlexPinResponse> {
     let base = api_base_url.trim().trim_end_matches('/').to_string();
     reject_cloud_metadata_url(&base)?;
-    let client = http.build_no_redirects(false, None)?;
+    let client = http.get_or_build_no_redirects(false, None).await?;
     let url = format!("{base}/api/v2/pins?strong=true");
 
     let res = client
@@ -207,10 +210,8 @@ pub async fn create_discovery_pin(
         bail!("Plex PIN creation failed (HTTP {})", res.status());
     }
 
-    let pin: PlexPinApiResponse = res
-        .json()
+    let pin: PlexPinApiResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid JSON from Plex PIN endpoint")?;
 
     store
@@ -255,7 +256,7 @@ pub async fn poll_discovery_pin(
         bail!("Plex sign-in PIN belongs to another user");
     }
 
-    let client = http.build_no_redirects(false, None)?;
+    let client = http.get_or_build_no_redirects(false, None).await?;
     let pin_url = format!("{}/api/v2/pins/{pin_id}", pending.api_base_url);
 
     let pin_res = client
@@ -272,10 +273,8 @@ pub async fn poll_discovery_pin(
         bail!("Plex PIN check failed (HTTP {})", pin_res.status());
     }
 
-    let pin_data: PlexPinApiResponse = pin_res
-        .json()
+    let pin_data: PlexPinApiResponse = read_limited_json(pin_res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid JSON from Plex PIN poll")?;
 
     let Some(auth_token) = pin_data.auth_token.filter(|t| !t.trim().is_empty()) else {
@@ -300,10 +299,8 @@ pub async fn poll_discovery_pin(
         bail!("Plex server discovery failed (HTTP {})", res.status());
     }
 
-    let resources: Vec<PlexResourceApi> = res
-        .json()
+    let resources: Vec<PlexResourceApi> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid JSON from Plex resources")?;
 
     // Consume the PIN only after resource discovery succeeds so transient failures can retry.
@@ -334,7 +331,8 @@ pub async fn poll_discovery_pin(
         let mut connections: Vec<DiscoveredPlexConnection> = Vec::new();
         for conn in resource.connections {
             let uri = conn.uri.trim().trim_end_matches('/').to_string();
-            if uri.is_empty() || seen_uris.contains(&uri) {
+            if uri.is_empty() || seen_uris.contains(&uri) || reject_cloud_metadata_url(&uri).is_err()
+            {
                 continue;
             }
             seen_uris.push(uri.clone());
@@ -427,7 +425,7 @@ pub async fn fetch_server_users(
     };
 
     reject_cloud_metadata_url(&api_base_url)?;
-    let client = http.build_no_redirects(false, None)?;
+    let client = http.get_or_build_no_redirects(false, None).await?;
 
     let mut users: Vec<DiscoveredPlexUser> = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -445,7 +443,7 @@ pub async fn fetch_server_users(
         .context("Failed to fetch Plex account profile")?;
 
     if owner_res.status().is_success()
-        && let Ok(owner) = owner_res.json::<PlexUserApi>().await
+        && let Ok(owner) = read_limited_json::<PlexUserApi>(owner_res, DEFAULT_MAX_RESPONSE_BYTES).await
     {
         let plex_id = owner.id.to_string();
         let username = owner
@@ -480,7 +478,9 @@ pub async fn fetch_server_users(
         .context("Failed to fetch Plex shared users")?;
 
     if shared_res.status().is_success() {
-        let xml = shared_res.text().await.unwrap_or_default();
+        let xml = read_limited_text(shared_res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
         for shared in parse_plex_shared_users_xml(&xml, target_machine) {
             if seen_ids.insert(shared.plex_id.clone()) {
                 users.push(shared);
@@ -585,7 +585,11 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
                     });
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "Malformed XML in Plex shared users response");
+                break;
+            }
             _ => {}
         }
         buf.clear();

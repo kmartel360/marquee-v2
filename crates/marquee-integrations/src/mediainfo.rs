@@ -1,13 +1,16 @@
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 
 const DEFAULT_MAX_CONCURRENT_FFPROBE: usize = 4;
+const MAX_FFPROBE_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct ProbedMediaInfo {
@@ -51,9 +54,11 @@ impl MediaInfoProber {
     }
 
     /// Run `ffprobe` on a media file and extract real technical metadata.
-    /// Returns `None` if `ffprobe` is not installed, times out, or fails cleanly.
+    /// Restricts protocols strictly to `file` (no network SSRF via crafted playlists/atoms),
+    /// detaches stdin/stderr, and caps stdout at 8 MiB.
     pub async fn probe_file(&self, path: &Path) -> Option<ProbedMediaInfo> {
-        let is_file = tokio::fs::metadata(path)
+        let canonical = tokio::fs::canonicalize(path).await.ok()?;
+        let is_file = tokio::fs::metadata(&canonical)
             .await
             .map(|m| m.is_file())
             .unwrap_or(false);
@@ -61,47 +66,86 @@ impl MediaInfoProber {
             return None;
         }
 
+        let input_arg = format!("file:{}", canonical.display());
         let _permit = self.semaphore.acquire().await.ok()?;
 
         let mut cmd = Command::new("ffprobe");
         cmd.args([
             "-v",
             "quiet",
+            "-protocol_whitelist",
+            "file",
             "-print_format",
             "json",
             "-show_format",
             "-show_streams",
             "-i",
         ])
-        .arg(path)
+        .arg(&input_arg)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
         .kill_on_drop(true);
 
-        let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(path = %path.display(), error = %err, "ffprobe execution failed");
+                    tracing::warn!(path = %canonical.display(), error = %err, "ffprobe spawn failed");
                 }
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(path = %path.display(), "ffprobe timed out after 15s");
                 return None;
             }
         };
 
-        if !output.status.success() {
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        };
+
+        let read_fut = async {
+            let mut limited = stdout.take((MAX_FFPROBE_STDOUT_BYTES + 1) as u64);
+            let mut buf = Vec::new();
+            limited.read_to_end(&mut buf).await?;
+            if buf.len() > MAX_FFPROBE_STDOUT_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "ffprobe stdout exceeded 8 MiB limit",
+                ));
+            }
+            let status = child.wait().await?;
+            Ok((status, buf))
+        };
+
+        let (status, stdout_bytes) = match tokio::time::timeout(Duration::from_secs(15), read_fut).await
+        {
+            Ok(Ok((st, bytes))) => (st, bytes),
+            Ok(Err(err)) => {
+                tracing::warn!(path = %canonical.display(), error = %err, "ffprobe read failed");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(path = %canonical.display(), "ffprobe timed out after 15s");
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return None;
+            }
+        };
+
+        if !status.success() {
             tracing::warn!(
-                path = %path.display(),
-                status = ?output.status.code(),
+                path = %canonical.display(),
+                status = ?status.code(),
                 "ffprobe exited with non-zero status"
             );
             return None;
         }
 
-        let parsed = parse_ffprobe_json(&output.stdout);
+        let parsed = parse_ffprobe_json(&stdout_bytes);
         if parsed.is_none() {
-            tracing::debug!(path = %path.display(), "failed to parse ffprobe JSON output");
+            tracing::debug!(path = %canonical.display(), "failed to parse ffprobe JSON output");
         }
         parsed
     }
@@ -136,6 +180,10 @@ struct FfprobeDisposition {
     default: Option<i32>,
     #[serde(default)]
     comment: Option<i32>,
+    #[serde(default)]
+    visual_impaired: Option<i32>,
+    #[serde(default)]
+    descriptions: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -178,13 +226,16 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Option<ProbedMediaInfo> {
     for stream in &parsed.streams {
         match stream.codec_type.as_deref() {
             Some("video") if info.video_codec.is_none() => {
-                // Skip attached cover art streams (disposition.attached_pic or mjpeg/png)
+                // Skip attached cover art streams (disposition.attached_pic or still-image codecs)
                 if stream
                     .disposition
                     .as_ref()
                     .and_then(|d| d.attached_pic)
                     == Some(1)
-                    || matches!(stream.codec_name.as_deref(), Some("mjpeg" | "png"))
+                    || matches!(
+                        stream.codec_name.as_deref(),
+                        Some("mjpeg" | "png" | "webp" | "bmp" | "gif")
+                    )
                 {
                     continue;
                 }
@@ -248,7 +299,9 @@ fn classify_video_bit_depth(stream: &FfprobeStream) -> Option<u8> {
         return Some(bits);
     }
     let pix = stream.pix_fmt.as_deref()?.to_ascii_lowercase();
-    if pix.contains("12le") || pix.contains("12be") || pix.contains("p12") {
+    if pix.contains("16le") || pix.contains("16be") || pix.contains("p16") {
+        Some(16)
+    } else if pix.contains("12le") || pix.contains("12be") || pix.contains("p12") {
         Some(12)
     } else if pix.contains("10le") || pix.contains("10be") || pix.contains("p10") {
         Some(10)
@@ -262,11 +315,10 @@ fn classify_video_bit_depth(stream: &FfprobeStream) -> Option<u8> {
 fn score_audio_stream(stream: &FfprobeStream, codec: Option<&str>) -> i32 {
     let mut score = 0i32;
 
-    let is_comment_disp = stream
-        .disposition
-        .as_ref()
-        .and_then(|d| d.comment)
-        == Some(1);
+    let disp = stream.disposition.as_ref();
+    let is_comment_disp = disp.and_then(|d| d.comment) == Some(1)
+        || disp.and_then(|d| d.visual_impaired) == Some(1)
+        || disp.and_then(|d| d.descriptions) == Some(1);
     let title_lower = stream
         .tags
         .as_ref()
@@ -398,7 +450,7 @@ fn classify_audio_codec(codec: Option<&str>, profile: Option<&str>) -> Option<St
         "flac" => Some("FLAC".to_string()),
         "aac" => Some("AAC".to_string()),
         "opus" => Some("Opus".to_string()),
-        "pcm_s16le" | "pcm_s24le" | "pcm_bluray" => Some("PCM".to_string()),
+        c_str if c_str.starts_with("pcm_") => Some("PCM".to_string()),
         other => Some(other.to_ascii_uppercase()),
     }
 }
@@ -408,8 +460,12 @@ fn classify_audio_channels(channels: Option<u32>, layout: Option<&str>) -> Optio
         let lower = l.to_ascii_lowercase();
         if lower.contains("7.1") {
             return Some("7.1".to_string());
+        } else if lower.contains("6.1") {
+            return Some("6.1".to_string());
         } else if lower.contains("5.1") {
             return Some("5.1".to_string());
+        } else if lower.contains("2.1") {
+            return Some("2.1".to_string());
         } else if lower.contains("stereo") || lower.contains("2.0") {
             return Some("2.0".to_string());
         } else if lower.contains("mono") || lower.contains("1.0") {
@@ -417,8 +473,11 @@ fn classify_audio_channels(channels: Option<u32>, layout: Option<&str>) -> Optio
         }
     }
     match channels? {
+        0 => None,
         8 => Some("7.1".to_string()),
+        7 => Some("6.1".to_string()),
         6 => Some("5.1".to_string()),
+        3 => Some("2.1".to_string()),
         2 => Some("2.0".to_string()),
         1 => Some("1.0".to_string()),
         n => Some(format!("{n}.0")),

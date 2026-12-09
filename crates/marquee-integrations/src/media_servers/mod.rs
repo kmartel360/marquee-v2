@@ -117,30 +117,48 @@ impl MediaServerClient for HttpMediaServerClient {
 /// using longest-prefix matching.
 pub fn apply_path_mappings(local_path: &str, mappings: &[PathMapping]) -> String {
     let normalized = local_path.replace('\\', "/");
-    let mut best: Option<(&PathMapping, usize)> = None;
+    let mut best: Option<(&PathMapping, usize, usize)> = None;
 
     for mapping in mappings {
         let lp = mapping.local_prefix.trim().replace('\\', "/");
-        let lp_trimmed = lp.trim_end_matches('/');
-        if lp_trimmed.is_empty() {
+        if lp.is_empty() {
             continue;
         }
-        let matches =
-            normalized == lp_trimmed || normalized.starts_with(&format!("{lp_trimmed}/"));
-        if matches && best.is_none_or(|(_, len)| lp_trimmed.len() > len) {
-            best = Some((mapping, lp_trimmed.len()));
+        let (matched, score_len, strip_len) = if lp == "/" {
+            (normalized.starts_with('/'), 1usize, 0usize)
+        } else {
+            let lp_trimmed = lp.trim_end_matches('/');
+            if lp_trimmed.is_empty() {
+                (false, 0, 0)
+            } else {
+                let is_match =
+                    normalized == lp_trimmed || normalized.starts_with(&format!("{lp_trimmed}/"));
+                (is_match, lp_trimmed.len(), lp_trimmed.len())
+            }
+        };
+        if matched && best.is_none_or(|(_, len, _)| score_len > len) {
+            best = Some((mapping, score_len, strip_len));
         }
     }
 
-    if let Some((mapping, prefix_len)) = best {
-        let rp = mapping
-            .remote_prefix
-            .trim()
+    if let Some((mapping, _, strip_len)) = best {
+        let raw_rp = mapping.remote_prefix.trim();
+        let use_backslash = raw_rp.contains('\\');
+        let rp = raw_rp
             .replace('\\', "/")
             .trim_end_matches('/')
             .to_string();
-        let rest = &normalized[prefix_len..];
-        format!("{rp}{rest}")
+        let rest = &normalized[strip_len..];
+        let joined = if rest.is_empty() || rest.starts_with('/') {
+            format!("{rp}{rest}")
+        } else {
+            format!("{rp}/{rest}")
+        };
+        if use_backslash {
+            joined.replace('/', "\\")
+        } else {
+            joined
+        }
     } else {
         normalized
     }

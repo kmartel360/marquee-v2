@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use reqwest::StatusCode;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,8 +9,12 @@ use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
+    starts_with_ascii_ci,
 };
-use crate::http::redact_url_secrets;
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, cache_secret_digest, read_limited_json,
+    redact_url_secrets,
+};
 
 #[derive(Deserialize)]
 struct DelugeRpcResponse {
@@ -26,7 +31,23 @@ fn rpc_url(base_url: &str) -> String {
     }
 }
 
-async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option<String>> {
+fn session_cache_key(conn: &ClientConnection) -> String {
+    let url = rpc_url(&conn.base_url);
+    let digest = cache_secret_digest(conn.secret.as_deref().unwrap_or(""));
+    format!("deluge:{url}:{digest}")
+}
+
+async fn login(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    force_refresh: bool,
+) -> Result<Option<String>> {
+    let cache_key = session_cache_key(conn);
+    if !force_refresh && let Some(cached) = factory.cached_session_get(&cache_key).await {
+        return Ok(Some(cached));
+    }
+
     let url = rpc_url(&conn.base_url);
     let password = conn.secret.as_deref().unwrap_or("");
     let res = http
@@ -51,13 +72,12 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
         .iter()
         .filter_map(|v| v.to_str().ok())
         .filter_map(|s| s.split(';').next())
+        .map(str::trim)
         .find(|pair| pair.starts_with("_session_id="))
         .map(str::to_string);
 
-    let parsed: DelugeRpcResponse = res
-        .json()
+    let parsed: DelugeRpcResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid Deluge auth JSON")?;
     if parsed.error.is_some() || parsed.result == Some(Value::Bool(false)) {
         bail!("Deluge rejected password");
@@ -65,9 +85,9 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
 
     // Fresh or restarted Deluge Web UI instances often start disconnected from `deluged`.
     if let Ok(Value::Bool(false)) =
-        rpc_call(http, conn, cookie.as_deref(), "web.connected", json!([])).await
+        rpc_call_raw(http, conn, cookie.as_deref(), "web.connected", json!([])).await
         && let Ok(Value::Array(hosts)) =
-            rpc_call(http, conn, cookie.as_deref(), "web.get_hosts", json!([])).await
+            rpc_call_raw(http, conn, cookie.as_deref(), "web.get_hosts", json!([])).await
     {
         let host_id = hosts
             .iter()
@@ -81,14 +101,18 @@ async fn login(http: &reqwest::Client, conn: &ClientConnection) -> Result<Option
             .and_then(Value::as_str);
 
         if let Some(id) = host_id {
-            let _ = rpc_call(http, conn, cookie.as_deref(), "web.connect", json!([id])).await;
+            let _ = rpc_call_raw(http, conn, cookie.as_deref(), "web.connect", json!([id])).await;
         }
+    }
+
+    if let Some(ref c) = cookie {
+        factory.cached_session_put(cache_key, c.clone()).await;
     }
 
     Ok(cookie)
 }
 
-async fn rpc_call(
+async fn rpc_call_raw(
     http: &reqwest::Client,
     conn: &ClientConnection,
     cookie: Option<&str>,
@@ -110,12 +134,13 @@ async fn rpc_call(
         .map_err(|e| e.without_url())
         .with_context(|| format!("Deluge RPC '{method}' failed"))?;
     if !res.status().is_success() {
-        bail!("Deluge RPC '{method}' returned HTTP {}", res.status());
+        bail!(
+            "Deluge RPC '{method}' returned HTTP {}",
+            res.status()
+        );
     }
-    let parsed: DelugeRpcResponse = res
-        .json()
+    let parsed: DelugeRpcResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid Deluge JSON")?;
     if let Some(err) = parsed.error {
         bail!("Deluge RPC '{method}' error: {err}");
@@ -123,20 +148,48 @@ async fn rpc_call(
     Ok(parsed.result.unwrap_or(Value::Null))
 }
 
-pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
-    let cookie = login(http, conn).await?;
+async fn rpc_call(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let cookie = login(http, factory, conn, false).await?;
+    match rpc_call_raw(http, conn, cookie.as_deref(), method, params.clone()).await {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            let auth_expired = msg.contains("not authenticated")
+                || msg.contains(&StatusCode::UNAUTHORIZED.as_u16().to_string())
+                || msg.contains(&StatusCode::FORBIDDEN.as_u16().to_string());
+            if auth_expired {
+                factory.cached_session_invalidate(&session_cache_key(conn)).await;
+                let fresh = login(http, factory, conn, true).await?;
+                rpc_call_raw(http, conn, fresh.as_deref(), method, params).await
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+pub async fn test(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+) -> Result<ClientTestResult> {
     // Deluge 2.x replaced `daemon.info` with `daemon.get_version`; try 2.x first and fall back to 1.x.
-    let version_val =
-        match rpc_call(http, conn, cookie.as_deref(), "daemon.get_version", json!([])).await {
-            Ok(v) => v,
-            Err(v2_err) => rpc_call(http, conn, cookie.as_deref(), "daemon.info", json!([]))
-                .await
-                .map_err(|v1_err| {
-                    anyhow::anyhow!(
-                        "Deluge Web UI authenticated, but daemon version check failed (is deluged connected?): {v2_err}; fallback daemon.info: {v1_err}"
-                    )
-                })?,
-        };
+    let version_val = match rpc_call(http, factory, conn, "daemon.get_version", json!([])).await {
+        Ok(v) => v,
+        Err(v2_err) => rpc_call(http, factory, conn, "daemon.info", json!([]))
+            .await
+            .map_err(|v1_err| {
+                anyhow::anyhow!(
+                    "Deluge Web UI authenticated, but daemon version check failed (is deluged connected?): {v2_err}; fallback daemon.info: {v1_err}"
+                )
+            })?,
+    };
     let version = version_val
         .as_str()
         .map(str::to_string)
@@ -151,12 +204,22 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
     })
 }
 
+fn sanitize_deluge_label(raw: &str) -> Option<String> {
+    let out: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
 pub async fn add_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let cookie = login(http, conn).await?;
     let options = json!({ "add_paused": add.paused });
 
     let (method, params) = if let Some(bytes) = &add.torrent_bytes {
@@ -181,45 +244,39 @@ pub async fn add_download(
             "core.add_torrent_file",
             json!([filename, BASE64_STANDARD.encode(bytes), options]),
         )
-    } else if add
-        .download_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("magnet:")
-    {
+    } else if starts_with_ascii_ci(add.download_url.trim(), b"magnet:") {
         ("core.add_torrent_magnet", json!([add.download_url, options]))
     } else {
         ("core.add_torrent_url", json!([add.download_url, options]))
     };
 
-    let hash_val = rpc_call(http, conn, cookie.as_deref(), method, params).await?;
+    let hash_val = rpc_call(http, factory, conn, method, params).await?;
 
     let hash = hash_val.as_str().map(str::to_string);
     if let Some(ref h) = hash {
-        let cat = add.category.trim();
-        if !cat.is_empty() {
-            let _ = rpc_call(http, conn, cookie.as_deref(), "label.add", json!([cat])).await;
-            let _ = rpc_call(
-                http,
-                conn,
-                cookie.as_deref(),
-                "label.set_torrent",
-                json!([h, cat]),
-            )
-            .await;
+        if let Some(cat_label) = sanitize_deluge_label(&add.category) {
+            if let Err(err) = rpc_call(http, factory, conn, "label.add", json!([cat_label])).await {
+                tracing::debug!(label = %cat_label, error = ?err, "Deluge label.add skipped");
+            }
+            if let Err(err) =
+                rpc_call(http, factory, conn, "label.set_torrent", json!([h, cat_label])).await
+            {
+                tracing::warn!(hash = %h, label = %cat_label, error = ?err, "Deluge label.set_torrent failed");
+            }
         }
-        if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
-            let _ = rpc_call(
+        if let Some(ratio) = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0) {
+            rpc_call(
                 http,
+                factory,
                 conn,
-                cookie.as_deref(),
                 "core.set_torrent_options",
                 json!([[h], {
                     "stop_at_ratio": true,
                     "stop_ratio": ratio
                 }]),
             )
-            .await;
+            .await
+            .context("Deluge core.set_torrent_options failed")?;
         }
     }
 
@@ -228,15 +285,15 @@ pub async fn add_download(
 
 pub async fn fetch_queue(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     client_id: &str,
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
-    let cookie = login(http, conn).await?;
     let result = rpc_call(
         http,
+        factory,
         conn,
-        cookie.as_deref(),
         "core.get_torrents_status",
         json!([
             {},
@@ -278,10 +335,12 @@ pub async fn fetch_queue(
             let status = match state {
                 "Error" => "failed",
                 "Moving" => "moving",
+                "Checking" => "verifying",
                 "Paused" if progress >= 100.0 => "completed",
                 "Paused" => "paused",
                 "Seeding" => "seeding",
-                "Queued" | "Checking" => "queued",
+                "Queued" if progress >= 100.0 => "seeding",
+                "Queued" => "queued",
                 _ => "downloading",
             };
             let save_path = t
@@ -330,7 +389,10 @@ pub async fn fetch_queue(
                 progress_pct: progress.clamp(0.0, 100.0),
                 download_speed_bps: dl_rate,
                 eta_seconds: t.get("eta").and_then(Value::as_i64).filter(|&e| e > 0),
-                seed_ratio: t.get("ratio").and_then(Value::as_f64).filter(|r| *r >= 0.0),
+                seed_ratio: t
+                    .get("ratio")
+                    .and_then(Value::as_f64)
+                    .filter(|r| r.is_finite() && *r >= 0.0),
                 seed_time_secs: t
                     .get("seeding_time")
                     .and_then(Value::as_i64)
@@ -348,32 +410,35 @@ pub async fn fetch_queue(
 
 pub async fn remove_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
-    let cookie = login(http, conn).await?;
-    rpc_call(
+    let val = rpc_call(
         http,
+        factory,
         conn,
-        cookie.as_deref(),
         "core.remove_torrent",
         json!([external_id, delete_files]),
     )
     .await?;
+    if val.as_bool() == Some(false) {
+        bail!("Deluge failed to remove torrent '{external_id}'");
+    }
     Ok(())
 }
 
 pub async fn fetch_torrent_files(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
-    let cookie = login(http, conn).await?;
     let val = rpc_call(
         http,
+        factory,
         conn,
-        cookie.as_deref(),
         "core.get_torrent_status",
         json!([external_id, ["files"]]),
     )
@@ -395,15 +460,15 @@ pub async fn fetch_torrent_files(
 
 pub async fn relocate_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     destination_path: &str,
 ) -> Result<()> {
-    let cookie = login(http, conn).await?;
     rpc_call(
         http,
+        factory,
         conn,
-        cookie.as_deref(),
         "core.move_storage",
         json!([[external_id], destination_path]),
     )
@@ -413,17 +478,17 @@ pub async fn relocate_download(
 
 pub async fn set_seed_limits(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     ratio: Option<f64>,
     _mins: Option<i32>,
 ) -> Result<()> {
-    if let Some(r) = ratio.filter(|r| *r >= 0.0) {
-        let cookie = login(http, conn).await?;
+    if let Some(r) = ratio.filter(|r| r.is_finite() && *r >= 0.0) {
         rpc_call(
             http,
+            factory,
             conn,
-            cookie.as_deref(),
             "core.set_torrent_options",
             json!([[external_id], {
                 "stop_at_ratio": true,

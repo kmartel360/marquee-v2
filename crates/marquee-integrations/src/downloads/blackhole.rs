@@ -1,14 +1,16 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use marquee_domain::DownloadClientType;
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, client_protocol,
+    starts_with_ascii_ci,
 };
-use crate::http::reject_cloud_metadata_url;
+use crate::http::{read_limited_bytes, reject_cloud_metadata_url};
 
 const MAX_BLACKHOLE_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -60,6 +62,35 @@ async fn inspect_dir(path: &str) -> DirHealth {
     }
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename_stem(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -71,10 +102,13 @@ fn sanitize_filename_stem(raw: &str) -> String {
     }
     let trimmed = out.trim().trim_matches('.');
     let truncated: String = trimmed.chars().take(180).collect();
-    if truncated.is_empty() {
+    let final_stem = truncated.trim_end_matches(['.', ' ', '\t']);
+    if final_stem.is_empty() {
         "marquee-download".to_string()
+    } else if is_windows_reserved_stem(final_stem) {
+        format!("_{final_stem}")
     } else {
-        truncated
+        final_stem.to_string()
     }
 }
 
@@ -137,17 +171,24 @@ pub async fn add_download(
         );
     }
 
+    let watch_canonical = tokio::fs::canonicalize(watch_dir)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to canonicalize Blackhole watch folder {}",
+                watch_dir.display()
+            )
+        })?;
+
     let target_dir: PathBuf = if !add.category.trim().is_empty() {
         let cat_dir = watch_dir.join(sanitize_filename_stem(add.category.trim()));
-        let cat_is_dir = tokio::fs::metadata(&cat_dir)
-            .await
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if cat_is_dir {
-            cat_dir
-        } else {
-            watch_dir.to_path_buf()
-        }
+        let cat_inside = match tokio::fs::canonicalize(&cat_dir).await {
+            Ok(cat_canon) if cat_canon.is_dir() && cat_canon.starts_with(&watch_canonical) => {
+                Some(cat_dir)
+            }
+            _ => None,
+        };
+        cat_inside.unwrap_or_else(|| watch_dir.to_path_buf())
     } else {
         watch_dir.to_path_buf()
     };
@@ -155,7 +196,7 @@ pub async fn add_download(
     let stem = sanitize_filename_stem(&add.title);
     let url = add.download_url.trim();
 
-    let is_magnet = |u: &str| u.len() >= 7 && u[..7].eq_ignore_ascii_case("magnet:");
+    let is_magnet = |u: &str| starts_with_ascii_ci(u, b"magnet:");
 
     let (ext, bytes): (&str, Vec<u8>) = if conn.client_type == DownloadClientType::TorrentBlackhole
         && let Some(prefetched) = &add.torrent_bytes
@@ -210,25 +251,11 @@ pub async fn add_download(
         if let Some(magnet) = resolved_magnet {
             ("magnet", magnet.into_bytes())
         } else {
-            let mut res =
+            let res =
                 final_res.context("Too many redirects while fetching release file for Blackhole")?;
-            if let Some(len) = res.content_length()
-                && len > MAX_BLACKHOLE_FILE_BYTES as u64
-            {
-                bail!("Release file exceeds 16 MB Blackhole limit");
-            }
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk) = res
-                .chunk()
+            let buf = read_limited_bytes(res, MAX_BLACKHOLE_FILE_BYTES)
                 .await
-                .map_err(|e| e.without_url())
-                .context("Failed to read release file bytes")?
-            {
-                if buf.len().saturating_add(chunk.len()) > MAX_BLACKHOLE_FILE_BYTES {
-                    bail!("Release file exceeds 16 MB Blackhole limit");
-                }
-                buf.extend_from_slice(&chunk);
-            }
+                .context("Release file exceeds 16 MB Blackhole limit or failed reading")?;
             let ext = match conn.client_type {
                 DownloadClientType::UsenetBlackhole => "nzb",
                 _ => "torrent",
@@ -238,13 +265,36 @@ pub async fn add_download(
     };
 
     let dest_path = target_dir.join(format!("{stem}.{ext}"));
-    let tmp_path = target_dir.join(format!(".{stem}.{ext}.tmp"));
-    tokio::fs::write(&tmp_path, &bytes)
-        .await
-        .with_context(|| format!("Failed to write Blackhole temp file {}", tmp_path.display()))?;
-    tokio::fs::rename(&tmp_path, &dest_path)
-        .await
-        .with_context(|| format!("Failed to finalize Blackhole file {}", dest_path.display()))?;
+    let unique = Uuid::new_v4().simple();
+    let tmp_path = target_dir.join(format!(".{stem}.{unique}.tmp"));
+    let write_res: Result<()> = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await
+            .with_context(|| {
+                format!("Failed to create Blackhole temp file {}", tmp_path.display())
+            })?;
+        file.write_all(&bytes)
+            .await
+            .with_context(|| format!("Failed to write Blackhole temp file {}", tmp_path.display()))?;
+        file.flush()
+            .await
+            .with_context(|| format!("Failed to flush Blackhole temp file {}", tmp_path.display()))?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(e);
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(e).with_context(|| {
+            format!("Failed to finalize Blackhole file {}", dest_path.display())
+        });
+    }
 
     Ok(Some(stem))
 }
@@ -348,13 +398,13 @@ pub async fn remove_download(
     };
 
     let base = tokio::fs::canonicalize(completed_raw).await?;
-    // Reject path traversal components in external_id before touching the filesystem.
-    if external_id.is_empty()
-        || external_id == "."
-        || external_id == ".."
-        || external_id.contains('/')
-        || external_id.contains('\\')
-    {
+    // Reject path traversal components or non-filename inputs before touching the filesystem.
+    let mut comps = Path::new(external_id).components();
+    let is_single_normal = matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    if !is_single_normal || external_id.contains('/') || external_id.contains('\\') {
         bail!("Refusing to delete path outside Blackhole completed folder");
     }
     let candidate = base.join(external_id);

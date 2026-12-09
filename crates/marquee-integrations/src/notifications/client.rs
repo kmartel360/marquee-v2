@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use url::Url;
 
 use marquee_domain::NotificationChannelType;
 
-use crate::http::{HttpClientFactory, reject_cloud_metadata_url};
+use crate::http::{
+    HttpClientFactory, read_limited_text, redact_url_secrets, reject_cloud_metadata_url,
+};
 
 use super::{ChannelPublicConfig, ChannelSecretConfig, NotificationPayload, hmac_sha256_hex};
 
@@ -20,7 +23,7 @@ pub async fn send_notification(
     allow_insecure_tls: bool,
     payload: &NotificationPayload,
 ) -> Result<()> {
-    let client = http.build_no_redirects(allow_insecure_tls, None)?;
+    let client = http.get_or_build_no_redirects(allow_insecure_tls, None).await?;
 
     match channel_type {
         NotificationChannelType::Discord => send_discord(&client, pub_cfg, sec_cfg, payload).await,
@@ -52,27 +55,38 @@ async fn send_discord(
 
     let detail_fields = extract_detail_fields(payload.details.as_ref());
     let discord_title: String = payload.title.chars().take(256).collect();
-    let discord_desc: String = payload.message.chars().take(4096).collect();
+    let footer_text = format!("Marquee · {}", payload.event.as_str());
+    let base_chars = discord_title.chars().count() + footer_text.chars().count();
+    let mut fields_json = Vec::new();
+    let mut field_chars = 0usize;
+    for (name, value) in detail_fields {
+        let name_trunc: String = name.chars().take(256).collect();
+        let val_trunc: String = value.chars().take(1024).collect();
+        let entry_chars = name_trunc.chars().count() + val_trunc.chars().count();
+        if base_chars + field_chars + entry_chars > 5800 {
+            break;
+        }
+        field_chars += entry_chars;
+        fields_json.push(json!({
+            "name": name_trunc,
+            "value": val_trunc,
+            "inline": val_trunc.chars().count() <= 40,
+        }));
+    }
+    let desc_budget = 6000usize
+        .saturating_sub(base_chars)
+        .saturating_sub(field_chars)
+        .min(4096);
+    let discord_desc: String = payload.message.chars().take(desc_budget).collect();
     let mut embed = json!({
         "title": discord_title,
         "description": discord_desc,
         "color": payload.event.discord_color(),
-        "footer": { "text": format!("Marquee · {}", payload.event.as_str()) },
+        "footer": { "text": footer_text },
         "timestamp": payload.timestamp.to_rfc3339(),
     });
-    if !detail_fields.is_empty() {
-        embed["fields"] = Value::Array(
-            detail_fields
-                .into_iter()
-                .map(|(name, value)| {
-                    json!({
-                        "name": name,
-                        "value": value,
-                        "inline": value.len() <= 40,
-                    })
-                })
-                .collect(),
-        );
+    if !fields_json.is_empty() {
+        embed["fields"] = Value::Array(fields_json);
     }
 
     let mut body = json!({ "embeds": [embed] });
@@ -82,7 +96,8 @@ async fn send_discord(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        body["username"] = json!(username);
+        let truncated_user: String = username.chars().take(80).collect();
+        body["username"] = json!(truncated_user);
     }
 
     let res = client
@@ -94,7 +109,7 @@ async fn send_discord(
         .context("Failed to deliver Discord webhook")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Discord", res).await);
+        bail!("{}", format_http_error("Discord", res, &[url]).await);
     }
     Ok(())
 }
@@ -113,64 +128,46 @@ async fn send_ntfy(
         .context("ntfy topic URL is required")?;
     reject_cloud_metadata_url(raw_url)?;
 
-    let parsed = url::Url::parse(raw_url).context("Invalid ntfy topic URL")?;
+    let parsed = Url::parse(raw_url).context("Invalid ntfy topic URL")?;
     let segments: Vec<&str> = parsed
         .path_segments()
         .map(|s| s.filter(|seg| !seg.is_empty()).collect())
         .unwrap_or_default();
-    let topic = segments.last().map(|s| (*s).to_string());
-
-    let mut req = if let Some(topic_name) = topic {
-        // Use ntfy's JSON publish endpoint so non-ASCII UTF-8 / emoji titles work reliably
-        // without violating HTTP header ASCII restrictions.
-        // Preserve any reverse-proxy subpath preceding the topic segment.
-        let prefix_segments = &segments[..segments.len() - 1];
-        let mut root = parsed.clone();
-        if prefix_segments.is_empty() {
-            root.set_path("/");
-        } else {
-            root.set_path(&format!("/{}/", prefix_segments.join("/")));
-        }
-        root.set_query(None);
-        root.set_fragment(None);
-        let full_message = format_plain_message(&payload.message, payload.details.as_ref());
-        let mut body = json!({
-            "topic": topic_name,
-            "title": payload.title.replace(['\r', '\n'], " "),
-            "message": full_message,
-            "tags": ["marquee", payload.event.as_str()],
-        });
-        if let Some(prio) = pub_cfg.priority {
-            body["priority"] = json!(prio.clamp(1, 5));
-        }
-        client.post(root.as_str()).json(&body)
-    } else {
-        // Fallback if a bare root URL was supplied: strip non-ASCII for header safety.
-        let safe_title: String = payload
-            .title
-            .replace(['\r', '\n'], " ")
-            .chars()
-            .filter(|c| c.is_ascii())
-            .collect();
-        let full_message = format_plain_message(&payload.message, payload.details.as_ref());
-        let mut r = client
-            .post(raw_url)
-            .header("Title", safe_title)
-            .header("Tags", format!("marquee,{}", payload.event.as_str()))
-            .body(full_message);
-        if let Some(prio) = pub_cfg.priority {
-            r = r.header("Priority", prio.clamp(1, 5).to_string());
-        }
-        r
+    let Some(raw_topic) = segments.last().copied() else {
+        bail!("ntfy URL must include a topic path segment (e.g. https://ntfy.sh/my-topic)");
     };
+    let topic_name = percent_decode_segment(raw_topic);
 
-    if let Some(token) = sec_cfg
+    // Use ntfy's JSON publish endpoint so non-ASCII UTF-8 / emoji titles work reliably
+    // without violating HTTP header ASCII restrictions, preserving any reverse-proxy subpath.
+    let prefix_segments = &segments[..segments.len() - 1];
+    let mut root = parsed.clone();
+    if prefix_segments.is_empty() {
+        root.set_path("/");
+    } else {
+        root.set_path(&format!("/{}/", prefix_segments.join("/")));
+    }
+    root.set_query(None);
+    root.set_fragment(None);
+    let full_message = format_plain_message(&payload.message, payload.details.as_ref());
+    let mut body = json!({
+        "topic": topic_name,
+        "title": payload.title.replace(['\r', '\n'], " "),
+        "message": full_message,
+        "tags": ["marquee", payload.event.as_str()],
+    });
+    if let Some(prio) = pub_cfg.priority {
+        body["priority"] = json!(prio.clamp(1, 5));
+    }
+    let mut req = client.post(root.as_str()).json(&body);
+
+    let token = sec_cfg
         .token
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        req = req.bearer_auth(token);
+        .filter(|s| !s.is_empty());
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
     }
 
     let res = req
@@ -180,7 +177,11 @@ async fn send_ntfy(
         .context("Failed to deliver ntfy notification")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("ntfy", res).await);
+        let mut secrets = vec![raw_url];
+        if let Some(tok) = token {
+            secrets.push(tok);
+        }
+        bail!("{}", format_http_error("ntfy", res, &secrets).await);
     }
     Ok(())
 }
@@ -191,19 +192,24 @@ async fn send_gotify(
     sec_cfg: &ChannelSecretConfig,
     payload: &NotificationPayload,
 ) -> Result<()> {
-    let base = pub_cfg
+    let raw_base = pub_cfg
         .url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Gotify server URL is required")?
-        .trim_end_matches('/');
-    let url = if base.ends_with("/message") {
-        base.to_string()
-    } else {
-        format!("{base}/message")
-    };
-    reject_cloud_metadata_url(&url)?;
+        .context("Gotify server URL is required")?;
+    reject_cloud_metadata_url(raw_base)?;
+    let mut parsed = Url::parse(raw_base).context("Invalid Gotify server URL")?;
+    let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+    if !trimmed_path.ends_with("/message") {
+        let next_path = if trimmed_path.is_empty() {
+            "/message".to_string()
+        } else {
+            format!("{trimmed_path}/message")
+        };
+        parsed.set_path(&next_path);
+    }
+    let url = parsed.as_str();
 
     let token = sec_cfg
         .token
@@ -219,7 +225,7 @@ async fn send_gotify(
     });
 
     let res = client
-        .post(&url)
+        .post(url)
         .header("X-Gotify-Key", token)
         .json(&body)
         .send()
@@ -228,7 +234,7 @@ async fn send_gotify(
         .context("Failed to deliver Gotify notification")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Gotify", res).await);
+        bail!("{}", format_http_error("Gotify", res, &[token, url]).await);
     }
     Ok(())
 }
@@ -260,11 +266,16 @@ async fn send_pushover(
         .filter(|s| !s.is_empty())
         .context("Pushover user key is required")?;
 
+    let pushover_title: String = payload.title.chars().take(250).collect();
+    let pushover_msg: String = format_plain_message(&payload.message, payload.details.as_ref())
+        .chars()
+        .take(1024)
+        .collect();
     let body = json!({
         "token": token,
         "user": user_key,
-        "title": payload.title,
-        "message": format_plain_message(&payload.message, payload.details.as_ref()),
+        "title": pushover_title,
+        "message": pushover_msg,
         "priority": pub_cfg.priority.unwrap_or(0).clamp(-2, 1),
     });
 
@@ -277,7 +288,10 @@ async fn send_pushover(
         .context("Failed to deliver Pushover notification")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Pushover", res).await);
+        bail!(
+            "{}",
+            format_http_error("Pushover", res, &[token, user_key, url]).await
+        );
     }
     Ok(())
 }
@@ -288,14 +302,16 @@ async fn send_telegram(
     sec_cfg: &ChannelSecretConfig,
     payload: &NotificationPayload,
 ) -> Result<()> {
-    let base = pub_cfg
+    let raw_base = pub_cfg
         .url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_TELEGRAM_API_BASE)
-        .trim_end_matches('/');
-    reject_cloud_metadata_url(base)?;
+        .unwrap_or(DEFAULT_TELEGRAM_API_BASE);
+    reject_cloud_metadata_url(raw_base)?;
+    let mut parsed_base = Url::parse(raw_base).context("Invalid Telegram API base URL")?;
+    parsed_base.set_query(None);
+    parsed_base.set_fragment(None);
 
     let token = sec_cfg
         .token
@@ -303,9 +319,10 @@ async fn send_telegram(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("Telegram bot token is required")?;
-    if token
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '/'))
+    if token.contains("..")
+        || token
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '/' | '\\'))
     {
         bail!("Telegram bot token contains invalid URL characters");
     }
@@ -316,19 +333,15 @@ async fn send_telegram(
         .filter(|s| !s.is_empty())
         .context("Telegram chat ID is required")?;
 
-    let mut text = format!(
-        "<b>{}</b>\n{}",
-        escape_html(&payload.title),
-        escape_html(&payload.message)
-    );
-    let detail_fields = extract_detail_fields(payload.details.as_ref());
-    if !detail_fields.is_empty() {
-        text.push('\n');
-        for (k, v) in detail_fields {
-            text.push_str(&format!("\n<b>{}:</b> {}", escape_html(&k), escape_html(&v)));
-        }
-    }
-    let url = format!("{base}/bot{token}/sendMessage");
+    let text = format_telegram_html(&payload.title, &payload.message, payload.details.as_ref());
+    let bot_seg = format!("bot{token}");
+    parsed_base
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Telegram API base URL must be hierarchical"))?
+        .pop_if_empty()
+        .push(&bot_seg)
+        .push("sendMessage");
+
     let body = json!({
         "chat_id": chat_id,
         "text": text,
@@ -336,7 +349,7 @@ async fn send_telegram(
     });
 
     let res = client
-        .post(&url)
+        .post(parsed_base.as_str())
         .json(&body)
         .send()
         .await
@@ -344,7 +357,7 @@ async fn send_telegram(
         .context("Failed to deliver Telegram notification")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Telegram", res).await);
+        bail!("{}", format_http_error("Telegram", res, &[token]).await);
     }
     Ok(())
 }
@@ -364,20 +377,21 @@ async fn send_webhook(
     reject_cloud_metadata_url(url)?;
 
     let body_bytes = serde_json::to_vec(payload).context("Failed to serialize webhook payload")?;
-    let mut req = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("X-Marquee-Event", payload.event.as_str())
-        .body(body_bytes.clone());
-
-    if let Some(secret) = sec_cfg
+    let sig_header = sec_cfg
         .signing_secret
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        let sig = hmac_sha256_hex(secret.as_bytes(), &body_bytes);
-        req = req.header("X-Marquee-Signature-256", format!("sha256={sig}"));
+        .map(|secret| format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), &body_bytes)));
+
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-Marquee-Event", payload.event.as_str())
+        .body(body_bytes);
+
+    if let Some(sig_val) = sig_header {
+        req = req.header("X-Marquee-Signature-256", sig_val);
     }
 
     let res = req
@@ -387,7 +401,16 @@ async fn send_webhook(
         .context("Failed to deliver outbound webhook")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Webhook", res).await);
+        let mut secrets = vec![url];
+        if let Some(sec) = sec_cfg
+            .signing_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            secrets.push(sec);
+        }
+        bail!("{}", format_http_error("Webhook", res, &secrets).await);
     }
     Ok(())
 }
@@ -452,41 +475,117 @@ fn format_plain_message(message: &str, details: Option<&Value>) -> String {
     out
 }
 
-async fn format_http_error(provider: &str, res: reqwest::Response) -> String {
+async fn format_http_error(provider: &str, res: reqwest::Response, secrets: &[&str]) -> String {
     let status = res.status();
-    let snippet = res
-        .text()
+    let snippet = read_limited_text(res, 64 * 1024)
         .await
         .ok()
         .map(|body| {
             let trimmed = body.trim();
             // Prefer structured `message` / `error` / `description` / `errors` fields if JSON.
-            if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
-                for key in ["message", "description", "error"] {
-                    if let Some(s) = json_val.get(key).and_then(Value::as_str)
-                        && !s.trim().is_empty()
-                    {
-                        return s.trim().chars().take(180).collect::<String>();
-                    }
-                }
-                if let Some(arr) = json_val.get("errors").and_then(Value::as_array) {
-                    let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-                    if !joined.is_empty() {
-                        return joined.join("; ").chars().take(180).collect::<String>();
-                    }
+            let raw = if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
+                json_val
+                    .get("message")
+                    .or_else(|| json_val.get("description"))
+                    .or_else(|| json_val.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        json_val.get("errors").and_then(Value::as_array).and_then(|arr| {
+                            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                            (!joined.is_empty()).then(|| joined.join("; "))
+                        })
+                    })
+                    .unwrap_or_else(|| trimmed.replace(['\r', '\n'], " "))
+            } else {
+                trimmed.replace(['\r', '\n'], " ")
+            };
+            let mut scrubbed = redact_url_secrets(&raw);
+            for secret in secrets {
+                let s = secret.trim();
+                if !s.is_empty() {
+                    scrubbed = scrubbed.replace(s, "[REDACTED]");
                 }
             }
-            trimmed
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .take(180)
-                .collect::<String>()
+            scrubbed.chars().take(180).collect::<String>()
         })
         .filter(|s| !s.is_empty());
 
     match snippet {
         Some(detail) => format!("{provider} returned HTTP {status}: {detail}"),
         None => format!("{provider} returned HTTP {status}"),
+    }
+}
+
+fn percent_decode_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Ok(hex_str), Some(byte)) = (
+                std::str::from_utf8(&bytes[i + 1..i + 3]),
+                std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok()),
+            )
+        {
+            let _ = hex_str;
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn format_telegram_html(title: &str, message: &str, details: Option<&Value>) -> String {
+    const TELEGRAM_MAX_CHARS: usize = 4096;
+    let esc_title = escape_html(title);
+    let esc_msg = escape_html(message);
+    let mut text = format!("<b>{esc_title}</b>\n{esc_msg}");
+    let detail_fields = extract_detail_fields(details);
+    if !detail_fields.is_empty() {
+        let mut details_added = false;
+        for (k, v) in detail_fields {
+            let line = format!("\n<b>{}:</b> {}", escape_html(&k), escape_html(&v));
+            let extra = if details_added { 0 } else { 1 } + line.chars().count();
+            if text.chars().count() + extra > TELEGRAM_MAX_CHARS {
+                break;
+            }
+            if !details_added {
+                text.push('\n');
+                details_added = true;
+            }
+            text.push_str(&line);
+        }
+    }
+    if text.chars().count() <= TELEGRAM_MAX_CHARS {
+        return text;
+    }
+
+    // Truncate plain title/message before HTML-escaping so entities/tags can never be split.
+    let safe_title_raw: String = title.chars().take(200).collect();
+    let esc_title = escape_html(&safe_title_raw);
+    let overhead = "<b></b>\n".len() + esc_title.chars().count() + 1;
+    let budget = TELEGRAM_MAX_CHARS.saturating_sub(overhead);
+    let mut msg_limit = budget.min(message.chars().count());
+    loop {
+        let slice: String = message.chars().take(msg_limit).collect();
+        let candidate = if msg_limit < message.chars().count() {
+            format!("<b>{esc_title}</b>\n{}…", escape_html(&slice))
+        } else {
+            format!("<b>{esc_title}</b>\n{}", escape_html(&slice))
+        };
+        if candidate.chars().count() <= TELEGRAM_MAX_CHARS || msg_limit == 0 {
+            return candidate;
+        }
+        msg_limit = msg_limit.saturating_sub(32);
     }
 }
 

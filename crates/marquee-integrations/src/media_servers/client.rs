@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use marquee_domain::MediaServerType;
 use marquee_domain::parser::is_video_file;
 
-use crate::http::{HttpClientFactory, reject_cloud_metadata_url};
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, reject_cloud_metadata_url,
+};
 
 use super::{MediaServerEvent, MediaServerTestResult, RemoteLibraryInfo};
 
@@ -29,7 +31,7 @@ pub async fn test_connection(
 
     let base = base_url.trim().trim_end_matches('/');
     reject_cloud_metadata_url(base)?;
-    let client = http.build_no_redirects(allow_insecure_tls, None)?;
+    let client = http.get_or_build_no_redirects(allow_insecure_tls, None).await?;
 
     match server_type {
         MediaServerType::Plex => test_plex(&client, base, token).await,
@@ -56,7 +58,7 @@ pub async fn refresh_library(
 
     let base = base_url.trim().trim_end_matches('/');
     reject_cloud_metadata_url(base)?;
-    let client = http.build_no_redirects(allow_insecure_tls, None)?;
+    let client = http.get_or_build_no_redirects(allow_insecure_tls, None).await?;
 
     match server_type {
         MediaServerType::Plex => refresh_plex(&client, base, token, mapped_path).await,
@@ -91,10 +93,8 @@ async fn test_plex(
         bail!("Plex returned HTTP {}", info_res.status());
     }
 
-    let info_json: Value = info_res
-        .json()
+    let info_json: Value = read_limited_json(info_res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid JSON from Plex root endpoint")?;
 
     let container = info_json.get("MediaContainer").unwrap_or(&info_json);
@@ -139,10 +139,8 @@ async fn fetch_plex_sections(
         bail!("Plex /library/sections returned HTTP {}", res.status());
     }
 
-    let body: Value = res
-        .json()
+    let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid JSON from Plex /library/sections")?;
 
     let dirs = body
@@ -202,7 +200,7 @@ async fn refresh_plex(
 ) -> Result<String> {
     if let Some(raw_path) = mapped_path.map(str::trim).filter(|s| !s.is_empty()) {
         let scan_dir = directory_for_plex_scan(raw_path);
-        let scan_dir_lower = scan_dir.to_ascii_lowercase();
+        let scan_dir_lower = scan_dir.replace('\\', "/").to_ascii_lowercase();
         let sections = fetch_plex_sections(client, base, token).await?;
         let matched: Vec<&RemoteLibraryInfo> = sections
             .iter()
@@ -219,6 +217,14 @@ async fn refresh_plex(
 
         if !matched.is_empty() {
             for sec in &matched {
+                if sec.id.is_empty()
+                    || !sec
+                        .id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    bail!("Invalid Plex section ID '{}' returned by server", sec.id);
+                }
                 let res = client
                     .get(format!("{base}/library/sections/{}/refresh", sec.id))
                     .query(&[("path", scan_dir.as_str())])
@@ -268,20 +274,46 @@ async fn refresh_plex(
     Ok("Triggered full Plex library refresh".to_string())
 }
 
-fn directory_for_plex_scan(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let p = Path::new(&normalized);
-    // Only strip the filename when it has a real video/media extension so directories with
-    // dots in their title (e.g. "Mr. Robot" or "Dr. Strangelove (1964)") stay intact.
-    if is_video_file(p)
-        && let Some(parent) = p.parent()
-    {
-        let s = parent.to_string_lossy().replace('\\', "/");
-        if !s.is_empty() {
-            return s;
-        }
+fn is_media_or_sidecar_filename(name: &str) -> bool {
+    if is_video_file(Path::new(name)) {
+        return true;
     }
-    normalized
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "srt" | "ass" | "ssa" | "sub" | "idx" | "vtt" | "nfo" | "jpg" | "jpeg" | "png" | "webp"
+    )
+}
+
+fn directory_for_plex_scan(path: &str) -> String {
+    let trimmed = path.trim();
+    let is_windows = trimmed.starts_with(r"\\")
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':');
+    let normalized = trimmed.replace('\\', "/");
+    let leaf = normalized.rsplit('/').next().unwrap_or(&normalized);
+    // Only strip the filename when it has a real video/sidecar extension so directories with
+    // dots in their title (e.g. "Mr. Robot" or "Dr. Strangelove (1964)") stay intact.
+    let result = if is_media_or_sidecar_filename(leaf)
+        && let Some((parent, _)) = normalized.rsplit_once('/')
+        && !parent.is_empty()
+    {
+        if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+            format!("{parent}/")
+        } else {
+            parent.to_string()
+        }
+    } else {
+        normalized
+    };
+    if is_windows {
+        result.replace('/', "\\")
+    } else {
+        result
+    }
 }
 
 // ============================================================================
@@ -306,10 +338,8 @@ async fn test_jellyfin_emby(
         bail!("Jellyfin/Emby /System/Info returned HTTP {}", info_res.status());
     }
 
-    let info: Value = info_res
-        .json()
+    let info: Value = read_limited_json(info_res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid JSON from /System/Info")?;
 
     let server_name = info
@@ -332,11 +362,18 @@ async fn test_jellyfin_emby(
         .map_err(|e| e.without_url())
         .context("Failed to fetch Jellyfin/Emby virtual folders")?;
 
-    let mut libraries = Vec::new();
-    if folders_res.status().is_success()
-        && let Ok(folders) = folders_res.json::<Vec<Value>>().await
-    {
-        for (idx, f) in folders.into_iter().enumerate() {
+    if !folders_res.status().is_success() {
+        bail!(
+            "Jellyfin/Emby /Library/VirtualFolders returned HTTP {}",
+            folders_res.status()
+        );
+    }
+
+    let folders: Vec<Value> = read_limited_json(folders_res, DEFAULT_MAX_RESPONSE_BYTES)
+        .await
+        .context("Invalid JSON from Jellyfin/Emby /Library/VirtualFolders")?;
+    let mut libraries = Vec::with_capacity(folders.len());
+    for (idx, f) in folders.into_iter().enumerate() {
             let id = f
                 .get("ItemId")
                 .and_then(Value::as_str)
@@ -369,7 +406,6 @@ async fn test_jellyfin_emby(
                 media_type,
                 locations,
             });
-        }
     }
 
     Ok(MediaServerTestResult {

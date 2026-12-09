@@ -12,12 +12,16 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use reqwest::header::LOCATION;
 use serde::{Deserialize, Serialize};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 use url::Url;
 use utoipa::ToSchema;
 
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
-use crate::http::{HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url};
+use crate::http::{
+    HttpClientFactory, is_ssrf_blocked_error, redact_url_secrets, reject_cloud_metadata_url,
+};
 
 const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
@@ -209,9 +213,15 @@ impl DownloadClient for HttpDownloadClient {
         }
         let http = self.client()?;
         match self.conn.client_type {
-            DownloadClientType::Qbittorrent => qbittorrent::test(&http, &self.conn).await,
-            DownloadClientType::Transmission => transmission::test(&http, &self.conn).await,
-            DownloadClientType::Deluge => deluge::test(&http, &self.conn).await,
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::test(&http, &self.http_factory, &self.conn).await
+            }
+            DownloadClientType::Transmission => {
+                transmission::test(&http, &self.http_factory, &self.conn).await
+            }
+            DownloadClientType::Deluge => {
+                deluge::test(&http, &self.http_factory, &self.conn).await
+            }
             DownloadClientType::Rtorrent => rtorrent::test(&http, &self.conn).await,
             DownloadClientType::Sabnzbd => sabnzbd::test(&http, &self.conn).await,
             DownloadClientType::Nzbget => nzbget::test(&http, &self.conn).await,
@@ -228,14 +238,34 @@ impl DownloadClient for HttpDownloadClient {
         let http = self.client()?;
         match self.conn.client_type {
             DownloadClientType::Qbittorrent => {
-                qbittorrent::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+                qbittorrent::fetch_queue(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    &self.client_id,
+                    &self.client_name,
+                )
+                .await
             }
             DownloadClientType::Transmission => {
-                transmission::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name)
-                    .await
+                transmission::fetch_queue(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    &self.client_id,
+                    &self.client_name,
+                )
+                .await
             }
             DownloadClientType::Deluge => {
-                deluge::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+                deluge::fetch_queue(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    &self.client_id,
+                    &self.client_name,
+                )
+                .await
             }
             DownloadClientType::Rtorrent => {
                 rtorrent::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
@@ -261,12 +291,14 @@ impl DownloadClient for HttpDownloadClient {
         };
         let external_id = match self.conn.client_type {
             DownloadClientType::Qbittorrent => {
-                qbittorrent::add_download(&http, &self.conn, req).await?
+                qbittorrent::add_download(&http, &self.http_factory, &self.conn, req).await?
             }
             DownloadClientType::Transmission => {
-                transmission::add_download(&http, &self.conn, req).await?
+                transmission::add_download(&http, &self.http_factory, &self.conn, req).await?
             }
-            DownloadClientType::Deluge => deluge::add_download(&http, &self.conn, req).await?,
+            DownloadClientType::Deluge => {
+                deluge::add_download(&http, &self.http_factory, &self.conn, req).await?
+            }
             DownloadClientType::Rtorrent => rtorrent::add_download(&http, &self.conn, req).await?,
             DownloadClientType::Sabnzbd => sabnzbd::add_download(&http, &self.conn, req).await?,
             DownloadClientType::Nzbget => nzbget::add_download(&http, &self.conn, req).await?,
@@ -284,13 +316,34 @@ impl DownloadClient for HttpDownloadClient {
         let http = self.client()?;
         match self.conn.client_type {
             DownloadClientType::Qbittorrent => {
-                qbittorrent::remove_download(&http, &self.conn, external_id, delete_files).await
+                qbittorrent::remove_download(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    delete_files,
+                )
+                .await
             }
             DownloadClientType::Transmission => {
-                transmission::remove_download(&http, &self.conn, external_id, delete_files).await
+                transmission::remove_download(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    delete_files,
+                )
+                .await
             }
             DownloadClientType::Deluge => {
-                deluge::remove_download(&http, &self.conn, external_id, delete_files).await
+                deluge::remove_download(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    delete_files,
+                )
+                .await
             }
             DownloadClientType::Rtorrent => {
                 rtorrent::remove_download(&http, &self.conn, external_id, delete_files).await
@@ -314,13 +367,21 @@ impl DownloadClient for HttpDownloadClient {
         let http = self.client()?;
         match self.conn.client_type {
             DownloadClientType::Qbittorrent => {
-                qbittorrent::fetch_torrent_files(&http, &self.conn, external_id).await
+                qbittorrent::fetch_torrent_files(&http, &self.http_factory, &self.conn, external_id)
+                    .await
             }
             DownloadClientType::Transmission => {
-                transmission::fetch_torrent_files(&http, &self.conn, external_id).await
+                transmission::fetch_torrent_files(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                )
+                .await
             }
             DownloadClientType::Deluge => {
-                deluge::fetch_torrent_files(&http, &self.conn, external_id).await
+                deluge::fetch_torrent_files(&http, &self.http_factory, &self.conn, external_id)
+                    .await
             }
             DownloadClientType::Rtorrent => {
                 rtorrent::fetch_torrent_files(&http, &self.conn, external_id).await
@@ -339,13 +400,34 @@ impl DownloadClient for HttpDownloadClient {
         let http = self.client()?;
         match self.conn.client_type {
             DownloadClientType::Qbittorrent => {
-                qbittorrent::relocate_download(&http, &self.conn, external_id, target_path).await
+                qbittorrent::relocate_download(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    target_path,
+                )
+                .await
             }
             DownloadClientType::Transmission => {
-                transmission::relocate_download(&http, &self.conn, external_id, target_path).await
+                transmission::relocate_download(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    target_path,
+                )
+                .await
             }
             DownloadClientType::Deluge => {
-                deluge::relocate_download(&http, &self.conn, external_id, target_path).await
+                deluge::relocate_download(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    target_path,
+                )
+                .await
             }
             DownloadClientType::Rtorrent => {
                 rtorrent::relocate_download(&http, &self.conn, external_id, target_path).await
@@ -377,13 +459,37 @@ impl DownloadClient for HttpDownloadClient {
         let http = self.client()?;
         match self.conn.client_type {
             DownloadClientType::Qbittorrent => {
-                qbittorrent::set_seed_limits(&http, &self.conn, external_id, ratio, mins).await
+                qbittorrent::set_seed_limits(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    ratio,
+                    mins,
+                )
+                .await
             }
             DownloadClientType::Transmission => {
-                transmission::set_seed_limits(&http, &self.conn, external_id, ratio, mins).await
+                transmission::set_seed_limits(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    ratio,
+                    mins,
+                )
+                .await
             }
             DownloadClientType::Deluge => {
-                deluge::set_seed_limits(&http, &self.conn, external_id, ratio, mins).await
+                deluge::set_seed_limits(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                    ratio,
+                    mins,
+                )
+                .await
             }
             DownloadClientType::Rtorrent
             | DownloadClientType::Sabnzbd
@@ -402,31 +508,36 @@ pub enum ResolvedTorrentPayload {
     TorrentBytes(Vec<u8>),
 }
 
+#[inline]
+pub(crate) fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 /// Resolves an HTTP/HTTPS torrent download URL (such as a Prowlarr proxy download link) on the
 /// Marquee server before handing it to a torrent client:
-/// - Enforces cloud-metadata SSRF checks on every redirect hop (returning `Err` if blocked).
+/// - Enforces cloud-metadata SSRF checks on every redirect hop AND resolved DNS (returning `Err` if blocked).
 /// - Follows HTTP redirects up to 5 hops; if any redirect targets a `magnet:` URI, returns it directly.
 /// - Streams up to 16 MiB; if the response is a valid bencoded `.torrent` file, returns the raw bytes
 ///   so clients behind VPNs/separate networks receive the file directly without reaching Prowlarr.
-/// - On transient fetch failure or non-torrent response, logs a warning and falls back to the original URL.
+/// - On transient fetch failure or non-torrent response (never SSRF block), falls back to the original URL.
 pub async fn resolve_torrent_payload(
     http_factory: &HttpClientFactory,
     download_url: &str,
     allow_insecure_tls: bool,
 ) -> Result<ResolvedTorrentPayload> {
     let trimmed = download_url.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("magnet:") {
+    if starts_with_ascii_ci(trimmed, b"magnet:") {
         return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
     }
-    let is_http = (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
-        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
+    let is_http =
+        starts_with_ascii_ci(trimmed, b"http://") || starts_with_ascii_ci(trimmed, b"https://");
     if !is_http {
         return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
     }
 
-    let Ok(client) = http_factory.build_no_redirects(allow_insecure_tls, None) else {
-        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-    };
+    let client = http_factory.build_no_redirects(allow_insecure_tls, None)?;
 
     let mut current_url = trimmed.to_string();
     for _ in 0..=MAX_REDIRECT_HOPS {
@@ -440,6 +551,11 @@ pub async fn resolve_torrent_payload(
         {
             Ok(r) => r,
             Err(err) => {
+                if is_ssrf_blocked_error(&err) {
+                    bail!(
+                        "Blocked torrent URL targeting restricted cloud metadata/link-local address"
+                    );
+                }
                 let err_detail = format!("{:#}", anyhow::Error::from(err.without_url()));
                 tracing::warn!(
                     url = %redact_url_secrets(&current_url),
@@ -455,7 +571,7 @@ pub async fn resolve_torrent_payload(
                 break;
             };
             let loc = loc_raw.trim();
-            if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("magnet:") {
+            if starts_with_ascii_ci(loc, b"magnet:") {
                 return Ok(ResolvedTorrentPayload::Url(loc.to_string()));
             }
             let next_url = if let Ok(base) = Url::parse(&current_url) {
@@ -515,7 +631,7 @@ pub async fn resolve_torrent_payload(
             }
         }
 
-        if !buf.is_empty() && buf[0] == b'd' {
+        if extract_torrent_infohash(&buf).is_some() {
             return Ok(ResolvedTorrentPayload::TorrentBytes(buf));
         }
         tracing::warn!(
@@ -529,14 +645,137 @@ pub async fn resolve_torrent_payload(
     Ok(ResolvedTorrentPayload::Url(trimmed.to_string()))
 }
 
+/// Extract lowercase hex BitTorrent infohash from raw bencoded `.torrent` bytes (`info` dict).
+/// Returns v1 SHA-1 hex (40 chars) for standard/hybrid torrents, or v2 SHA-256 hex (64 chars)
+/// for v2-only torrents without `pieces`. Returns `None` if the bencode structure is invalid.
+pub fn extract_torrent_infohash(bytes: &[u8]) -> Option<String> {
+    let info_slice = find_top_level_info_slice(bytes)?;
+    // If the `info` dict contains `6:pieces`, compute v1 SHA-1; otherwise check for v2 `file tree`.
+    let has_v1_pieces = info_dict_has_key(info_slice, b"pieces");
+    if has_v1_pieces || !info_dict_has_key(info_slice, b"file tree") {
+        let mut h = Sha1::new();
+        h.update(info_slice);
+        Some(hex::encode(h.finalize()))
+    } else {
+        let mut h = Sha256::new();
+        h.update(info_slice);
+        Some(hex::encode(h.finalize()))
+    }
+}
+
+fn find_top_level_info_slice(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.first() != Some(&b'd') || bytes.len() < 4 {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut found: Option<&[u8]> = None;
+    while pos < bytes.len() {
+        if bytes[pos] == b'e' {
+            return found;
+        }
+        let key = parse_bencode_byte_string(bytes, &mut pos)?;
+        let val_start = pos;
+        skip_bencode_value(bytes, &mut pos, 0)?;
+        if key == b"info" && bytes.get(val_start) == Some(&b'd') {
+            found = Some(&bytes[val_start..pos]);
+        }
+    }
+    None
+}
+
+fn info_dict_has_key(dict_bytes: &[u8], target: &[u8]) -> bool {
+    if dict_bytes.first() != Some(&b'd') {
+        return false;
+    }
+    let mut pos = 1usize;
+    while pos < dict_bytes.len() {
+        if dict_bytes[pos] == b'e' {
+            return false;
+        }
+        let Some(key) = parse_bencode_byte_string(dict_bytes, &mut pos) else {
+            return false;
+        };
+        if key == target {
+            return true;
+        }
+        if skip_bencode_value(dict_bytes, &mut pos, 0).is_none() {
+            return false;
+        }
+    }
+    false
+}
+
+fn parse_bencode_byte_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let colon_rel = bytes[*pos..].iter().position(|&b| b == b':')?;
+    let len_str = std::str::from_utf8(&bytes[*pos..*pos + colon_rel]).ok()?;
+    if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let len: usize = len_str.parse().ok()?;
+    let start = (*pos).checked_add(colon_rel + 1)?;
+    let end = start.checked_add(len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    *pos = end;
+    Some(&bytes[start..end])
+}
+
+fn skip_bencode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth >= 32 || *pos >= bytes.len() {
+        return None;
+    }
+    match bytes[*pos] {
+        b'i' => {
+            *pos += 1;
+            let end_rel = bytes[*pos..].iter().position(|&b| b == b'e')?;
+            if end_rel == 0 {
+                return None;
+            }
+            *pos += end_rel + 1;
+            Some(())
+        }
+        b'l' => {
+            *pos += 1;
+            while *pos < bytes.len() {
+                if bytes[*pos] == b'e' {
+                    *pos += 1;
+                    return Some(());
+                }
+                skip_bencode_value(bytes, pos, depth + 1)?;
+            }
+            None
+        }
+        b'd' => {
+            *pos += 1;
+            while *pos < bytes.len() {
+                if bytes[*pos] == b'e' {
+                    *pos += 1;
+                    return Some(());
+                }
+                parse_bencode_byte_string(bytes, pos)?;
+                skip_bencode_value(bytes, pos, depth + 1)?;
+            }
+            None
+        }
+        b'0'..=b'9' => {
+            parse_bencode_byte_string(bytes, pos)?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 /// Extract a lowercase hex BitTorrent infohash from a `magnet:` URI when present.
 /// Supports 40-char SHA1 hex, 32-char SHA1 base32 (`xt=urn:btih:...`), and 64-char SHA256 hex (`xt=urn:btmh:1220...`).
+/// Prefers `urn:btih:` over `urn:btmh:` on hybrid v1/v2 magnets so 40-char client hashes match.
 pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("magnet:") {
+    if !starts_with_ascii_ci(trimmed, b"magnet:") {
         return None;
     }
     let query = trimmed.split_once('?')?.1;
+    let mut v2_fallback: Option<String> = None;
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
@@ -562,12 +801,12 @@ pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
             }
         } else if let Some(rest) = lower.strip_prefix("urn:btmh:1220") {
             let hash = rest.trim();
-            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(hash.to_string());
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && v2_fallback.is_none() {
+                v2_fallback = Some(hash.to_string());
             }
         }
     }
-    None
+    v2_fallback
 }
 
 fn decode_base32(input: &str) -> Option<Vec<u8>> {
@@ -626,12 +865,18 @@ pub fn apply_remote_path_mappings(
         }
 
         let prefix = normalize_slashes(&m.remote_path);
-        let prefix_trimmed = prefix.trim_end_matches('/');
-        if prefix_trimmed.is_empty() {
+        if prefix.is_empty() {
             continue;
         }
+        let prefix_trimmed = if prefix == "/" {
+            "/"
+        } else {
+            prefix.trim_end_matches('/')
+        };
 
-        let matches_prefix = if is_windows_remote && is_windows_drive_path(prefix_trimmed) {
+        let matches_prefix = if prefix_trimmed == "/" {
+            norm_remote.starts_with('/')
+        } else if is_windows_remote && is_windows_drive_path(prefix_trimmed) {
             norm_remote.eq_ignore_ascii_case(prefix_trimmed)
                 || (norm_remote.len() > prefix_trimmed.len()
                     && norm_remote.is_char_boundary(prefix_trimmed.len())
@@ -658,7 +903,11 @@ pub fn apply_remote_path_mappings(
     if let Some((mapping, prefix_len, _)) = best {
         let local_prefix = normalize_slashes(&mapping.local_path);
         let local_trimmed = local_prefix.trim_end_matches('/');
-        let remainder = &norm_remote[prefix_len..];
+        let remainder = if prefix_len == 1 && normalize_slashes(&mapping.remote_path) == "/" {
+            norm_remote.as_str()
+        } else {
+            &norm_remote[prefix_len..]
+        };
         if local_trimmed.is_empty() && remainder.is_empty() {
             return "/".to_string();
         }

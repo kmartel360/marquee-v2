@@ -1,19 +1,22 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use quick_xml::{Reader, events::Event};
 
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
-    extract_magnet_infohash,
+    extract_magnet_infohash, extract_torrent_infohash,
 };
-use crate::http::redact_url_secrets;
+use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_text, redact_url_secrets};
 
 #[derive(Debug, Clone, PartialEq)]
 enum XmlVal {
     Str(String),
     Int(i64),
+    Bool(bool),
     Array(Vec<XmlVal>),
+    Nil,
 }
 
 impl XmlVal {
@@ -21,7 +24,8 @@ impl XmlVal {
         match self {
             XmlVal::Str(s) => s.clone(),
             XmlVal::Int(n) => n.to_string(),
-            XmlVal::Array(_) => String::new(),
+            XmlVal::Bool(b) => b.to_string(),
+            XmlVal::Array(_) | XmlVal::Nil => String::new(),
         }
     }
 
@@ -29,14 +33,22 @@ impl XmlVal {
         match self {
             XmlVal::Int(n) => *n,
             XmlVal::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
-            XmlVal::Array(_) => 0,
+            XmlVal::Bool(b) => i64::from(*b),
+            XmlVal::Array(_) | XmlVal::Nil => 0,
         }
     }
 }
 
+fn is_valid_xml10_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&ch)
+        || ('\u{E000}'..='\u{FFFD}').contains(&ch)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
+}
+
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+    for ch in input.chars().filter(|&c| is_valid_xml10_char(c)) {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -47,15 +59,6 @@ fn xml_escape(input: &str) -> String {
         }
     }
     out
-}
-
-fn xml_unescape(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }
 
 enum XmlParam<'a> {
@@ -88,80 +91,187 @@ fn build_xmlrpc_call_typed(method: &str, params: &[XmlParam<'_>]) -> String {
 
 const MAX_XMLRPC_DEPTH: usize = 16;
 
-fn parse_xmlrpc_value(s: &str) -> Option<(XmlVal, &str)> {
-    parse_xmlrpc_value_depth(s, 0)
-}
+fn parse_xmlrpc_response(xml: &str) -> Result<Result<XmlVal, String>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut in_fault = false;
 
-fn parse_xmlrpc_value_depth(s: &str, depth: usize) -> Option<(XmlVal, &str)> {
-    if depth >= MAX_XMLRPC_DEPTH {
-        return None;
+    enum Frame {
+        Array(Vec<XmlVal>),
+        Struct(Vec<(Option<String>, XmlVal)>, Option<String>),
+        TypedValue(String, String),
+        BareValue(String),
     }
-    let open = s.find("<value>")?;
-    let mut rest = &s[open + 7..];
-    rest = rest.trim_start();
 
-    if let Some(after) = rest.strip_prefix("<array>") {
-        let mut items = Vec::new();
-        let after_trim = after.trim_start();
-        if let Some(after_empty) = after_trim
-            .strip_prefix("<data/>")
-            .or_else(|| after_trim.strip_prefix("<data />"))
-        {
-            let array_end = after_empty.find("</array>")?;
-            let after_array = &after_empty[array_end + 8..];
-            let val_end = after_array.find("</value>")?;
-            return Some((XmlVal::Array(items), &after_array[val_end + 8..]));
-        }
-        let data_start = after.find("<data>")?;
-        let mut cursor = &after[data_start + 6..];
-        loop {
-            cursor = cursor.trim_start();
-            if let Some(after_data) = cursor.strip_prefix("</data>") {
-                let array_end = after_data.find("</array>")?;
-                let after_array = &after_data[array_end + 8..];
-                let val_end = after_array.find("</value>")?;
-                return Some((XmlVal::Array(items), &after_array[val_end + 8..]));
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut top_value: Option<XmlVal> = None;
+    let mut in_name = false;
+    let mut current_name = String::new();
+
+    let push_completed = |val: XmlVal, stack: &mut Vec<Frame>, top: &mut Option<XmlVal>| {
+        if let Some(parent) = stack.last_mut() {
+            match parent {
+                Frame::Array(items) => items.push(val),
+                Frame::Struct(entries, pending_key) => {
+                    entries.push((pending_key.take(), val));
+                }
+                _ => {
+                    // Inner typed value completes an enclosing BareValue frame when popped next.
+                    *top = Some(val);
+                }
             }
-            if cursor.starts_with("<value>") {
-                let (item, next) = parse_xmlrpc_value_depth(cursor, depth + 1)?;
-                items.push(item);
-                cursor = next;
-            } else {
-                let val_end = cursor.find("</value>")?;
-                return Some((XmlVal::Array(items), &cursor[val_end + 8..]));
+        } else {
+            *top = Some(val);
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = e.name().as_ref().to_string();
+                if name.eq_ignore_ascii_case("fault") {
+                    in_fault = true;
+                } else if name.eq_ignore_ascii_case("value") {
+                    if stack.len() >= MAX_XMLRPC_DEPTH * 2 {
+                        bail!("XML-RPC nesting depth exceeded {MAX_XMLRPC_DEPTH}");
+                    }
+                    stack.push(Frame::BareValue(String::new()));
+                } else if name.eq_ignore_ascii_case("array") {
+                    stack.push(Frame::Array(Vec::new()));
+                } else if name.eq_ignore_ascii_case("struct") {
+                    stack.push(Frame::Struct(Vec::new(), None));
+                } else if name.eq_ignore_ascii_case("name") {
+                    in_name = true;
+                    current_name.clear();
+                } else if matches!(
+                    name.as_str(),
+                    "string" | "i4" | "int" | "i8" | "ex:i8" | "boolean" | "double" | "base64"
+                ) {
+                    stack.push(Frame::TypedValue(name, String::new()));
+                }
             }
+            Ok(Event::Empty(ref e)) => {
+                let name = e.name().as_ref().to_string();
+                if matches!(name.as_str(), "string" | "nil") {
+                    let val = if name == "string" {
+                        XmlVal::Str(String::new())
+                    } else {
+                        XmlVal::Nil
+                    };
+                    if matches!(stack.last(), Some(Frame::BareValue(_))) {
+                        stack.pop();
+                    }
+                    push_completed(val, &mut stack, &mut top_value);
+                } else if name == "value" {
+                    push_completed(XmlVal::Str(String::new()), &mut stack, &mut top_value);
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                let text = e.as_ref();
+                if in_name {
+                    current_name.push_str(text);
+                } else if let Some(frame) = stack.last_mut() {
+                    match frame {
+                        Frame::TypedValue(_, acc) => acc.push_str(text),
+                        Frame::BareValue(acc) => acc.push_str(text),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                let resolved = match e.resolve_char_ref() {
+                    Ok(Some(ch)) => ch.to_string(),
+                    _ => match e.as_ref() {
+                        "lt" => "<".to_string(),
+                        "gt" => ">".to_string(),
+                        "amp" => "&".to_string(),
+                        "quot" => "\"".to_string(),
+                        "apos" => "'".to_string(),
+                        _ => String::new(),
+                    },
+                };
+                if in_name {
+                    current_name.push_str(&resolved);
+                } else if let Some(frame) = stack.last_mut() {
+                    match frame {
+                        Frame::TypedValue(_, acc) => acc.push_str(&resolved),
+                        Frame::BareValue(acc) => acc.push_str(&resolved),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.name().as_ref().to_string();
+                if name == "name" {
+                    in_name = false;
+                    if let Some(Frame::Struct(_, pending_key)) = stack.last_mut() {
+                        *pending_key = Some(current_name.trim().to_string());
+                    }
+                } else if matches!(
+                    name.as_str(),
+                    "string" | "i4" | "int" | "i8" | "ex:i8" | "boolean" | "double" | "base64"
+                ) {
+                    if let Some(Frame::TypedValue(tag, acc)) = stack.pop() {
+                        let val = match tag.as_str() {
+                            "i4" | "int" | "i8" | "ex:i8" => {
+                                XmlVal::Int(acc.trim().parse::<i64>().unwrap_or(0))
+                            }
+                            "boolean" => XmlVal::Bool(matches!(acc.trim(), "1" | "true")),
+                            _ => XmlVal::Str(acc),
+                        };
+                        if matches!(stack.last(), Some(Frame::BareValue(_))) {
+                            stack.pop();
+                        }
+                        push_completed(val, &mut stack, &mut top_value);
+                    }
+                } else if name.eq_ignore_ascii_case("array") {
+                    if let Some(Frame::Array(items)) = stack.pop() {
+                        if matches!(stack.last(), Some(Frame::BareValue(_))) {
+                            stack.pop();
+                        }
+                        push_completed(XmlVal::Array(items), &mut stack, &mut top_value);
+                    }
+                } else if name.eq_ignore_ascii_case("struct") {
+                    if let Some(Frame::Struct(entries, _)) = stack.pop() {
+                        let summary = entries
+                            .into_iter()
+                            .filter_map(|(k, v)| match k.as_deref() {
+                                Some("faultString") => Some(v.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join(": ");
+                        if matches!(stack.last(), Some(Frame::BareValue(_))) {
+                            stack.pop();
+                        }
+                        push_completed(XmlVal::Str(summary), &mut stack, &mut top_value);
+                    }
+                } else if name.eq_ignore_ascii_case("value")
+                    && matches!(stack.last(), Some(Frame::BareValue(_)))
+                    && let Some(Frame::BareValue(acc)) = stack.pop()
+                {
+                    let val = XmlVal::Str(acc.trim().to_string());
+                    push_completed(val, &mut stack, &mut top_value);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("Malformed rTorrent XML-RPC response: {err}"),
+            _ => {}
         }
+        buf.clear();
     }
 
-    for tag in ["ex:i8", "i8", "i4", "int"] {
-        let open_tag = format!("<{tag}>");
-        let close_tag = format!("</{tag}>");
-        if let Some(after) = rest.strip_prefix(&open_tag) {
-            let end = after.find(&close_tag)?;
-            let num = after[..end].trim().parse::<i64>().unwrap_or(0);
-            let after_tag = &after[end + close_tag.len()..];
-            let val_end = after_tag.find("</value>")?;
-            return Some((XmlVal::Int(num), &after_tag[val_end + 8..]));
-        }
+    let parsed = top_value.context("XML-RPC response contained no <value>")?;
+    if in_fault {
+        let msg = parsed.as_str();
+        return Ok(Err(if msg.is_empty() {
+            "XML-RPC fault".to_string()
+        } else {
+            msg
+        }));
     }
-
-    if let Some(after) = rest.strip_prefix("<string>") {
-        let end = after.find("</string>")?;
-        let text = xml_unescape(&after[..end]);
-        let after_tag = &after[end + 9..];
-        let val_end = after_tag.find("</value>")?;
-        return Some((XmlVal::Str(text), &after_tag[val_end + 8..]));
-    }
-
-    if let Some(after) = rest.strip_prefix("<string/>") {
-        let val_end = after.find("</value>")?;
-        return Some((XmlVal::Str(String::new()), &after[val_end + 8..]));
-    }
-
-    // Bare string inside <value>...</value>
-    let val_end = rest.find("</value>")?;
-    let text = xml_unescape(rest[..val_end].trim());
-    Some((XmlVal::Str(text), &rest[val_end + 8..]))
+    Ok(Ok(parsed))
 }
 
 async fn xmlrpc_call_typed(
@@ -196,29 +306,16 @@ async fn xmlrpc_call_typed(
         bail!("rTorrent XML-RPC returned HTTP {}", res.status());
     }
 
-    let body = res
-        .text()
+    let body = read_limited_text(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Failed to read rTorrent XML-RPC response")?;
 
-    let is_xmlrpc_fault = body
-        .find("<methodResponse>")
-        .map(|pos| body[pos + 16..].trim_start().starts_with("<fault>"))
-        .unwrap_or(false);
-    if is_xmlrpc_fault {
-        let detail = body
-            .split("<string>")
-            .nth(1)
-            .and_then(|s| s.split("</string>").next())
-            .map(xml_unescape)
-            .unwrap_or_else(|| "XML-RPC fault".to_string());
-        bail!("rTorrent XML-RPC fault on '{method}': {detail}");
+    match parse_xmlrpc_response(&body)
+        .with_context(|| format!("Failed to parse rTorrent XML-RPC response for '{method}'"))?
+    {
+        Ok(val) => Ok(val),
+        Err(fault) => bail!("rTorrent XML-RPC fault on '{method}': {fault}"),
     }
-
-    let (val, _) = parse_xmlrpc_value(&body)
-        .with_context(|| format!("Failed to parse rTorrent XML-RPC response for '{method}'"))?;
-    Ok(val)
 }
 
 async fn xmlrpc_call(
@@ -250,23 +347,40 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
     })
 }
 
+/// Strictly validate an inline category token passed to `d.custom1.set=...` to prevent
+/// rTorrent command substitution (`$execute2=...`, `,`, `{`, `}`, whitespace, etc.).
+fn validate_inline_category(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "Invalid rTorrent category '{trimmed}': only ASCII letters, digits, '-', '_', and '.' are allowed"
+        );
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_rtorrent_hash(external_id: &str) -> Result<&str> {
+    let trimmed = external_id.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid rTorrent infohash '{external_id}'");
+    }
+    Ok(trimmed)
+}
+
 pub async fn add_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    // Sanitize category to prevent rTorrent inline command chaining (`;` / quotes / control chars).
-    let safe_cat: String = add
-        .category
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ';' | '"' | '\'' | '\\'))
-        .collect();
-    let cat_cmd = if !safe_cat.is_empty() {
-        Some(format!("d.custom1.set={safe_cat}"))
-    } else {
-        None
-    };
+    let safe_cat = validate_inline_category(&add.category)?;
+    let cat_cmd = safe_cat.map(|c| format!("d.custom1.set={c}"));
 
     if let Some(bytes) = &add.torrent_bytes {
         let method = if add.paused {
@@ -294,7 +408,13 @@ pub async fn add_download(
         }
         xmlrpc_call(http, conn, method, &params).await?;
     }
-    Ok(extract_magnet_infohash(&add.download_url))
+
+    let external_id = add
+        .torrent_bytes
+        .as_deref()
+        .and_then(extract_torrent_infohash)
+        .or_else(|| extract_magnet_infohash(&add.download_url));
+    Ok(external_id)
 }
 
 pub async fn fetch_queue(
@@ -322,6 +442,9 @@ pub async fn fetch_queue(
             "d.directory=",
             "d.base_path=",
             "d.message=",
+            "d.hashing=",
+            "d.is_meta=",
+            "d.peers_complete=",
         ],
     )
     .await?;
@@ -350,6 +473,13 @@ pub async fn fetch_queue(
         let directory = cols[9].as_str();
         let base_path = cols[10].as_str();
         let message = cols[11].as_str().trim().to_string();
+        let hashing = cols.get(12).is_some_and(|v| v.as_i64() > 0);
+        let is_meta = cols.get(13).is_some_and(|v| v.as_i64() == 1);
+        let seeder_count = cols
+            .get(14)
+            .map(|v| v.as_i64())
+            .filter(|&n| n >= 0)
+            .map(|n| n as i32);
 
         let progress_pct = if size_bytes > 0 {
             (((size_bytes.saturating_sub(left_bytes)) as f64 / size_bytes as f64) * 100.0)
@@ -362,6 +492,8 @@ pub async fn fetch_queue(
 
         let status = if is_fatal_rtorrent_message(&message, complete, is_active) {
             "failed"
+        } else if hashing {
+            "verifying"
         } else if complete && is_active {
             "seeding"
         } else if complete {
@@ -404,9 +536,9 @@ pub async fn fetch_queue(
             eta_seconds,
             seed_ratio: (ratio_permille >= 0).then_some(ratio_permille as f64 / 1000.0),
             seed_time_secs: None,
-            is_metadata_stalled: false,
-            is_stalled: !complete && is_active && down_rate == 0,
-            seeder_count: None,
+            is_metadata_stalled: is_meta && is_active,
+            is_stalled: !complete && !hashing && !is_meta && is_active && down_rate == 0,
+            seeder_count,
             remote_output_path: output_path,
             mapped_output_path: None,
             error_message: (status == "failed").then_some(message),
@@ -420,9 +552,15 @@ pub async fn remove_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
     external_id: &str,
-    _delete_files: bool,
+    delete_files: bool,
 ) -> Result<()> {
-    xmlrpc_call(http, conn, "d.erase", &[external_id]).await?;
+    let hash = validate_rtorrent_hash(external_id)?;
+    if delete_files {
+        bail!(
+            "rTorrent XML-RPC d.erase cannot delete downloaded files on disk safely (delete_files=true is unsupported)"
+        );
+    }
+    xmlrpc_call(http, conn, "d.erase", &[hash]).await?;
     Ok(())
 }
 
@@ -431,13 +569,8 @@ pub async fn fetch_torrent_files(
     conn: &ClientConnection,
     external_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
-    let val = xmlrpc_call(
-        http,
-        conn,
-        "f.multicall",
-        &[external_id, "", "f.path=", "f.size_bytes="],
-    )
-    .await?;
+    let hash = validate_rtorrent_hash(external_id)?;
+    let val = xmlrpc_call(http, conn, "f.multicall", &[hash, "", "f.path=", "f.size_bytes="]).await?;
 
     let XmlVal::Array(rows) = val else {
         return Ok(Vec::new());
@@ -459,13 +592,12 @@ pub async fn fetch_torrent_files(
 }
 
 pub async fn relocate_download(
-    http: &reqwest::Client,
-    conn: &ClientConnection,
-    external_id: &str,
-    destination_path: &str,
+    _http: &reqwest::Client,
+    _conn: &ClientConnection,
+    _external_id: &str,
+    _destination_path: &str,
 ) -> Result<()> {
-    xmlrpc_call(http, conn, "d.directory.set", &[external_id, destination_path]).await?;
-    Ok(())
+    bail!("rTorrent XML-RPC relocate is unsupported (d.directory.set updates metadata without moving existing files)")
 }
 
 /// Returns true only for fatal local rTorrent errors (e.g. disk full / storage / hash errors),
@@ -512,12 +644,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_nested_multicall_xmlrpc_response() {
+    fn rejects_inline_command_injection_categories() {
+        assert!(validate_inline_category("movies-4k").is_ok());
+        assert!(validate_inline_category("movies,execute2={id}").is_err());
+        assert!(validate_inline_category("$execute2=rm").is_err());
+        assert!(validate_inline_category("movies;reboot").is_err());
+        assert!(validate_inline_category("two words").is_err());
+    }
+
+    #[test]
+    fn parses_nested_multicall_xmlrpc_response_with_quick_xml() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <methodResponse><params><param><value><array><data>
   <value><array><data>
     <value><string>ABC123HASH</string></value>
-    <value><string>Movie.2025.1080p</string></value>
+    <value><string>Movie.2025.1080p &amp; Bonus</string></value>
     <value><string>marquee-movies</string></value>
     <value><i8>1000000</i8></value>
     <value><i8>0</i8></value>
@@ -527,11 +668,13 @@ mod tests {
     <value><i8>1</i8></value>
     <value><string>/downloads</string></value>
     <value><string>/downloads/Movie.2025.1080p</string></value>
-    <value><string></string></value>
+    <value><string /></value>
   </data></array></value>
 </data></array></value></param></params></methodResponse>"#;
 
-        let (val, _) = parse_xmlrpc_value(xml).expect("valid xmlrpc");
+        let val = parse_xmlrpc_response(xml)
+            .expect("valid xmlrpc")
+            .expect("not fault");
         let XmlVal::Array(rows) = val else {
             panic!("expected outer array");
         };
@@ -540,7 +683,8 @@ mod tests {
             panic!("expected inner array");
         };
         assert_eq!(cols[0].as_str(), "ABC123HASH");
-        assert_eq!(cols[1].as_str(), "Movie.2025.1080p");
+        assert_eq!(cols[1].as_str(), "Movie.2025.1080p & Bonus");
         assert_eq!(cols[6].as_i64(), 1500);
+        assert_eq!(cols[11].as_str(), "");
     }
 }

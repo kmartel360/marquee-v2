@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 
@@ -6,9 +7,12 @@ use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
-    extract_magnet_infohash, normalize_client_tags,
+    extract_magnet_infohash, extract_torrent_infohash, normalize_client_tags,
 };
-use crate::http::redact_url_secrets;
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, cache_secret_digest,
+    read_limited_json, read_limited_text, redact_url_secrets,
+};
 
 #[derive(Deserialize)]
 struct QbitTorrentFile {
@@ -23,6 +27,8 @@ struct QbitTorrentInfo {
     name: String,
     #[serde(default)]
     category: String,
+    #[serde(default)]
+    tags: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -47,10 +53,22 @@ struct QbitTorrentInfo {
     save_path: String,
 }
 
+#[derive(Clone)]
 enum QbitAuth {
     None,
     Cookie(String),
     Bearer(String),
+}
+
+fn clean_base(conn: &ClientConnection) -> &str {
+    conn.base_url.trim().trim_end_matches('/')
+}
+
+fn session_cache_key(conn: &ClientConnection) -> String {
+    let base = clean_base(conn);
+    let user = conn.username.as_deref().unwrap_or("").trim();
+    let digest = cache_secret_digest(conn.secret.as_deref().unwrap_or(""));
+    format!("qbit:{base}:{user}:{digest}")
 }
 
 fn apply_auth(req: reqwest::RequestBuilder, auth: &QbitAuth) -> reqwest::RequestBuilder {
@@ -61,25 +79,39 @@ fn apply_auth(req: reqwest::RequestBuilder, auth: &QbitAuth) -> reqwest::Request
     }
 }
 
-async fn authenticate(http: &reqwest::Client, conn: &ClientConnection) -> Result<QbitAuth> {
+async fn authenticate(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    force_refresh: bool,
+) -> Result<QbitAuth> {
     let username = conn.username.as_deref().unwrap_or("").trim();
     let secret = conn.secret.as_deref().unwrap_or("");
     if username.is_empty() && secret.trim().is_empty() {
         return Ok(QbitAuth::None);
     }
-    // qBittorrent v5.2+ WebUI API key mode: no username, stateless Bearer token header.
     if username.is_empty() {
         return Ok(QbitAuth::Bearer(secret.trim().to_string()));
     }
 
-    let url = format!("{}/api/v2/auth/login", conn.base_url.trim_end_matches('/'));
+    let cache_key = session_cache_key(conn);
+    if !force_refresh && let Some(cached) = factory.cached_session_get(&cache_key).await {
+        return Ok(QbitAuth::Cookie(cached));
+    }
+
+    let url = format!("{}/api/v2/auth/login", clean_base(conn));
     let res = http
         .post(&url)
         .form(&[("username", username), ("password", secret)])
         .send()
         .await
         .map_err(|e| e.without_url())
-        .with_context(|| format!("qBittorrent login request failed at {}", redact_url_secrets(&url)))?;
+        .with_context(|| {
+            format!(
+                "qBittorrent login request failed at {}",
+                redact_url_secrets(&url)
+            )
+        })?;
 
     if !res.status().is_success() {
         bail!("qBittorrent login returned HTTP {}", res.status());
@@ -91,34 +123,75 @@ async fn authenticate(http: &reqwest::Client, conn: &ClientConnection) -> Result
         .iter()
         .filter_map(|v| v.to_str().ok())
         .filter_map(|s| s.split(';').next())
+        .map(str::trim)
         .find(|pair| pair.starts_with("SID="))
         .map(str::to_string);
 
-    let body = res.text().await.unwrap_or_default();
-    if body.trim().eq_ignore_ascii_case("Fails.") {
+    let body = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
+    let body_trimmed = body.trim();
+    if body_trimmed.eq_ignore_ascii_case("Fails.") {
         bail!("qBittorrent rejected credentials");
+    }
+    if cookie.is_none() && !body_trimmed.eq_ignore_ascii_case("Ok.") {
+        bail!("qBittorrent login returned unexpected response without SID cookie");
     }
 
     Ok(match cookie {
-        Some(c) => QbitAuth::Cookie(c),
+        Some(c) => {
+            factory.cached_session_put(cache_key, c.clone()).await;
+            QbitAuth::Cookie(c)
+        }
         None => QbitAuth::None,
     })
 }
 
-pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<ClientTestResult> {
-    let auth = authenticate(http, conn).await?;
-    let url = format!("{}/api/v2/app/version", conn.base_url.trim_end_matches('/'));
-    let req = apply_auth(http.get(&url), &auth);
-
-    let res = req
+async fn send_authed<F>(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    mut build_req: F,
+) -> Result<(reqwest::Response, QbitAuth)>
+where
+    F: FnMut(&QbitAuth) -> reqwest::RequestBuilder,
+{
+    let auth = authenticate(http, factory, conn, false).await?;
+    let res = build_req(&auth)
         .send()
         .await
-        .map_err(|e| e.without_url())
+        .map_err(|e| e.without_url())?;
+    if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && matches!(auth, QbitAuth::Cookie(_))
+    {
+        factory.cached_session_invalidate(&session_cache_key(conn)).await;
+        let fresh = authenticate(http, factory, conn, true).await?;
+        let retry_res = build_req(&fresh)
+            .send()
+            .await
+            .map_err(|e| e.without_url())?;
+        return Ok((retry_res, fresh));
+    }
+    Ok((res, auth))
+}
+
+pub async fn test(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+) -> Result<ClientTestResult> {
+    let url = format!("{}/api/v2/app/version", clean_base(conn));
+    let (res, auth) = send_authed(http, factory, conn, |a| apply_auth(http.get(&url), a))
+        .await
         .context("qBittorrent version probe failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent version endpoint returned HTTP {}", res.status());
     }
-    let version = res.text().await.unwrap_or_default().trim().to_string();
+    let version = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let mode_suffix = if matches!(auth, QbitAuth::Bearer(_)) {
         " (API key)"
     } else {
@@ -134,71 +207,73 @@ pub async fn test(http: &reqwest::Client, conn: &ClientConnection) -> Result<Cli
 
 pub async fn add_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let auth = authenticate(http, conn).await?;
-    let url = format!("{}/api/v2/torrents/add", conn.base_url.trim_end_matches('/'));
+    let url = format!("{}/api/v2/torrents/add", clean_base(conn));
+    let clean_tags = normalize_client_tags(&add.tags);
 
-    // qBittorrent WebUI `/api/v2/torrents/add` requires `multipart/form-data`.
-    let mut form = reqwest::multipart::Form::new();
-    let mode = if let Some(bytes) = &add.torrent_bytes {
-        let safe_name: String = add
-            .title
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(120)
-            .collect();
-        let filename = if safe_name.trim().is_empty() {
-            "release.torrent".to_string()
+    let (res, _) = send_authed(http, factory, conn, |auth| {
+        let mut form = reqwest::multipart::Form::new();
+        if let Some(bytes) = &add.torrent_bytes {
+            let safe_name: String = add
+                .title
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(120)
+                .collect();
+            let filename = if safe_name.trim().is_empty() {
+                "release.torrent".to_string()
+            } else {
+                format!("{}.torrent", safe_name.trim())
+            };
+            let part = reqwest::multipart::Part::bytes(bytes.clone())
+                .file_name(filename)
+                .mime_str("application/x-bittorrent")
+                .expect("static MIME type is valid");
+            form = form.part("torrents", part);
         } else {
-            format!("{}.torrent", safe_name.trim())
-        };
-        let part = reqwest::multipart::Part::bytes(bytes.clone())
-            .file_name(filename)
-            .mime_str("application/x-bittorrent")
-            .context("Failed to construct .torrent multipart upload")?;
-        form = form.part("torrents", part);
+            form = form.text("urls", add.download_url.clone());
+        }
+
+        if !add.category.trim().is_empty() {
+            form = form.text("category", add.category.clone());
+        }
+        if !clean_tags.is_empty() {
+            form = form.text("tags", clean_tags.join(","));
+        }
+        if add.paused {
+            form = form.text("paused", "true").text("stopped", "true");
+        }
+        if let Some(ratio) = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0) {
+            form = form.text("ratioLimit", format!("{ratio:.2}"));
+        }
+        if let Some(mins) = add.seed_time_limit_mins.filter(|m| *m >= 0) {
+            form = form.text("seedingTimeLimit", mins.to_string());
+        }
+        apply_auth(http.post(&url).multipart(form), auth)
+    })
+    .await
+    .context("qBittorrent add torrent failed")?;
+
+    let mode = if add.torrent_bytes.is_some() {
         "torrent_file"
     } else {
-        form = form.text("urls", add.download_url.clone());
         "url"
     };
-
-    if !add.category.trim().is_empty() {
-        form = form.text("category", add.category.clone());
-    }
-    let clean_tags = normalize_client_tags(&add.tags);
-    if !clean_tags.is_empty() {
-        form = form.text("tags", clean_tags.join(","));
-    }
-    if add.paused {
-        // qBittorrent v4 uses `paused`, v5+ renamed it to `stopped`.
-        form = form.text("paused", "true").text("stopped", "true");
-    }
-    if let Some(ratio) = add.seed_ratio_limit.filter(|r| *r >= 0.0) {
-        form = form.text("ratioLimit", format!("{ratio:.2}"));
-    }
-    if let Some(mins) = add.seed_time_limit_mins.filter(|m| *m >= 0) {
-        form = form.text("seedingTimeLimit", mins.to_string());
-    }
-
-    let req = apply_auth(http.post(&url).multipart(form), &auth);
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("qBittorrent add torrent failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent add returned HTTP {}", res.status());
     }
-    let body = res.text().await.unwrap_or_default();
+    let body = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
     if body.trim().eq_ignore_ascii_case("Fails.") {
         bail!("qBittorrent rejected torrent ({mode})");
     }
@@ -209,37 +284,37 @@ pub async fn add_download(
         response = %body.trim(),
         "handed torrent to qBittorrent"
     );
-    Ok(extract_magnet_infohash(&add.download_url))
+
+    let external_id = add
+        .torrent_bytes
+        .as_deref()
+        .and_then(extract_torrent_infohash)
+        .or_else(|| extract_magnet_infohash(&add.download_url));
+    Ok(external_id)
 }
 
 pub async fn fetch_queue(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     client_id: &str,
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
-    let auth = authenticate(http, conn).await?;
-    let url = format!("{}/api/v2/torrents/info", conn.base_url.trim_end_matches('/'));
-    let req = apply_auth(http.get(&url), &auth);
-
-    let res = req
-        .send()
+    let url = format!("{}/api/v2/torrents/info", clean_base(conn));
+    let (res, _) = send_authed(http, factory, conn, |a| apply_auth(http.get(&url), a))
         .await
-        .map_err(|e| e.without_url())
         .context("qBittorrent queue fetch failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent torrents/info returned HTTP {}", res.status());
     }
-    let rows: Vec<QbitTorrentInfo> = res
-        .json()
+    let rows: Vec<QbitTorrentInfo> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid qBittorrent JSON")?;
 
     Ok(rows
         .into_iter()
         .map(|t| {
-            let is_metadata_stalled = t.state == "metaDL";
+            let is_metadata_stalled = matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
             let is_stalled = t.state == "stalledDL";
             let status = map_state(&t.state, t.progress);
             let output_path = if !t.content_path.is_empty() {
@@ -254,6 +329,13 @@ pub async fn fetch_queue(
             } else {
                 None
             };
+            let labels: Vec<String> = t
+                .tags
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
             QueueItem {
                 client_id: client_id.to_string(),
                 client_name: client_name.to_string(),
@@ -266,7 +348,7 @@ pub async fn fetch_queue(
                 } else {
                     Some(t.category)
                 },
-                labels: Vec::new(),
+                labels,
                 status: status.to_string(),
                 status_detail: None,
                 size_bytes: t.size.max(0) as u64,
@@ -278,7 +360,7 @@ pub async fn fetch_queue(
                 } else {
                     None
                 },
-                seed_ratio: t.ratio.filter(|r| *r >= 0.0),
+                seed_ratio: t.ratio.filter(|r| r.is_finite() && *r >= 0.0),
                 seed_time_secs: t.seeding_time.filter(|s| *s >= 0),
                 is_metadata_stalled,
                 is_stalled,
@@ -306,25 +388,23 @@ fn validate_qbit_hash(external_id: &str) -> Result<&str> {
 
 pub async fn remove_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     delete_files: bool,
 ) -> Result<()> {
     let hash = validate_qbit_hash(external_id)?;
-    let auth = authenticate(http, conn).await?;
-    let url = format!("{}/api/v2/torrents/delete", conn.base_url.trim_end_matches('/'));
-    let req = apply_auth(
-        http.post(&url).form(&[
-            ("hashes", hash),
-            ("deleteFiles", if delete_files { "true" } else { "false" }),
-        ]),
-        &auth,
-    );
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("qBittorrent delete failed")?;
+    let url = format!("{}/api/v2/torrents/delete", clean_base(conn));
+    let del = if delete_files { "true" } else { "false" };
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(
+            http.post(&url)
+                .form(&[("hashes", hash), ("deleteFiles", del)]),
+            a,
+        )
+    })
+    .await
+    .context("qBittorrent delete failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent delete returned HTTP {}", res.status());
     }
@@ -333,27 +413,22 @@ pub async fn remove_download(
 
 pub async fn fetch_torrent_files(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
-    let auth = authenticate(http, conn).await?;
-    let url = format!(
-        "{}/api/v2/torrents/files",
-        conn.base_url.trim_end_matches('/')
-    );
-    let req = apply_auth(http.get(&url).query(&[("hash", external_id)]), &auth);
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("qBittorrent torrents/files request failed")?;
+    let hash = validate_qbit_hash(external_id)?;
+    let url = format!("{}/api/v2/torrents/files", clean_base(conn));
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(http.get(&url).query(&[("hash", hash)]), a)
+    })
+    .await
+    .context("qBittorrent torrents/files request failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent torrents/files returned HTTP {}", res.status());
     }
-    let rows: Vec<QbitTorrentFile> = res
-        .json()
+    let rows: Vec<QbitTorrentFile> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid qBittorrent files JSON")?;
     Ok(rows
         .into_iter()
@@ -366,26 +441,22 @@ pub async fn fetch_torrent_files(
 
 pub async fn relocate_download(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     destination_path: &str,
 ) -> Result<()> {
     let hash = validate_qbit_hash(external_id)?;
-    let auth = authenticate(http, conn).await?;
-    let url = format!(
-        "{}/api/v2/torrents/setLocation",
-        conn.base_url.trim_end_matches('/')
-    );
-    let req = apply_auth(
-        http.post(&url)
-            .form(&[("hashes", hash), ("location", destination_path)]),
-        &auth,
-    );
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("qBittorrent setLocation failed")?;
+    let url = format!("{}/api/v2/torrents/setLocation", clean_base(conn));
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(
+            http.post(&url)
+                .form(&[("hashes", hash), ("location", destination_path)]),
+            a,
+        )
+    })
+    .await
+    .context("qBittorrent setLocation failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent setLocation returned HTTP {}", res.status());
     }
@@ -394,39 +465,38 @@ pub async fn relocate_download(
 
 pub async fn set_seed_limits(
     http: &reqwest::Client,
+    factory: &HttpClientFactory,
     conn: &ClientConnection,
     external_id: &str,
     ratio: Option<f64>,
     mins: Option<i32>,
 ) -> Result<()> {
     let hash = validate_qbit_hash(external_id)?;
-    let auth = authenticate(http, conn).await?;
-    let url = format!(
-        "{}/api/v2/torrents/setShareLimits",
-        conn.base_url.trim_end_matches('/')
-    );
-    let ratio_str = ratio
-        .filter(|r| *r >= 0.0)
+    let url = format!("{}/api/v2/torrents/setShareLimits", clean_base(conn));
+    let ratio_opt = ratio.filter(|r| r.is_finite() && *r >= 0.0);
+    let mins_opt = mins.filter(|m| *m >= 0);
+    if ratio_opt.is_none() && mins_opt.is_none() {
+        return Ok(());
+    }
+    let ratio_str = ratio_opt
         .map(|r| format!("{r:.2}"))
         .unwrap_or_else(|| "-2".to_string());
-    let mins_str = mins
-        .filter(|m| *m >= 0)
+    let mins_str = mins_opt
         .map(|m| m.to_string())
         .unwrap_or_else(|| "-2".to_string());
-    let req = apply_auth(
-        http.post(&url).form(&[
-            ("hashes", hash),
-            ("ratioLimit", ratio_str.as_str()),
-            ("seedingTimeLimit", mins_str.as_str()),
-            ("inactiveSeedingTimeLimit", "-2"),
-        ]),
-        &auth,
-    );
-    let res = req
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("qBittorrent setShareLimits failed")?;
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(
+            http.post(&url).form(&[
+                ("hashes", hash),
+                ("ratioLimit", ratio_str.as_str()),
+                ("seedingTimeLimit", mins_str.as_str()),
+                ("inactiveSeedingTimeLimit", "-2"),
+            ]),
+            a,
+        )
+    })
+    .await
+    .context("qBittorrent setShareLimits failed")?;
     if !res.status().is_success() {
         bail!("qBittorrent setShareLimits returned HTTP {}", res.status());
     }
@@ -437,10 +507,11 @@ fn map_state(state: &str, progress: f64) -> &'static str {
     match state {
         "error" | "missingFiles" => "failed",
         "moving" => "moving",
+        "checkingDL" | "checkingUP" | "checkingResumeData" => "verifying",
         "pausedDL" | "stoppedDL" => "paused",
         "pausedUP" | "stoppedUP" => "completed",
         "uploading" | "stalledUP" | "forcedUP" | "queuedUP" => "seeding",
-        "queuedDL" | "checkingDL" | "metaDL" | "allocating" => "queued",
+        "queuedDL" | "metaDL" | "forcedMetaDL" | "allocating" => "queued",
         "downloading" | "forcedDL" | "stalledDL" => "downloading",
         _ if progress >= 1.0 => "completed",
         _ => "downloading",

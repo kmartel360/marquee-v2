@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -5,6 +7,7 @@ use serde_json::{Value, json};
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem};
+use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, read_limited_json};
 
 #[derive(Deserialize)]
 struct NzbgetRpcResponse {
@@ -46,10 +49,8 @@ async fn rpc_call(
         bail!("NZBGet RPC '{method}' returned HTTP {}", res.status());
     }
 
-    let parsed: NzbgetRpcResponse = res
-        .json()
+    let parsed: NzbgetRpcResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| e.without_url())
         .context("Invalid NZBGet JSON")?;
     if let Some(err) = parsed.error {
         bail!("NZBGet RPC '{method}' error: {err}");
@@ -97,8 +98,23 @@ pub async fn add_download(
     )
     .await?;
 
-    let id = val.as_i64().filter(|&n| n > 0).map(|n| n.to_string());
-    Ok(id)
+    let Some(id) = val.as_i64().filter(|&n| n > 0) else {
+        bail!("NZBGet rejected append (returned {val})");
+    };
+    Ok(Some(id.to_string()))
+}
+
+fn nzbget_size_bytes(obj: &Value, hi_key: &str, lo_key: &str, mb_key: &str) -> u64 {
+    if let (Some(hi), Some(lo)) = (
+        obj.get(hi_key).and_then(Value::as_u64),
+        obj.get(lo_key).and_then(Value::as_u64),
+    ) {
+        return (hi << 32) | (lo & 0xffff_ffff);
+    }
+    obj.get(mb_key)
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_mul(1024 * 1024)
 }
 
 pub async fn fetch_queue(
@@ -108,24 +124,39 @@ pub async fn fetch_queue(
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
     let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    // Best-effort global status to report active DownloadRate & compute ETA.
+    let global_rate_bps: u64 = rpc_call(http, conn, "status", json!([]))
+        .await
+        .ok()
+        .and_then(|s| s.get("DownloadRate").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let mut assigned_rate = false;
 
     // 1. Active queue via listgroups (propagate connectivity/auth errors)
     let groups_val = rpc_call(http, conn, "listgroups", json!([0])).await?;
     if let Some(groups) = groups_val.as_array() {
         for g in groups {
-            let nzb_id = g
-                .get("NZBID")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .to_string();
-            let total_mb = g.get("FileSizeMB").and_then(Value::as_u64).unwrap_or(0);
-            let rem_mb = g.get("RemainingSizeMB").and_then(Value::as_u64).unwrap_or(0);
-            let pct = if total_mb > 0 {
-                ((total_mb.saturating_sub(rem_mb)) as f64 / total_mb as f64) * 100.0
+            let nzb_id_num = g.get("NZBID").and_then(Value::as_i64).unwrap_or(0);
+            if nzb_id_num > 0 {
+                seen_ids.insert(nzb_id_num);
+            }
+            let nzb_id = nzb_id_num.to_string();
+            let total_bytes =
+                nzbget_size_bytes(g, "FileSizeHi", "FileSizeLo", "FileSizeMB");
+            let remaining_bytes =
+                nzbget_size_bytes(g, "RemainingSizeHi", "RemainingSizeLo", "RemainingSizeMB");
+            let pct = if total_bytes > 0 {
+                ((total_bytes.saturating_sub(remaining_bytes)) as f64 / total_bytes as f64)
+                    * 100.0
             } else {
                 0.0
             };
             let raw_status = g.get("Status").and_then(Value::as_str).unwrap_or("");
+            if raw_status.starts_with("DELETED") {
+                continue;
+            }
             let (status, default_detail) = map_nzbget_group_status(raw_status);
             let is_post_proc =
                 matches!(status, "verifying" | "repairing" | "unpacking" | "moving");
@@ -148,6 +179,17 @@ pub async fn fetch_queue(
                 None
             };
             let effective_pct = post_stage_pct.unwrap_or_else(|| pct.clamp(0.0, 100.0));
+            let download_speed_bps = if status == "downloading" && !assigned_rate && global_rate_bps > 0 {
+                assigned_rate = true;
+                global_rate_bps
+            } else {
+                0
+            };
+            let eta_seconds = if download_speed_bps > 0 && remaining_bytes > 0 {
+                Some(remaining_bytes.div_ceil(download_speed_bps))
+            } else {
+                None
+            };
 
             items.push(QueueItem {
                 client_id: client_id.to_string(),
@@ -168,11 +210,11 @@ pub async fn fetch_queue(
                 labels: Vec::new(),
                 status: status.to_string(),
                 status_detail,
-                size_bytes: total_mb * 1024 * 1024,
-                remaining_bytes: rem_mb * 1024 * 1024,
+                size_bytes: total_bytes,
+                remaining_bytes,
                 progress_pct: effective_pct,
-                download_speed_bps: 0,
-                eta_seconds: None,
+                download_speed_bps,
+                eta_seconds: eta_seconds.map(|s| s.min(i64::MAX as u64) as i64),
                 seed_ratio: None,
                 seed_time_secs: None,
                 is_metadata_stalled: false,
@@ -190,27 +232,26 @@ pub async fn fetch_queue(
     }
 
     // 2. History (completed & failed)
-    if let Ok(hist_val) = rpc_call(http, conn, "history", json!([false])).await
-        && let Some(hist) = hist_val.as_array()
-    {
+    let hist_val = rpc_call(http, conn, "history", json!([false])).await?;
+    if let Some(hist) = hist_val.as_array() {
         for h in hist.iter().take(30) {
-            let nzb_id = h
-                .get("NZBID")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .to_string();
+            let nzb_id_num = h.get("NZBID").and_then(Value::as_i64).unwrap_or(0);
+            if nzb_id_num > 0 && seen_ids.contains(&nzb_id_num) {
+                continue;
+            }
+            let nzb_id = nzb_id_num.to_string();
             let raw_status = h.get("Status").and_then(Value::as_str).unwrap_or("");
             if raw_status.starts_with("DELETED") {
                 continue;
             }
             let status = if raw_status.starts_with("FAILURE") {
                 "failed"
-            } else if raw_status.starts_with("SUCCESS") {
+            } else if raw_status.starts_with("SUCCESS") || raw_status.starts_with("WARNING") {
                 "completed"
             } else {
                 "queued"
             };
-            let total_mb = h.get("FileSizeMB").and_then(Value::as_u64).unwrap_or(0);
+            let total_bytes = nzbget_size_bytes(h, "FileSizeHi", "FileSizeLo", "FileSizeMB");
 
             items.push(QueueItem {
                 client_id: client_id.to_string(),
@@ -230,8 +271,12 @@ pub async fn fetch_queue(
                     .map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
-                status_detail: None,
-                size_bytes: total_mb * 1024 * 1024,
+                status_detail: if raw_status.starts_with("WARNING") {
+                    Some(raw_status.to_string())
+                } else {
+                    None
+                },
+                size_bytes: total_bytes,
                 remaining_bytes: 0,
                 progress_pct: if status == "completed" { 100.0 } else { 0.0 },
                 download_speed_bps: 0,
@@ -279,10 +324,13 @@ pub async fn remove_download(
         ("GroupDelete", "HistoryDelete")
     };
     let group_res = rpc_call(http, conn, "editqueue", json!([group_cmd, "", [id_num]])).await;
-    let hist_res = rpc_call(http, conn, "editqueue", json!([hist_cmd, "", [id_num]])).await;
     let group_ok = matches!(&group_res, Ok(v) if v.as_bool() == Some(true));
+    if group_ok {
+        return Ok(());
+    }
+    let hist_res = rpc_call(http, conn, "editqueue", json!([hist_cmd, "", [id_num]])).await;
     let hist_ok = matches!(&hist_res, Ok(v) if v.as_bool() == Some(true));
-    if !group_ok && !hist_ok {
+    if !hist_ok {
         group_res?;
         hist_res?;
         bail!("NZBGet editqueue returned false for NZBID {id_num}");

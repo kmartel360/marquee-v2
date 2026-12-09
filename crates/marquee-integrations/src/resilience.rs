@@ -6,7 +6,10 @@ use anyhow::bail;
 use backon::{ExponentialBuilder, Retryable};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use moka::future::Cache;
-use reqwest::StatusCode;
+use reqwest::{StatusCode, header::HeaderMap};
+
+const MAX_RESPONSE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RETRY_AFTER_SECS: u64 = 60;
 
 #[derive(Debug)]
 pub enum TransientError<E> {
@@ -36,6 +39,15 @@ pub fn is_transient_status(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+/// Extract a bounded `Retry-After` duration (numeric seconds) from HTTP response headers.
+pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    None
 }
 
 /// Instance-owned outbound rate limiting, exponential backoff, and short-lived response caching.
@@ -90,7 +102,10 @@ impl HttpResilience {
             .time_to_idle(Duration::from_secs(1800))
             .build();
         let response_cache = Cache::builder()
-            .max_capacity(4096)
+            .max_capacity(MAX_RESPONSE_CACHE_BYTES)
+            .weigher(|k: &String, v: &String| -> u32 {
+                k.len().saturating_add(v.len()).clamp(1, u32::MAX as usize) as u32
+            })
             .time_to_live(cache_ttl)
             .build();
         Self {
@@ -111,13 +126,12 @@ impl HttpResilience {
             return Ok(());
         };
         let cache_key = format!("rpm:{max_per_min}:{key}");
-        let limiter = if let Some(existing) = self.rate_limiters.get(&cache_key).await {
-            existing
-        } else {
-            let created = Arc::new(RateLimiter::direct(Quota::per_minute(quota_n)));
-            self.rate_limiters.insert(cache_key, created.clone()).await;
-            created
-        };
+        let limiter = self
+            .rate_limiters
+            .get_with(cache_key, async move {
+                Arc::new(RateLimiter::direct(Quota::per_minute(quota_n)))
+            })
+            .await;
 
         if limiter.check().is_err() {
             bail!("Rate limit reached ({max_per_min} queries/min)");
@@ -131,13 +145,12 @@ impl HttpResilience {
             return;
         };
         let cache_key = format!("rps:{max_per_sec}:{key}");
-        let limiter = if let Some(existing) = self.rate_limiters.get(&cache_key).await {
-            existing
-        } else {
-            let created = Arc::new(RateLimiter::direct(Quota::per_second(quota_n)));
-            self.rate_limiters.insert(cache_key, created.clone()).await;
-            created
-        };
+        let limiter = self
+            .rate_limiters
+            .get_with(cache_key, async move {
+                Arc::new(RateLimiter::direct(Quota::per_second(quota_n)))
+            })
+            .await;
         limiter.until_ready().await;
     }
 
@@ -149,7 +162,8 @@ impl HttpResilience {
         self.response_cache.insert(key, value).await;
     }
 
-    /// Retry an async operation with exponential backoff when it fails with [`TransientError::Transient`].
+    /// Retry an idempotent async operation with exponential backoff when it fails with
+    /// [`TransientError::Transient`]. Do not wrap non-idempotent POST mutations unless safe.
     pub async fn retry_transient<F, Fut, T, E>(&self, op: F) -> Result<T, E>
     where
         F: FnMut() -> Fut,
