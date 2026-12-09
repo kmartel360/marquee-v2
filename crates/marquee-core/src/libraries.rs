@@ -1,0 +1,536 @@
+use std::collections::{BTreeSet, HashMap};
+
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+};
+use serde::Serialize;
+
+use marquee_db::{
+    DbPools,
+    entities::{libraries, library_default_tags, root_folders, tags},
+};
+use marquee_domain::{
+    LibraryId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId,
+    ScanProfileMode, TagId,
+};
+
+use crate::error::{CoreError, is_unique_violation};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryTagRef {
+    pub id: TagId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RootFolderView {
+    pub id: RootFolderId,
+    pub library_id: LibraryId,
+    pub path: String,
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryView {
+    pub id: LibraryId,
+    pub name: String,
+    pub media_type: MediaType,
+    pub default_quality_profile_id: Option<QualityProfileId>,
+    pub scan_quality_profile_mode: ScanProfileMode,
+    pub scan_quality_profile_id: Option<QualityProfileId>,
+    pub default_monitor_preset: MonitorPreset,
+    pub default_minimum_availability: MinimumAvailability,
+    pub default_use_season_folders: bool,
+    pub monitor_on_scan: bool,
+    pub enabled: bool,
+    pub root_folders: Vec<RootFolderView>,
+    pub default_tags: Vec<LibraryTagRef>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateLibraryInput {
+    pub name: String,
+    pub media_type: MediaType,
+    pub default_quality_profile_id: Option<QualityProfileId>,
+    pub scan_quality_profile_mode: ScanProfileMode,
+    pub scan_quality_profile_id: Option<QualityProfileId>,
+    pub default_monitor_preset: MonitorPreset,
+    pub default_minimum_availability: MinimumAvailability,
+    pub default_use_season_folders: bool,
+    pub monitor_on_scan: bool,
+    pub enabled: bool,
+    pub root_folders: Vec<String>,
+    pub default_tag_ids: Vec<TagId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateLibraryInput {
+    pub name: Option<String>,
+    pub default_quality_profile_id: Option<Option<QualityProfileId>>,
+    pub scan_quality_profile_mode: Option<ScanProfileMode>,
+    pub scan_quality_profile_id: Option<Option<QualityProfileId>>,
+    pub default_monitor_preset: Option<MonitorPreset>,
+    pub default_minimum_availability: Option<MinimumAvailability>,
+    pub default_use_season_folders: Option<bool>,
+    pub monitor_on_scan: Option<bool>,
+    pub enabled: Option<bool>,
+    pub default_tag_ids: Option<Vec<TagId>>,
+}
+
+#[derive(Clone)]
+pub struct LibraryService {
+    db: DbPools,
+}
+
+impl LibraryService {
+    pub fn new(db: DbPools) -> Self {
+        Self { db }
+    }
+
+    pub async fn list(&self) -> Result<Vec<LibraryView>, CoreError> {
+        let libs = libraries::Entity::find()
+            .order_by_asc(libraries::Column::Name)
+            .all(self.db.read().conn())
+            .await?;
+        if libs.is_empty() {
+            return Ok(Vec::new());
+        }
+        hydrate_libraries(self.db.read().conn(), libs).await
+    }
+
+    pub async fn get(&self, id: LibraryId) -> Result<LibraryView, CoreError> {
+        let Some(lib) = libraries::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Library {} not found",
+                id.as_i64()
+            )));
+        };
+        let mut views = hydrate_libraries(self.db.read().conn(), vec![lib]).await?;
+        Ok(views.remove(0))
+    }
+
+    pub async fn create(&self, input: CreateLibraryInput) -> Result<LibraryView, CoreError> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() || name.len() > 128 {
+            return Err(CoreError::validation(
+                "Library name must be between 1 and 128 characters",
+                Some("name"),
+            ));
+        }
+
+        let mut clean_roots = Vec::new();
+        let mut seen_roots = BTreeSet::new();
+        for raw in input.root_folders {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_roots.insert(trimmed.to_string()) {
+                clean_roots.push(trimmed.to_string());
+            }
+        }
+        let tag_ids: Vec<i64> = input
+            .default_tag_ids
+            .into_iter()
+            .map(TagId::as_i64)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let now = Utc::now().fixed_offset();
+        let lib_id = self
+            .db
+            .write_tx(|tx| {
+                let name = name.clone();
+                let clean_roots = clean_roots.clone();
+                let tag_ids = tag_ids.clone();
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set(name.clone()),
+                        media_type: Set(input.media_type.as_str().to_string()),
+                        default_quality_profile_id: Set(input
+                            .default_quality_profile_id
+                            .map(QualityProfileId::as_i64)),
+                        scan_quality_profile_mode: Set(input
+                            .scan_quality_profile_mode
+                            .as_str()
+                            .to_string()),
+                        scan_quality_profile_id: Set(input
+                            .scan_quality_profile_id
+                            .map(QualityProfileId::as_i64)),
+                        default_monitor_preset: Set(input
+                            .default_monitor_preset
+                            .as_str()
+                            .to_string()),
+                        default_minimum_availability: Set(input
+                            .default_minimum_availability
+                            .as_str()
+                            .to_string()),
+                        default_use_season_folders: Set(input.default_use_season_folders),
+                        monitor_on_scan: Set(input.monitor_on_scan),
+                        enabled: Set(input.enabled),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(format!("Library '{name}' already exists"))
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+
+                    for (idx, path) in clean_roots.into_iter().enumerate() {
+                        root_folders::ActiveModel {
+                            library_id: Set(lib.id),
+                            path: Set(path.clone()),
+                            is_default: Set(idx == 0),
+                            created_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await
+                        .map_err(|e| {
+                            if is_unique_violation(&e) {
+                                CoreError::Conflict(format!(
+                                    "Root folder '{path}' is already configured"
+                                ))
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
+                    }
+
+                    if !tag_ids.is_empty() {
+                        let existing_tags = tags::Entity::find()
+                            .filter(tags::Column::Id.is_in(tag_ids.clone()))
+                            .all(tx)
+                            .await?;
+                        if existing_tags.len() != tag_ids.len() {
+                            return Err(CoreError::validation(
+                                "One or more tag IDs do not exist",
+                                Some("default_tag_ids"),
+                            ));
+                        }
+                        for tid in tag_ids {
+                            library_default_tags::ActiveModel {
+                                library_id: Set(lib.id),
+                                tag_id: Set(tid),
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
+                    }
+
+                    Ok::<_, CoreError>(LibraryId::new(lib.id))
+                })
+            })
+            .await?;
+
+        self.get(lib_id).await
+    }
+
+    pub async fn update(
+        &self,
+        id: LibraryId,
+        input: UpdateLibraryInput,
+    ) -> Result<LibraryView, CoreError> {
+        let now = Utc::now().fixed_offset();
+        self.db
+            .write_tx(|tx| {
+                let input = input.clone();
+                Box::pin(async move {
+                    let Some(existing) = libraries::Entity::find_by_id(id.as_i64()).one(tx).await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Library {} not found",
+                            id.as_i64()
+                        )));
+                    };
+
+                    let mut active: libraries::ActiveModel = existing.into();
+                    if let Some(raw_name) = input.name {
+                        let clean = raw_name.trim().to_string();
+                        if clean.is_empty() || clean.len() > 128 {
+                            return Err(CoreError::validation(
+                                "Library name must be between 1 and 128 characters",
+                                Some("name"),
+                            ));
+                        }
+                        active.name = Set(clean);
+                    }
+                    if let Some(qp) = input.default_quality_profile_id {
+                        active.default_quality_profile_id =
+                            Set(qp.map(QualityProfileId::as_i64));
+                    }
+                    if let Some(mode) = input.scan_quality_profile_mode {
+                        active.scan_quality_profile_mode = Set(mode.as_str().to_string());
+                    }
+                    if let Some(qp) = input.scan_quality_profile_id {
+                        active.scan_quality_profile_id = Set(qp.map(QualityProfileId::as_i64));
+                    }
+                    if let Some(preset) = input.default_monitor_preset {
+                        active.default_monitor_preset = Set(preset.as_str().to_string());
+                    }
+                    if let Some(avail) = input.default_minimum_availability {
+                        active.default_minimum_availability = Set(avail.as_str().to_string());
+                    }
+                    if let Some(season_folders) = input.default_use_season_folders {
+                        active.default_use_season_folders = Set(season_folders);
+                    }
+                    if let Some(monitor_on_scan) = input.monitor_on_scan {
+                        active.monitor_on_scan = Set(monitor_on_scan);
+                    }
+                    if let Some(enabled) = input.enabled {
+                        active.enabled = Set(enabled);
+                    }
+                    active.updated_at = Set(now);
+
+                    active.update(tx).await.map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict("Library name already exists".to_string())
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+
+                    if let Some(tag_ids_raw) = input.default_tag_ids {
+                        let tag_ids: Vec<i64> = tag_ids_raw
+                            .into_iter()
+                            .map(TagId::as_i64)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        library_default_tags::Entity::delete_many()
+                            .filter(library_default_tags::Column::LibraryId.eq(id.as_i64()))
+                            .exec(tx)
+                            .await?;
+                        if !tag_ids.is_empty() {
+                            let existing_tags = tags::Entity::find()
+                                .filter(tags::Column::Id.is_in(tag_ids.clone()))
+                                .all(tx)
+                                .await?;
+                            if existing_tags.len() != tag_ids.len() {
+                                return Err(CoreError::validation(
+                                    "One or more tag IDs do not exist",
+                                    Some("default_tag_ids"),
+                                ));
+                            }
+                            for tid in tag_ids {
+                                library_default_tags::ActiveModel {
+                                    library_id: Set(id.as_i64()),
+                                    tag_id: Set(tid),
+                                }
+                                .insert(tx)
+                                .await?;
+                            }
+                        }
+                    }
+
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await?;
+
+        self.get(id).await
+    }
+
+    pub async fn delete(&self, id: LibraryId) -> Result<(), CoreError> {
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let res = libraries::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
+                    if res.rows_affected == 0 {
+                        return Err(CoreError::NotFound(format!(
+                            "Library {} not found",
+                            id.as_i64()
+                        )));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+    }
+
+    pub async fn add_root_folder(
+        &self,
+        library_id: LibraryId,
+        path: &str,
+        is_default: bool,
+    ) -> Result<RootFolderView, CoreError> {
+        let clean = path.trim().to_string();
+        if clean.is_empty() || clean.len() > 512 {
+            return Err(CoreError::validation(
+                "Root folder path must be between 1 and 512 characters",
+                Some("path"),
+            ));
+        }
+
+        let now = Utc::now().fixed_offset();
+        let inserted = self
+            .db
+            .write_tx(|tx| {
+                let clean = clean.clone();
+                Box::pin(async move {
+                    if libraries::Entity::find_by_id(library_id.as_i64())
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Library {} not found",
+                            library_id.as_i64()
+                        )));
+                    }
+
+                    if is_default {
+                        let existing_roots = root_folders::Entity::find()
+                            .filter(root_folders::Column::LibraryId.eq(library_id.as_i64()))
+                            .filter(root_folders::Column::IsDefault.eq(true))
+                            .all(tx)
+                            .await?;
+                        for rf in existing_roots {
+                            let mut active: root_folders::ActiveModel = rf.into();
+                            active.is_default = Set(false);
+                            active.update(tx).await?;
+                        }
+                    }
+
+                    root_folders::ActiveModel {
+                        library_id: Set(library_id.as_i64()),
+                        path: Set(clean.clone()),
+                        is_default: Set(is_default),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(format!("Root folder '{clean}' already exists"))
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })
+                })
+            })
+            .await?;
+
+        Ok(RootFolderView {
+            id: RootFolderId::new(inserted.id),
+            library_id: LibraryId::new(inserted.library_id),
+            path: inserted.path,
+            is_default: inserted.is_default,
+            created_at: inserted.created_at.with_timezone(&Utc),
+        })
+    }
+
+    pub async fn delete_root_folder(&self, root_folder_id: RootFolderId) -> Result<(), CoreError> {
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let res = root_folders::Entity::delete_by_id(root_folder_id.as_i64())
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Err(CoreError::NotFound(format!(
+                            "Root folder {} not found",
+                            root_folder_id.as_i64()
+                        )));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+    }
+}
+
+async fn hydrate_libraries<C: ConnectionTrait>(
+    conn: &C,
+    libs: Vec<libraries::Model>,
+) -> Result<Vec<LibraryView>, CoreError> {
+    let lib_ids: Vec<i64> = libs.iter().map(|l| l.id).collect();
+    let roots = root_folders::Entity::find()
+        .filter(root_folders::Column::LibraryId.is_in(lib_ids.clone()))
+        .order_by_asc(root_folders::Column::Path)
+        .all(conn)
+        .await?;
+
+    let mut roots_by_lib: HashMap<i64, Vec<RootFolderView>> = HashMap::new();
+    for rf in roots {
+        roots_by_lib
+            .entry(rf.library_id)
+            .or_default()
+            .push(RootFolderView {
+                id: RootFolderId::new(rf.id),
+                library_id: LibraryId::new(rf.library_id),
+                path: rf.path,
+                is_default: rf.is_default,
+                created_at: rf.created_at.with_timezone(&Utc),
+            });
+    }
+
+    let tag_links = library_default_tags::Entity::find()
+        .filter(library_default_tags::Column::LibraryId.is_in(lib_ids))
+        .all(conn)
+        .await?;
+    let tag_ids: Vec<i64> = tag_links
+        .iter()
+        .map(|l| l.tag_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let tag_rows = if tag_ids.is_empty() {
+        Vec::new()
+    } else {
+        tags::Entity::find()
+            .filter(tags::Column::Id.is_in(tag_ids))
+            .order_by_asc(tags::Column::Name)
+            .all(conn)
+            .await?
+    };
+    let tag_map: HashMap<i64, String> = tag_rows.into_iter().map(|t| (t.id, t.name)).collect();
+    let mut tags_by_lib: HashMap<i64, Vec<LibraryTagRef>> = HashMap::new();
+    for link in tag_links {
+        if let Some(name) = tag_map.get(&link.tag_id) {
+            tags_by_lib
+                .entry(link.library_id)
+                .or_default()
+                .push(LibraryTagRef {
+                    id: TagId::new(link.tag_id),
+                    name: name.clone(),
+                });
+        }
+    }
+
+    let mut out = Vec::with_capacity(libs.len());
+    for l in libs {
+        let mut default_tags = tags_by_lib.remove(&l.id).unwrap_or_default();
+        default_tags.sort_by(|a, b| a.name.cmp(&b.name));
+        out.push(LibraryView {
+            id: LibraryId::new(l.id),
+            name: l.name,
+            media_type: l.media_type.parse()?,
+            default_quality_profile_id: l.default_quality_profile_id.map(QualityProfileId::new),
+            scan_quality_profile_mode: l.scan_quality_profile_mode.parse()?,
+            scan_quality_profile_id: l.scan_quality_profile_id.map(QualityProfileId::new),
+            default_monitor_preset: l.default_monitor_preset.parse()?,
+            default_minimum_availability: l.default_minimum_availability.parse()?,
+            default_use_season_folders: l.default_use_season_folders,
+            monitor_on_scan: l.monitor_on_scan,
+            enabled: l.enabled,
+            root_folders: roots_by_lib.remove(&l.id).unwrap_or_default(),
+            default_tags,
+            created_at: l.created_at.with_timezone(&Utc),
+            updated_at: l.updated_at.with_timezone(&Utc),
+        });
+    }
+    Ok(out)
+}

@@ -9,9 +9,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use marquee_core::AppRuntime;
+use marquee_core::{AppRuntime, SecretKey};
 use marquee_db::DbPools;
-use marquee_server::build_router;
+use marquee_server::{ProxyConfig, build_router};
 
 async fn test_app() -> (TempDir, axum::Router) {
     let dir = TempDir::new().expect("temp dir");
@@ -20,8 +20,8 @@ async fn test_app() -> (TempDir, axum::Router) {
     let db = DbPools::connect_and_migrate(&url)
         .await
         .expect("connect and migrate");
-    let runtime = Arc::new(AppRuntime::new(db));
-    (dir, build_router(runtime))
+    let runtime = Arc::new(AppRuntime::new(db, Arc::new(SecretKey::ephemeral_for_tests())));
+    (dir, build_router(runtime, ProxyConfig::default()))
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {

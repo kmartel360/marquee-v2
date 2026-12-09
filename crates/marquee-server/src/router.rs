@@ -12,7 +12,10 @@ use axum::{
 use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer, trace::TraceLayer};
-use utoipa::{OpenApi, ToSchema};
+use utoipa::{
+    Modify, OpenApi, ToSchema,
+    openapi::security::{ApiKey, HttpAuthScheme, HttpBuilder, SecurityScheme},
+};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
@@ -21,8 +24,35 @@ use marquee_core::AppRuntime;
 use marquee_db::DbEngine;
 
 use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{ServerState, csrf_guard_middleware, security_headers_middleware};
+use crate::proxy::{ProxyConfig, proxy_context_middleware};
+use crate::routes;
 
 static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+struct SecurityAddon;
+
+impl Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "BearerAuth",
+                SecurityScheme::Http(
+                    HttpBuilder::new()
+                        .scheme(HttpAuthScheme::Bearer)
+                        .bearer_format("API Key")
+                        .build(),
+                ),
+            );
+            components.add_security_scheme(
+                "ApiKeyAuth",
+                SecurityScheme::ApiKey(ApiKey::Header(
+                    utoipa::openapi::security::ApiKeyValue::new("X-Api-Key"),
+                )),
+            );
+        }
+    }
+}
 
 #[derive(OpenApi)]
 #[openapi(
@@ -31,8 +61,14 @@ static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
         version = env!("CARGO_PKG_VERSION"),
         description = "Self-contained media management API (v2.0)"
     ),
+    modifiers(&SecurityAddon),
     tags(
-        (name = "Health", description = "Health and readiness probes")
+        (name = "Health", description = "Health and readiness probes"),
+        (name = "Auth", description = "Authentication and setup"),
+        (name = "Security", description = "API keys and security management"),
+        (name = "Tags", description = "First-class entity tags"),
+        (name = "Libraries", description = "Libraries, root folders, and scans"),
+        (name = "Jobs", description = "Persistent background jobs and schedules")
     )
 )]
 struct ApiDoc;
@@ -59,8 +95,8 @@ pub struct DatabaseHealth {
         (status = 503, description = "Database unavailable", body = ErrorEnvelope)
     )
 )]
-async fn api_health(State(runtime): State<Arc<AppRuntime>>) -> Result<Json<HealthResponse>, ApiError> {
-    match runtime.db.health_check().await {
+async fn api_health(State(state): State<Arc<ServerState>>) -> Result<Json<HealthResponse>, ApiError> {
+    match state.runtime.db.health_check().await {
         Ok(engine) => Ok(Json(HealthResponse {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
@@ -76,7 +112,7 @@ async fn api_health(State(runtime): State<Arc<AppRuntime>>) -> Result<Json<Healt
     }
 }
 
-async fn healthz(state: State<Arc<AppRuntime>>) -> impl IntoResponse {
+async fn healthz(state: State<Arc<ServerState>>) -> impl IntoResponse {
     api_health(state).await
 }
 
@@ -104,15 +140,26 @@ async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -
     res
 }
 
-pub fn build_router(runtime: Arc<AppRuntime>) -> Router {
+pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
+    let proxy_arc = Arc::new(proxy);
+    let state = Arc::new(ServerState {
+        runtime: runtime.clone(),
+        proxy: proxy_arc.clone(),
+    });
+
     let (v1_router, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(api_health))
+        .merge(routes::auth::router())
+        .merge(routes::security::router())
+        .merge(routes::tags::router())
+        .merge(routes::libraries::router())
+        .merge(routes::jobs::router())
         .split_for_parts();
 
     let openapi_arc = Arc::new(openapi);
     let openapi_for_route = openapi_arc.clone();
 
-    let api_v1 = v1_router
+    let api_v1_timed = v1_router
         .route(
             "/api/v1/openapi.json",
             get(move || {
@@ -124,7 +171,16 @@ pub fn build_router(runtime: Arc<AppRuntime>) -> Router {
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
+        ))
+        .layer(middleware::from_fn_with_state(
+            proxy_arc.clone(),
+            csrf_guard_middleware,
         ));
+
+    // SSE stream mounted outside the 30-second HTTP request timeout layer.
+    let api_v1 = Router::new()
+        .route("/api/v1/events", get(routes::events::sse_events))
+        .merge(api_v1_timed);
 
     let arr_timeout = TimeoutLayer::with_status_code(
         StatusCode::REQUEST_TIMEOUT,
@@ -143,25 +199,41 @@ pub fn build_router(runtime: Arc<AppRuntime>) -> Router {
         .merge(api_v1)
         .nest(
             "/api/v3",
-            marquee_arr_v3::router(ArrScope::Unified).layer(arr_timeout),
+            marquee_arr_v3::router(ArrScope::Unified)
+                .with_state(runtime.clone())
+                .layer(arr_timeout),
         )
         .nest(
             "/radarr/api/v3",
-            marquee_arr_v3::router(ArrScope::Radarr).layer(arr_timeout),
+            marquee_arr_v3::router(ArrScope::Radarr)
+                .with_state(runtime.clone())
+                .layer(arr_timeout),
         )
         .nest(
             "/sonarr/api/v3",
-            marquee_arr_v3::router(ArrScope::Sonarr).layer(arr_timeout),
+            marquee_arr_v3::router(ArrScope::Sonarr)
+                .with_state(runtime.clone())
+                .layer(arr_timeout),
         )
         .nest(
             "/arr/library/{library_id}/api/v3",
-            marquee_arr_v3::router(ArrScope::Unified).layer(arr_timeout),
+            marquee_arr_v3::router(ArrScope::Unified)
+                .with_state(runtime)
+                .layer(arr_timeout),
         );
 
     let outer_layers = ServiceBuilder::new()
         .layer(TraceLayer::new_for_http())
         .layer(CompressionLayer::new())
-        .layer(middleware::from_fn(request_id_middleware));
+        .layer(middleware::from_fn_with_state(
+            proxy_arc.clone(),
+            proxy_context_middleware,
+        ))
+        .layer(middleware::from_fn(request_id_middleware))
+        .layer(middleware::from_fn_with_state(
+            proxy_arc,
+            security_headers_middleware,
+        ));
 
-    core_app.with_state(runtime).layer(outer_layers)
+    core_app.with_state(state).layer(outer_layers)
 }

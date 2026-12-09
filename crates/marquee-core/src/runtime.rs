@@ -8,13 +8,27 @@ use tokio_util::task::TaskTracker;
 
 use marquee_db::DbPools;
 
+use crate::auth::AuthService;
+use crate::config_store::ConfigStore;
+use crate::crypto::SecretKey;
 use crate::events::EventBus;
+use crate::jobs::JobEngine;
+use crate::libraries::LibraryService;
+use crate::outbox::OutboxDispatcher;
+use crate::tags::TagService;
 
-/// Instance-owned runtime container holding all pools, semaphores, event buses,
-/// and cooperative shutdown primitives (zero process-global `OnceLock` statics).
+/// Instance-owned runtime container holding all pools, services, semaphores,
+/// event buses, and cooperative shutdown primitives (zero process-global `OnceLock` statics).
 #[derive(Clone)]
 pub struct AppRuntime {
     pub db: DbPools,
+    pub secret_key: Arc<SecretKey>,
+    pub config_store: ConfigStore,
+    pub auth: AuthService,
+    pub tags: TagService,
+    pub libraries: LibraryService,
+    pub jobs: JobEngine,
+    pub outbox: OutboxDispatcher,
     pub events: EventBus,
     pub shutdown: CancellationToken,
     pub tasks: TaskTracker,
@@ -23,10 +37,25 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
-    pub fn new(db: DbPools) -> Self {
+    pub fn new(db: DbPools, secret_key: Arc<SecretKey>) -> Self {
+        let events = EventBus::new();
+        let config_store = ConfigStore::new(db.clone(), secret_key.clone());
+        let auth = AuthService::new(db.clone());
+        let tags = TagService::new(db.clone());
+        let libraries = LibraryService::new(db.clone());
+        let jobs = JobEngine::new(db.clone(), events.clone());
+        let outbox = OutboxDispatcher::new(db.clone());
+
         Self {
             db,
-            events: EventBus::new(),
+            secret_key,
+            config_store,
+            auth,
+            tags,
+            libraries,
+            jobs,
+            outbox,
+            events,
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
             ffprobe_semaphore: Arc::new(Semaphore::new(2)),

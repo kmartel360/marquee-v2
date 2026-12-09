@@ -1,5 +1,29 @@
+pub mod auth;
+pub mod config_store;
+pub mod crypto;
+pub mod error;
 pub mod events;
+pub mod jobs;
+pub mod libraries;
+pub mod outbox;
 pub mod runtime;
+pub mod tags;
 
+pub use auth::{ALL_PERMISSIONS, ApiKeySummary, AuthPrincipal, AuthService, SetupRequest};
+pub use config_store::ConfigStore;
+pub use crypto::{SecretKey, SecretKeySource};
+pub use error::CoreError;
 pub use events::{DomainEvent, EventBus};
+pub use jobs::{
+    EnqueueJobRequest, EnqueueJobResult, JobContext, JobEngine, JobHandler, JobScheduleView,
+    JobView,
+};
+pub use libraries::{
+    CreateLibraryInput, LibraryService, LibraryTagRef, LibraryView, RootFolderView,
+    UpdateLibraryInput,
+};
+pub use outbox::{
+    LoggingOutboxHandler, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput, OutboxHandler,
+};
 pub use runtime::AppRuntime;
+pub use tags::{TagService, TagSummary};

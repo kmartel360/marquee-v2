@@ -3,8 +3,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use marquee_core::CoreError;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use utoipa::ToSchema;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +36,26 @@ pub enum ApiError {
 
     #[error("internal server error")]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<CoreError> for ApiError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::Validation { message, field } => {
+                let details = match field {
+                    Some(f) => json!({ "fields": { f: message } }),
+                    None => json!({}),
+                };
+                Self::Validation { message, details }
+            }
+            CoreError::BadRequest(msg) => Self::BadRequest(msg),
+            CoreError::Unauthorized(msg) => Self::Unauthorized(msg),
+            CoreError::Forbidden(msg) => Self::Forbidden(msg),
+            CoreError::NotFound(_) => Self::NotFound,
+            CoreError::Conflict(msg) => Self::Conflict(msg),
+            CoreError::Internal(e) => Self::Internal(e),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]

@@ -1,8 +1,10 @@
 pub mod api_keys;
+pub mod audit_logs;
 pub mod delay_profiles;
 pub mod job_schedules;
 pub mod jobs;
 pub mod libraries;
+pub mod library_default_tags;
 pub mod outbox_events;
 pub mod quality_definitions;
 pub mod role_permissions;

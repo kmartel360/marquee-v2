@@ -1,0 +1,260 @@
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{EnqueueJobResult, JobScheduleView, JobView};
+use marquee_db::{PageRequest, Paginated};
+use marquee_domain::{JobId, JobState, QueueClass};
+
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{AuthUser, ServerState};
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AsyncJobAcceptedResponse {
+    pub job_id: JobId,
+    pub kind: String,
+    pub state: JobState,
+    pub deduplicated: bool,
+}
+
+impl From<EnqueueJobResult> for AsyncJobAcceptedResponse {
+    fn from(r: EnqueueJobResult) -> Self {
+        Self {
+            job_id: r.job_id,
+            kind: r.kind,
+            state: r.state,
+            deduplicated: r.deduplicated,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobResponse {
+    pub id: JobId,
+    pub kind: String,
+    pub queue_class: QueueClass,
+    pub dedup_key: Option<String>,
+    pub priority: i32,
+    pub payload: Value,
+    pub state: JobState,
+    pub progress_current: i32,
+    pub progress_total: i32,
+    pub progress_message: Option<String>,
+    pub result: Option<Value>,
+    pub error_message: Option<String>,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl From<JobView> for JobResponse {
+    fn from(v: JobView) -> Self {
+        Self {
+            id: v.id,
+            kind: v.kind,
+            queue_class: v.queue_class,
+            dedup_key: v.dedup_key,
+            priority: v.priority,
+            payload: v.payload,
+            state: v.state,
+            progress_current: v.progress_current,
+            progress_total: v.progress_total,
+            progress_message: v.progress_message,
+            result: v.result,
+            error_message: v.error_message,
+            attempts: v.attempts,
+            max_attempts: v.max_attempts,
+            created_at: v.created_at,
+            started_at: v.started_at,
+            finished_at: v.finished_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobScheduleResponse {
+    pub task_key: String,
+    pub enabled: bool,
+    pub interval_secs: i32,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub next_run_at: DateTime<Utc>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub last_duration_ms: Option<i64>,
+}
+
+impl From<JobScheduleView> for JobScheduleResponse {
+    fn from(s: JobScheduleView) -> Self {
+        Self {
+            task_key: s.task_key,
+            enabled: s.enabled,
+            interval_secs: s.interval_secs,
+            last_run_at: s.last_run_at,
+            next_run_at: s.next_run_at,
+            last_status: s.last_status,
+            last_message: s.last_message,
+            last_duration_ms: s.last_duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListJobsQuery {
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+    pub state: Option<JobState>,
+    pub kind: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs",
+    tag = "Jobs",
+    params(ListJobsQuery),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated background jobs", body = Paginated<JobResponse>),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+    )
+)]
+async fn list_jobs(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(query): Query<ListJobsQuery>,
+) -> Result<Json<Paginated<JobResponse>>, ApiError> {
+    if !principal.has_permission("library.view") && !principal.has_permission("system.settings") {
+        return Err(ApiError::Forbidden(
+            "Requires library.view or system.settings permission".to_string(),
+        ));
+    }
+    let page = state
+        .runtime
+        .jobs
+        .list(
+            PageRequest {
+                page: query.page,
+                page_size: query.page_size,
+            },
+            query.state,
+            query.kind.as_deref(),
+        )
+        .await?;
+
+    Ok(Json(Paginated {
+        items: page.items.into_iter().map(Into::into).collect(),
+        page: page.page,
+        page_size: page.page_size,
+        total: page.total,
+        has_more: page.has_more,
+        next_cursor: page.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs/{id}",
+    tag = "Jobs",
+    params(("id" = i64, Path, description = "Job ID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Job details", body = JobResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_job(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<JobResponse>, ApiError> {
+    if !principal.has_permission("library.view") && !principal.has_permission("system.settings") {
+        return Err(ApiError::Forbidden(
+            "Requires library.view or system.settings permission".to_string(),
+        ));
+    }
+    let job = state.runtime.jobs.get(JobId::new(id)).await?;
+    Ok(Json(job.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/jobs/{id}/cancel",
+    tag = "Jobs",
+    params(("id" = i64, Path, description = "Job ID")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Cancellation requested", body = JobResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn cancel_job(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<JobResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let job = state.runtime.jobs.cancel(JobId::new(id)).await?;
+    Ok(Json(job.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/schedules",
+    tag = "Jobs",
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "List scheduled background tasks", body = [JobScheduleResponse])
+    )
+)]
+async fn list_schedules(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<JobScheduleResponse>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let rows = state.runtime.jobs.list_schedules().await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/schedules/{task_key}/run",
+    tag = "Jobs",
+    params(("task_key" = String, Path, description = "Schedule task key")),
+    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 202, description = "Scheduled task queued", body = AsyncJobAcceptedResponse),
+        (status = 404, description = "Schedule not found", body = ErrorEnvelope)
+    )
+)]
+async fn run_schedule_now(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(task_key): Path<String>,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .jobs
+        .trigger_schedule_now(&task_key, Some(principal.user_id))
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(res.into())))
+}
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_jobs))
+        .routes(routes!(get_job))
+        .routes(routes!(cancel_job))
+        .routes(routes!(list_schedules))
+        .routes(routes!(run_schedule_now))
+}
