@@ -1,3 +1,10 @@
+pub mod downloads;
+pub mod http;
+pub mod media_servers;
+pub mod mediainfo;
+pub mod notifications;
+pub mod resilience;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -5,69 +12,30 @@ use serde::{Deserialize, Serialize};
 
 use marquee_domain::{DownloadProtocol, MediaType};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientTestResult {
-    pub ok: bool,
-    pub message: String,
-    pub version: Option<String>,
-}
+pub use downloads::{
+    AddDownloadRequest, AddDownloadResult, ClientConnection, ClientTestResult, DownloadClient,
+    HttpDownloadClient, QueueItem, RemotePathMappingRule, ResolvedTorrentPayload, TorrentFileEntry,
+    apply_remote_path_mappings, build_download_client, client_protocol, extract_magnet_infohash,
+    is_blackhole, normalize_client_tags, resolve_torrent_payload,
+};
+pub use http::{
+    HttpClientFactory, is_blocked_metadata_ip, redact_additional_params, redact_url_secrets,
+    reject_cloud_metadata_url, same_url_origin,
+};
+pub use media_servers::{
+    HttpMediaServerClient, MediaServerClient, MediaServerEvent, MediaServerTestResult, PathMapping,
+    PlexDiscoveryStore, RemoteLibraryInfo, apply_path_mappings,
+};
+pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
+pub use notifications::{
+    ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
+    NotificationEvent, NotificationPayload, hmac_sha256_hex,
+};
+pub use resilience::{HttpResilience, TransientError, is_transient_status};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueueItem {
-    pub external_id: String,
-    pub title: String,
-    pub category: Option<String>,
-    pub labels: Vec<String>,
-    pub state: String,
-    pub progress: f64,
-    pub size_bytes: i64,
-    pub remaining_bytes: i64,
-    pub eta_secs: Option<i64>,
-    pub download_speed_bytes: Option<i64>,
-    pub save_path: Option<String>,
-    pub content_path: Option<String>,
-    pub ratio: Option<f64>,
-    pub seeding_time_secs: Option<i64>,
-    pub error_message: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TorrentFileEntry {
-    pub path: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct AddDownloadRequest {
-    pub protocol: DownloadProtocol,
-    pub download_url: String,
-    pub title: String,
-    pub category: String,
-    pub paused: bool,
-    pub seed_ratio_limit: Option<f64>,
-    pub seed_time_limit_mins: Option<i32>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AddDownloadResult {
-    pub external_id: Option<String>,
-}
-
-#[async_trait]
-pub trait DownloadClient: Send + Sync {
-    async fn test(&self) -> Result<ClientTestResult>;
-    async fn list_queue(&self) -> Result<Vec<QueueItem>>;
-    async fn add(&self, req: &AddDownloadRequest) -> Result<AddDownloadResult>;
-    async fn remove(&self, external_id: &str, delete_files: bool) -> Result<()>;
-    async fn list_files(&self, external_id: &str) -> Result<Vec<TorrentFileEntry>>;
-    async fn relocate(&self, external_id: &str, target_path: &str) -> Result<()>;
-    async fn set_seed_limits(
-        &self,
-        external_id: &str,
-        ratio: Option<f64>,
-        mins: Option<i32>,
-    ) -> Result<()>;
-}
+// ============================================================================
+// Phase 2B-2 Forward-Compatible Contracts (Indexers & Metadata Providers)
+// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexerCapabilities {
@@ -122,33 +90,9 @@ pub struct MetadataSearchResult {
 
 #[async_trait]
 pub trait MetadataProvider: Send + Sync {
-    async fn search(&self, query: &str, media_type: Option<MediaType>) -> Result<Vec<MetadataSearchResult>>;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MediaServerTestResult {
-    pub ok: bool,
-    pub server_name: Option<String>,
-    pub version: Option<String>,
-    pub error: Option<String>,
-}
-
-#[async_trait]
-pub trait MediaServerClient: Send + Sync {
-    async fn test(&self) -> Result<MediaServerTestResult>;
-    async fn refresh_path(&self, path: &str) -> Result<()>;
-    async fn refresh_all(&self) -> Result<()>;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotificationPayload {
-    pub event: String,
-    pub title: String,
-    pub message: String,
-    pub fields: Vec<(String, String)>,
-}
-
-#[async_trait]
-pub trait NotificationChannel: Send + Sync {
-    async fn send(&self, payload: &NotificationPayload) -> Result<()>;
+    async fn search(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+    ) -> Result<Vec<MetadataSearchResult>>;
 }

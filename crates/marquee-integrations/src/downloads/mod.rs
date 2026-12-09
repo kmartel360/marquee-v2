@@ -1,0 +1,748 @@
+pub mod blackhole;
+pub mod deluge;
+pub mod nzbget;
+pub mod qbittorrent;
+pub mod rtorrent;
+pub mod sabnzbd;
+pub mod transmission;
+
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use reqwest::header::LOCATION;
+use serde::{Deserialize, Serialize};
+use url::Url;
+use utoipa::ToSchema;
+
+use marquee_domain::{DownloadClientType, DownloadProtocol};
+
+use crate::http::{HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url};
+
+const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn client_protocol(client_type: DownloadClientType) -> DownloadProtocol {
+    match client_type {
+        DownloadClientType::Qbittorrent
+        | DownloadClientType::Transmission
+        | DownloadClientType::Deluge
+        | DownloadClientType::Rtorrent
+        | DownloadClientType::TorrentBlackhole => DownloadProtocol::Torrent,
+        DownloadClientType::Sabnzbd
+        | DownloadClientType::Nzbget
+        | DownloadClientType::UsenetBlackhole => DownloadProtocol::Usenet,
+    }
+}
+
+pub fn is_blackhole(client_type: DownloadClientType) -> bool {
+    matches!(
+        client_type,
+        DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole
+    )
+}
+
+#[derive(Clone)]
+pub struct ClientConnection {
+    pub client_type: DownloadClientType,
+    pub base_url: String,
+    pub username: Option<String>,
+    pub secret: Option<String>,
+    pub ignore_tls_errors: bool,
+    /// Used by Blackhole clients as the completed downloads folder (stored in `seed_relocate_path`).
+    pub completed_path: Option<String>,
+}
+
+impl std::fmt::Debug for ClientConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConnection")
+            .field("client_type", &self.client_type)
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("username", &self.username)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("ignore_tls_errors", &self.ignore_tls_errors)
+            .field("completed_path", &self.completed_path)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct ClientTestResult {
+    pub ok: bool,
+    pub client_type: DownloadClientType,
+    pub version: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddDownloadRequest {
+    pub download_url: String,
+    /// Optional raw `.torrent` file bytes pre-fetched by Marquee (e.g. from Prowlarr)
+    /// so download clients behind VPNs/separate networks do not have to reach the indexer.
+    pub torrent_bytes: Option<Vec<u8>>,
+    pub title: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub paused: bool,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct AddDownloadResult {
+    pub external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct TorrentFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct QueueItem {
+    pub client_id: String,
+    pub client_name: String,
+    pub client_type: DownloadClientType,
+    pub protocol: DownloadProtocol,
+    pub external_id: String,
+    pub title: String,
+    pub category: Option<String>,
+    /// Multi-value labels/tags reported by clients that store category and tags together (e.g. Transmission).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// `queued` | `downloading` | `paused` | `verifying` | `repairing` | `unpacking` | `moving` | `seeding` | `completed` | `failed`
+    pub status: String,
+    /// Optional human-readable sub-stage detail (e.g. SABnzbd `action_line` or NZBGet `PostInfoText`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    pub size_bytes: u64,
+    pub remaining_bytes: u64,
+    pub progress_pct: f64,
+    pub download_speed_bps: u64,
+    pub eta_seconds: Option<i64>,
+    pub seed_ratio: Option<f64>,
+    pub seed_time_secs: Option<i64>,
+    pub is_metadata_stalled: bool,
+    pub is_stalled: bool,
+    pub seeder_count: Option<i32>,
+    pub remote_output_path: Option<String>,
+    pub mapped_output_path: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct RemotePathMappingRule {
+    pub host: String,
+    pub remote_path: String,
+    pub local_path: String,
+}
+
+#[async_trait]
+pub trait DownloadClient: Send + Sync {
+    async fn test(&self) -> Result<ClientTestResult>;
+    async fn list_queue(&self) -> Result<Vec<QueueItem>>;
+    async fn add(&self, req: &AddDownloadRequest) -> Result<AddDownloadResult>;
+    async fn remove(&self, external_id: &str, delete_files: bool) -> Result<()>;
+    async fn list_files(&self, external_id: &str) -> Result<Vec<TorrentFileEntry>>;
+    async fn relocate(&self, external_id: &str, target_path: &str) -> Result<()>;
+    async fn set_seed_limits(
+        &self,
+        external_id: &str,
+        ratio: Option<f64>,
+        mins: Option<i32>,
+    ) -> Result<()>;
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpDownloadClient {
+    http_factory: HttpClientFactory,
+    client_id: String,
+    client_name: String,
+    conn: ClientConnection,
+}
+
+impl HttpDownloadClient {
+    pub fn new(
+        http_factory: HttpClientFactory,
+        client_id: impl Into<String>,
+        client_name: impl Into<String>,
+        conn: ClientConnection,
+    ) -> Self {
+        Self {
+            http_factory,
+            client_id: client_id.into(),
+            client_name: client_name.into(),
+            conn,
+        }
+    }
+
+    fn client(&self) -> Result<reqwest::Client> {
+        if !is_blackhole(self.conn.client_type) {
+            reject_cloud_metadata_url(&self.conn.base_url)?;
+        }
+        self.http_factory
+            .build_no_redirects(self.conn.ignore_tls_errors, None)
+    }
+}
+
+pub fn build_download_client(
+    http_factory: HttpClientFactory,
+    client_id: impl Into<String>,
+    client_name: impl Into<String>,
+    conn: ClientConnection,
+) -> Box<dyn DownloadClient> {
+    Box::new(HttpDownloadClient::new(
+        http_factory,
+        client_id,
+        client_name,
+        conn,
+    ))
+}
+
+#[async_trait]
+impl DownloadClient for HttpDownloadClient {
+    async fn test(&self) -> Result<ClientTestResult> {
+        if is_blackhole(self.conn.client_type) {
+            return blackhole::test(&self.conn).await;
+        }
+        let http = self.client()?;
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => qbittorrent::test(&http, &self.conn).await,
+            DownloadClientType::Transmission => transmission::test(&http, &self.conn).await,
+            DownloadClientType::Deluge => deluge::test(&http, &self.conn).await,
+            DownloadClientType::Rtorrent => rtorrent::test(&http, &self.conn).await,
+            DownloadClientType::Sabnzbd => sabnzbd::test(&http, &self.conn).await,
+            DownloadClientType::Nzbget => nzbget::test(&http, &self.conn).await,
+            DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => {
+                blackhole::test(&self.conn).await
+            }
+        }
+    }
+
+    async fn list_queue(&self) -> Result<Vec<QueueItem>> {
+        if is_blackhole(self.conn.client_type) {
+            return blackhole::fetch_queue(&self.conn, &self.client_id, &self.client_name).await;
+        }
+        let http = self.client()?;
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+            }
+            DownloadClientType::Transmission => {
+                transmission::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name)
+                    .await
+            }
+            DownloadClientType::Deluge => {
+                deluge::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+            }
+            DownloadClientType::Rtorrent => {
+                rtorrent::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+            }
+            DownloadClientType::Sabnzbd => {
+                sabnzbd::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+            }
+            DownloadClientType::Nzbget => {
+                nzbget::fetch_queue(&http, &self.conn, &self.client_id, &self.client_name).await
+            }
+            DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => {
+                blackhole::fetch_queue(&self.conn, &self.client_id, &self.client_name).await
+            }
+        }
+    }
+
+    async fn add(&self, req: &AddDownloadRequest) -> Result<AddDownloadResult> {
+        let http = if is_blackhole(self.conn.client_type) {
+            self.http_factory
+                .build_no_redirects(self.conn.ignore_tls_errors, None)?
+        } else {
+            self.client()?
+        };
+        let external_id = match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::add_download(&http, &self.conn, req).await?
+            }
+            DownloadClientType::Transmission => {
+                transmission::add_download(&http, &self.conn, req).await?
+            }
+            DownloadClientType::Deluge => deluge::add_download(&http, &self.conn, req).await?,
+            DownloadClientType::Rtorrent => rtorrent::add_download(&http, &self.conn, req).await?,
+            DownloadClientType::Sabnzbd => sabnzbd::add_download(&http, &self.conn, req).await?,
+            DownloadClientType::Nzbget => nzbget::add_download(&http, &self.conn, req).await?,
+            DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => {
+                blackhole::add_download(&http, &self.conn, req).await?
+            }
+        };
+        Ok(AddDownloadResult { external_id })
+    }
+
+    async fn remove(&self, external_id: &str, delete_files: bool) -> Result<()> {
+        if is_blackhole(self.conn.client_type) {
+            return blackhole::remove_download(&self.conn, external_id, delete_files).await;
+        }
+        let http = self.client()?;
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::remove_download(&http, &self.conn, external_id, delete_files).await
+            }
+            DownloadClientType::Transmission => {
+                transmission::remove_download(&http, &self.conn, external_id, delete_files).await
+            }
+            DownloadClientType::Deluge => {
+                deluge::remove_download(&http, &self.conn, external_id, delete_files).await
+            }
+            DownloadClientType::Rtorrent => {
+                rtorrent::remove_download(&http, &self.conn, external_id, delete_files).await
+            }
+            DownloadClientType::Sabnzbd => {
+                sabnzbd::remove_download(&http, &self.conn, external_id, delete_files).await
+            }
+            DownloadClientType::Nzbget => {
+                nzbget::remove_download(&http, &self.conn, external_id, delete_files).await
+            }
+            DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => {
+                blackhole::remove_download(&self.conn, external_id, delete_files).await
+            }
+        }
+    }
+
+    async fn list_files(&self, external_id: &str) -> Result<Vec<TorrentFileEntry>> {
+        if is_blackhole(self.conn.client_type) {
+            return Ok(Vec::new());
+        }
+        let http = self.client()?;
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::fetch_torrent_files(&http, &self.conn, external_id).await
+            }
+            DownloadClientType::Transmission => {
+                transmission::fetch_torrent_files(&http, &self.conn, external_id).await
+            }
+            DownloadClientType::Deluge => {
+                deluge::fetch_torrent_files(&http, &self.conn, external_id).await
+            }
+            DownloadClientType::Rtorrent => {
+                rtorrent::fetch_torrent_files(&http, &self.conn, external_id).await
+            }
+            DownloadClientType::Sabnzbd
+            | DownloadClientType::Nzbget
+            | DownloadClientType::TorrentBlackhole
+            | DownloadClientType::UsenetBlackhole => Ok(Vec::new()),
+        }
+    }
+
+    async fn relocate(&self, external_id: &str, target_path: &str) -> Result<()> {
+        if is_blackhole(self.conn.client_type) {
+            bail!("Relocate is not supported for Blackhole clients");
+        }
+        let http = self.client()?;
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::relocate_download(&http, &self.conn, external_id, target_path).await
+            }
+            DownloadClientType::Transmission => {
+                transmission::relocate_download(&http, &self.conn, external_id, target_path).await
+            }
+            DownloadClientType::Deluge => {
+                deluge::relocate_download(&http, &self.conn, external_id, target_path).await
+            }
+            DownloadClientType::Rtorrent => {
+                rtorrent::relocate_download(&http, &self.conn, external_id, target_path).await
+            }
+            DownloadClientType::Sabnzbd | DownloadClientType::Nzbget => {
+                bail!(
+                    "Relocate is not supported for {} clients",
+                    self.conn.client_type
+                )
+            }
+            DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => {
+                unreachable!()
+            }
+        }
+    }
+
+    async fn set_seed_limits(
+        &self,
+        external_id: &str,
+        ratio: Option<f64>,
+        mins: Option<i32>,
+    ) -> Result<()> {
+        if ratio.is_none() && mins.is_none() {
+            return Ok(());
+        }
+        if is_blackhole(self.conn.client_type) {
+            return Ok(());
+        }
+        let http = self.client()?;
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                qbittorrent::set_seed_limits(&http, &self.conn, external_id, ratio, mins).await
+            }
+            DownloadClientType::Transmission => {
+                transmission::set_seed_limits(&http, &self.conn, external_id, ratio, mins).await
+            }
+            DownloadClientType::Deluge => {
+                deluge::set_seed_limits(&http, &self.conn, external_id, ratio, mins).await
+            }
+            DownloadClientType::Rtorrent
+            | DownloadClientType::Sabnzbd
+            | DownloadClientType::Nzbget
+            | DownloadClientType::TorrentBlackhole
+            | DownloadClientType::UsenetBlackhole => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedTorrentPayload {
+    /// Final URL to hand to the download client (typically a `magnet:` URI or fallback HTTP URL).
+    Url(String),
+    /// Raw bencoded `.torrent` file bytes fetched directly by Marquee.
+    TorrentBytes(Vec<u8>),
+}
+
+/// Resolves an HTTP/HTTPS torrent download URL (such as a Prowlarr proxy download link) on the
+/// Marquee server before handing it to a torrent client:
+/// - Enforces cloud-metadata SSRF checks on every redirect hop (returning `Err` if blocked).
+/// - Follows HTTP redirects up to 5 hops; if any redirect targets a `magnet:` URI, returns it directly.
+/// - Streams up to 16 MiB; if the response is a valid bencoded `.torrent` file, returns the raw bytes
+///   so clients behind VPNs/separate networks receive the file directly without reaching Prowlarr.
+/// - On transient fetch failure or non-torrent response, logs a warning and falls back to the original URL.
+pub async fn resolve_torrent_payload(
+    http_factory: &HttpClientFactory,
+    download_url: &str,
+    allow_insecure_tls: bool,
+) -> Result<ResolvedTorrentPayload> {
+    let trimmed = download_url.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("magnet:") {
+        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+    }
+    let is_http = (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
+    if !is_http {
+        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+    }
+
+    let Ok(client) = http_factory.build_no_redirects(allow_insecure_tls, None) else {
+        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+    };
+
+    let mut current_url = trimmed.to_string();
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        reject_cloud_metadata_url(&current_url)?;
+        let mut res = match client
+            .get(&current_url)
+            .header("User-Agent", format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(PREFETCH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let err_detail = format!("{:#}", anyhow::Error::from(err.without_url()));
+                tracing::warn!(
+                    url = %redact_url_secrets(&current_url),
+                    error = %err_detail,
+                    "failed to pre-fetch torrent payload from indexer; falling back to passing URL to client"
+                );
+                return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+            }
+        };
+
+        if res.status().is_redirection() {
+            let Some(loc_raw) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                break;
+            };
+            let loc = loc_raw.trim();
+            if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("magnet:") {
+                return Ok(ResolvedTorrentPayload::Url(loc.to_string()));
+            }
+            let next_url = if let Ok(base) = Url::parse(&current_url) {
+                base.join(loc)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| loc.to_string())
+            } else {
+                loc.to_string()
+            };
+            reject_cloud_metadata_url(&next_url)?;
+            current_url = next_url;
+            continue;
+        }
+
+        if !res.status().is_success() {
+            tracing::warn!(
+                url = %redact_url_secrets(&current_url),
+                status = %res.status(),
+                "indexer torrent download URL returned non-success status; falling back to passing URL to client"
+            );
+            return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+        }
+
+        if let Some(len) = res.content_length()
+            && len > MAX_TORRENT_BYTES as u64
+        {
+            tracing::warn!(
+                url = %redact_url_secrets(&current_url),
+                len,
+                "pre-fetched torrent payload exceeds 16 MiB limit; falling back to passing URL to client"
+            );
+            return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_TORRENT_BYTES {
+                        tracing::warn!(
+                            url = %redact_url_secrets(&current_url),
+                            "pre-fetched torrent payload exceeded 16 MiB streaming limit; falling back to passing URL to client"
+                        );
+                        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(
+                        url = %redact_url_secrets(&current_url),
+                        error = %err.without_url(),
+                        "failed reading torrent payload bytes; falling back to passing URL to client"
+                    );
+                    return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+                }
+            }
+        }
+
+        if !buf.is_empty() && buf[0] == b'd' {
+            return Ok(ResolvedTorrentPayload::TorrentBytes(buf));
+        }
+        tracing::warn!(
+            url = %redact_url_secrets(&current_url),
+            len = buf.len(),
+            "pre-fetched payload was not a valid bencoded .torrent file; falling back to passing URL to client"
+        );
+        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
+    }
+
+    Ok(ResolvedTorrentPayload::Url(trimmed.to_string()))
+}
+
+/// Extract a lowercase hex BitTorrent infohash from a `magnet:` URI when present.
+/// Supports 40-char SHA1 hex, 32-char SHA1 base32 (`xt=urn:btih:...`), and 64-char SHA256 hex (`xt=urn:btmh:1220...`).
+pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("magnet:") {
+        return None;
+    }
+    let query = trimmed.split_once('?')?.1;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if !k.eq_ignore_ascii_case("xt") {
+            continue;
+        }
+        let decoded = url::form_urlencoded::parse(format!("v={v}").as_bytes())
+            .next()
+            .map(|(_, val)| val.into_owned())
+            .unwrap_or_else(|| v.to_string());
+        let lower = decoded.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("urn:btih:") {
+            let hash = rest.trim();
+            if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(hash.to_string());
+            }
+            if hash.len() == 32
+                && let Some(bytes) = decode_base32(hash)
+                && bytes.len() == 20
+            {
+                return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+            }
+        } else if let Some(rest) = lower.strip_prefix("urn:btmh:1220") {
+            let hash = rest.trim();
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(hash.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_base32(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 5) / 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'a'..=b'z' => b - b'a',
+            b'A'..=b'Z' => b - b'A',
+            b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Apply the most specific matching Remote Path Mapping for a client URL/host.
+pub fn apply_remote_path_mappings(
+    client_base_url: &str,
+    client_id: &str,
+    remote_path: &str,
+    mappings: &[RemotePathMappingRule],
+) -> String {
+    let parsed_url = Url::parse(client_base_url).ok();
+    let client_host = parsed_url
+        .as_ref()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let client_host_port = parsed_url.as_ref().and_then(|u| {
+        let host = u.host_str()?;
+        u.port().map(|p| format!("{host}:{p}").to_ascii_lowercase())
+    });
+
+    let norm_remote = normalize_slashes(remote_path);
+    let is_windows_remote = is_windows_drive_path(&norm_remote);
+
+    let mut best: Option<(&RemotePathMappingRule, usize, bool)> = None;
+    for m in mappings {
+        let host_matches = m.host == "*"
+            || m.host.eq_ignore_ascii_case(&client_host)
+            || client_host_port
+                .as_deref()
+                .is_some_and(|hp| m.host.eq_ignore_ascii_case(hp))
+            || m.host == client_id
+            || m.host.eq_ignore_ascii_case(client_base_url);
+        if !host_matches {
+            continue;
+        }
+
+        let prefix = normalize_slashes(&m.remote_path);
+        let prefix_trimmed = prefix.trim_end_matches('/');
+        if prefix_trimmed.is_empty() {
+            continue;
+        }
+
+        let matches_prefix = if is_windows_remote && is_windows_drive_path(prefix_trimmed) {
+            norm_remote.eq_ignore_ascii_case(prefix_trimmed)
+                || (norm_remote.len() > prefix_trimmed.len()
+                    && norm_remote.is_char_boundary(prefix_trimmed.len())
+                    && norm_remote[..prefix_trimmed.len()].eq_ignore_ascii_case(prefix_trimmed)
+                    && norm_remote[prefix_trimmed.len()..].starts_with('/'))
+        } else {
+            norm_remote == prefix_trimmed
+                || norm_remote
+                    .strip_prefix(prefix_trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+
+        if matches_prefix {
+            let len = prefix_trimmed.len();
+            let is_specific = m.host != "*";
+            if best.is_none_or(|(_, best_len, best_specific)| {
+                len > best_len || (len == best_len && is_specific && !best_specific)
+            }) {
+                best = Some((m, len, is_specific));
+            }
+        }
+    }
+
+    if let Some((mapping, prefix_len, _)) = best {
+        let local_prefix = normalize_slashes(&mapping.local_path);
+        let local_trimmed = local_prefix.trim_end_matches('/');
+        let remainder = &norm_remote[prefix_len..];
+        if local_trimmed.is_empty() && remainder.is_empty() {
+            return "/".to_string();
+        }
+        return format!("{local_trimmed}{remainder}");
+    }
+
+    remote_path.to_string()
+}
+
+fn is_windows_drive_path(p: &str) -> bool {
+    let bytes = p.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_slashes(p: &str) -> String {
+    p.trim().replace('\\', "/")
+}
+
+/// Trim, drop empty entries, and deduplicate download client tags case-insensitively.
+pub fn normalize_client_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_hex_and_base32_magnet_infohash() {
+        let hex_magnet = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Movie";
+        assert_eq!(
+            extract_magnet_infohash(hex_magnet).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let b32_magnet = "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCA======&dn=Movie";
+        assert!(extract_magnet_infohash(b32_magnet).is_none());
+
+        let b32_exact = "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU";
+        let decoded = extract_magnet_infohash(b32_exact).expect("valid 32-char base32 hash");
+        assert_eq!(decoded.len(), 40);
+    }
+
+    #[test]
+    fn applies_specific_and_wildcard_remote_path_mappings() {
+        let mappings = vec![
+            RemotePathMappingRule {
+                host: "*".to_string(),
+                remote_path: "/downloads".to_string(),
+                local_path: "/mnt/dl".to_string(),
+            },
+            RemotePathMappingRule {
+                host: "qbit.local".to_string(),
+                remote_path: "/downloads".to_string(),
+                local_path: "/mnt/qbit".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            apply_remote_path_mappings(
+                "http://qbit.local:8080",
+                "1",
+                "/downloads/Movie/file.mkv",
+                &mappings
+            ),
+            "/mnt/qbit/Movie/file.mkv"
+        );
+        assert_eq!(
+            apply_remote_path_mappings(
+                "http://other.local:8080",
+                "2",
+                "/downloads/Movie/file.mkv",
+                &mappings
+            ),
+            "/mnt/dl/Movie/file.mkv"
+        );
+    }
+}
