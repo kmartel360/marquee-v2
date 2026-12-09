@@ -33,8 +33,6 @@ jobs:
           POSTGRES_USER: marquee
           POSTGRES_PASSWORD: marquee
           POSTGRES_DB: marquee_test
-        ports:
-          - 5432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -45,5 +43,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test marquee-db & marquee-server against PostgreSQL
         env:
-          TEST_POSTGRES_URL: postgres://marquee:marquee@localhost:5432/marquee_test
+          TEST_POSTGRES_URL: postgres://marquee:marquee@postgres:5432/marquee_test?sslmode=disable
         run: cargo test --workspace
