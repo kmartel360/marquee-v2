@@ -47,6 +47,9 @@ marquee-domain ──▶ marquee-db ──────────────�
    - Annotate 100% of `/api/v1/*` endpoints with `utoipa` and keep `ui/src/api/schema.d.ts` in sync via `openapi-typescript`.
    - Frontend API calls go through `ui/src/lib/api.ts` (respecting `PUBLIC_URL` subpath routing) and typed `ui/src/api/*` modules.
    - Maintain mobile-first responsive invariants (`390px` & `768px`, zero horizontal overflow, `text-base sm:text-sm` on inputs/selects, `dvh`, no hover-only actions).
+9. **Dependency Freshness Policy:**
+   - Centralize all crate versions in root `[workspace.dependencies]` and keep `deny.toml` enforced (banning `openssl-sys`, `native-tls`, `serde_yaml`, and `serde_yml`).
+   - Always resolve latest stable compatible packages when adding dependencies; keep `ui/` pinned on TypeScript `~6.0.x` until TypeScript 7.1+ Content Mappers and Vue Language Tools v4 reach stable GA.
 
 ---
 

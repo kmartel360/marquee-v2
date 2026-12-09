@@ -1,0 +1,100 @@
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+use serde_json::Value;
+use utoipa::ToSchema;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+
+    #[error("{message}")]
+    Validation { message: String, details: Value },
+
+    #[error("{0}")]
+    Unauthorized(String),
+
+    #[error("{0}")]
+    Forbidden(String),
+
+    #[error("not found")]
+    NotFound,
+
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
+
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
+    #[error("internal server error")]
+    Internal(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorEnvelope {
+    pub error: String,
+    pub code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code, message, details) = match self {
+            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg, None),
+            Self::Validation { message, details } => (
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                message,
+                Some(details),
+            ),
+            Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg, None),
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg, None),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "The requested resource was not found".to_string(),
+                None,
+            ),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg, None),
+            Self::TooManyRequests(msg) => {
+                (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg, None)
+            }
+            Self::ServiceUnavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                msg,
+                None,
+            ),
+            Self::Internal(err) => {
+                tracing::error!(error = ?err, "internal server error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "An internal server error occurred".to_string(),
+                    None,
+                )
+            }
+        };
+
+        (
+            status,
+            Json(ErrorEnvelope {
+                error: message,
+                code,
+                request_id: None,
+                details,
+            }),
+        )
+            .into_response()
+    }
+}

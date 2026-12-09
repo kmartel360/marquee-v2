@@ -1,0 +1,109 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+use marquee_core::AppRuntime;
+use marquee_db::DbPools;
+use marquee_server::build_router;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "marquee",
+    version,
+    about = "Marquee v2.0 — Self-contained media management platform"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start the Marquee HTTP server (default)
+    Serve,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Serve => run_server().await,
+    }
+}
+
+async fn run_server() -> Result<()> {
+    let config_dir = std::env::var("CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./config"));
+    let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        let db_path = config_dir.join("marquee.sqlite");
+        format!("sqlite://{}?mode=rwc", db_path.display())
+    });
+    let bind_addr: SocketAddr = std::env::var("MARQUEE_BIND")
+        .unwrap_or_else(|_| "0.0.0.0:9898".to_string())
+        .parse()
+        .context("Invalid MARQUEE_BIND socket address")?;
+
+    let db = DbPools::connect_and_migrate(&database_url).await?;
+    let runtime = Arc::new(AppRuntime::new(db));
+
+    let app = build_router(runtime.clone());
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("Failed to bind to {bind_addr}"))?;
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        addr = %bind_addr,
+        "marquee v2 listening"
+    );
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server exited with error")?;
+
+    let drained = runtime.shutdown_gracefully(Duration::from_secs(15)).await;
+    if !drained {
+        tracing::warn!("graceful shutdown drain timeout elapsed with active background tasks");
+    }
+    tracing::info!("marquee v2 shut down cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

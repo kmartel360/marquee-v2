@@ -1,0 +1,22 @@
+[package]
+name = "marquee-integrations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+marquee-domain.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+backon.workspace = true
+chrono.workspace = true
+governor.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
