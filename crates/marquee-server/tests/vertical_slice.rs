@@ -254,7 +254,7 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(job_detail["state"], "succeeded");
 
-    // 8. OpenAPI spec contains all Phase 1B endpoints
+    // 8. OpenAPI spec contains all Phase 1B endpoints + SSE + CookieAuth
     let (status, _, openapi) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
     assert_eq!(status, StatusCode::OK);
     for path in [
@@ -262,6 +262,7 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
         "/api/v1/auth/setup",
         "/api/v1/auth/login",
         "/api/v1/auth/me",
+        "/api/v1/events",
         "/api/v1/security/api-keys",
         "/api/v1/tags",
         "/api/v1/libraries",
@@ -274,4 +275,133 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
             "OpenAPI spec missing path '{path}'"
         );
     }
+    assert!(
+        openapi["components"]["securitySchemes"]["CookieAuth"].is_object(),
+        "OpenAPI spec must declare CookieAuth"
+    );
+
+    // 9. API keys (scoped or unrestricted) cannot manage API keys (session auth required)
+    let (status, _, scoped_key_body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &[("Cookie", &cookie), ("X-Requested-With", "Marquee")],
+        Some(json!({ "name": "readonly", "scopes": ["library.view"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let scoped_key = scoped_key_body["raw_key"].as_str().unwrap().to_string();
+
+    let (status, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &[("X-Api-Key", &scoped_key)],
+        Some(json!({ "name": "escalated", "scopes": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/security/api-keys",
+        &[("X-Api-Key", &raw_key)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 10. Unknown POST outside /api/v1 returns 404 (not 403 from leaked CSRF fallback)
+    let (status, _, _) = send(&app, Method::POST, "/nonexistent-route", &[], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn server_rate_limit_proxy_headers_sse_shutdown_and_double_option() {
+    use axum::http::HeaderMap;
+    use marquee_server::proxy::RequestContext;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let (_dir, runtime, app) = test_env().await;
+
+    // 1. Setup + verify login rate limiting trips 429 after burst
+    let (status, cookie, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "admin", "password": "password123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cookie = cookie.unwrap();
+
+    let mut saw_429 = false;
+    for _ in 0..15 {
+        let (st, _, _) = send(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            &[("X-Requested-With", "Marquee")],
+            Some(json!({ "username": "admin", "password": "wrong-password" })),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(saw_429, "login endpoint must enforce 429 rate limiting");
+
+    // 2. Reverse-proxy multi-XFF + missing ConnectInfo safety
+    let mut cfg = ProxyConfig::default();
+    cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    let mut headers = HeaderMap::new();
+    headers.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+    headers.append("x-forwarded-for", "198.51.100.42".parse().unwrap());
+    headers.append("x-forwarded-proto", "http, https".parse().unwrap());
+    let ctx_trusted = RequestContext::from_headers_opt(
+        &cfg,
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        &headers,
+    );
+    assert_eq!(
+        ctx_trusted.client_ip,
+        Some("198.51.100.42".parse::<IpAddr>().unwrap())
+    );
+    assert!(ctx_trusted.is_https);
+
+    let ctx_missing_peer = RequestContext::from_headers_opt(&cfg, None, &headers);
+    assert!(!ctx_missing_peer.is_trusted_proxy);
+    assert!(!ctx_missing_peer.is_https);
+    assert_eq!(ctx_missing_peer.client_ip, None);
+
+    // 3. SSE connects with Cookie + X-Accel-Buffering: no, and terminates cleanly on shutdown
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/events")
+        .header("Cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    runtime.shutdown.cancel();
+    let drained = tokio::time::timeout(Duration::from_secs(2), res.into_body().collect())
+        .await
+        .expect("SSE stream must close immediately on shutdown cancellation");
+    assert!(drained.is_ok());
+
+    // 4. Double-option PATCH deserializes explicit null vs omitted field cleanly
+    use marquee_server::routes::libraries::UpdateLibraryBody;
+    let body_with_null: UpdateLibraryBody =
+        serde_json::from_str(r#"{"default_quality_profile_id": null}"#).unwrap();
+    assert_eq!(body_with_null.default_quality_profile_id, Some(None));
+    assert_eq!(body_with_null.scan_quality_profile_id, None);
 }

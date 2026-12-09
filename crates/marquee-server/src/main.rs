@@ -60,15 +60,17 @@ async fn run_server() -> Result<()> {
     let db = DbPools::connect_and_migrate(&database_url).await?;
     let runtime = Arc::new(AppRuntime::new(db, secret_key));
 
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("Failed to bind to {bind_addr}"))?;
+
     let _ = runtime.jobs.recover_stale_leases().await?;
+    let _ = runtime.outbox.recover_stale_processing().await?;
     JobEngine::spawn_workers(runtime.clone());
     OutboxDispatcher::spawn_loop(runtime.clone(), Arc::new(LoggingOutboxHandler));
 
     let proxy = ProxyConfig::from_env();
     let app = build_router(runtime.clone(), proxy);
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("Failed to bind to {bind_addr}"))?;
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -76,11 +78,16 @@ async fn run_server() -> Result<()> {
         "marquee v2 listening"
     );
 
+    let shutdown_token = runtime.shutdown.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        // Cancel runtime immediately so long-lived SSE connections terminate and unblock serve drain.
+        shutdown_token.cancel();
+    })
     .await
     .context("HTTP server exited with error")?;
 
@@ -88,6 +95,7 @@ async fn run_server() -> Result<()> {
     if !drained {
         tracing::warn!("graceful shutdown drain timeout elapsed with active background tasks");
     }
+    runtime.db.close_gracefully().await;
     tracing::info!("marquee v2 shut down cleanly");
     Ok(())
 }
@@ -103,6 +111,8 @@ async fn shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
             sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
         }
     };
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::ApiKeySummary;
+use marquee_core::{ApiKeySummary, AuthMethod};
 use marquee_domain::ApiKeyId;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ApiKeyResponse {
@@ -51,20 +52,32 @@ pub struct CreatedApiKeyResponse {
     pub raw_key: String,
 }
 
+fn require_session_auth(method: AuthMethod) -> Result<(), ApiError> {
+    if method == AuthMethod::Session {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "API key management requires an interactive session login".to_string(),
+        ))
+    }
+}
+
 #[utoipa::path(
     get,
-    path = "/api/v1/security/api-keys",
+    path = "/security/api-keys",
     tag = "Security",
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "List current user's API keys", body = [ApiKeyResponse]),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
     )
 )]
 async fn list_api_keys(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<ApiKeyResponse>>, ApiError> {
+    require_session_auth(principal.auth_method)?;
     let keys = state
         .runtime
         .auth
@@ -75,24 +88,35 @@ async fn list_api_keys(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/security/api-keys",
+    path = "/security/api-keys",
     tag = "Security",
     request_body = CreateApiKeyBody,
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 201, description = "API key created", body = CreatedApiKeyResponse),
-        (status = 400, description = "Validation error", body = ErrorEnvelope)
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
     )
 )]
 async fn create_api_key(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<CreateApiKeyBody>,
 ) -> Result<(StatusCode, Json<CreatedApiKeyResponse>), ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let client_ip = ctx.client_ip_string();
     let (summary, raw_key) = state
         .runtime
         .auth
-        .create_api_key(principal.user_id, &body.name, body.scopes)
+        .create_api_key_with_audit(
+            principal.user_id,
+            &body.name,
+            body.scopes,
+            client_ip.as_deref(),
+            ctx.user_agent.as_deref(),
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -105,24 +129,34 @@ async fn create_api_key(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/security/api-keys/{id}",
+    path = "/security/api-keys/{id}",
     tag = "Security",
     params(("id" = i64, Path, description = "API key ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 204, description = "API key deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
 async fn delete_api_key(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let client_ip = ctx.client_ip_string();
     state
         .runtime
         .auth
-        .delete_api_key(principal.user_id, ApiKeyId::new(id))
+        .delete_api_key_with_audit(
+            principal.user_id,
+            ApiKeyId::new(id),
+            client_ip.as_deref(),
+            ctx.user_agent.as_deref(),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

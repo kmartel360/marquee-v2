@@ -1,4 +1,7 @@
+use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     extract::{FromRequestParts, Request, State},
@@ -7,6 +10,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
+use governor::{Quota, RateLimiter, clock::DefaultClock, state::InMemoryState, state::NotKeyed};
+use moka::future::Cache;
+use tokio::sync::Semaphore;
 use url::Url;
 
 use marquee_core::{AppRuntime, AuthPrincipal};
@@ -18,11 +24,69 @@ pub const SESSION_COOKIE_NAME: &str = "marquee_session";
 pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "Marquee";
 pub const API_KEY_HEADER_NAME: &str = "x-api-key";
+pub const MAX_SSE_CONNECTIONS: usize = 256;
+
+type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IpBucketKey {
+    Ip(IpAddr),
+    Unknown,
+}
+
+pub struct AuthRateLimiter {
+    buckets: Cache<IpBucketKey, Arc<DirectLimiter>>,
+    quota: Quota,
+}
+
+impl AuthRateLimiter {
+    pub fn new(per_minute: u32, burst: u32) -> Self {
+        let quota = Quota::per_minute(NonZeroU32::new(per_minute.max(1)).unwrap())
+            .allow_burst(NonZeroU32::new(burst.max(1)).unwrap());
+        let buckets = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_idle(Duration::from_secs(15 * 60))
+            .build();
+        Self { buckets, quota }
+    }
+
+    pub async fn check(&self, client_ip: Option<IpAddr>) -> bool {
+        let key = client_ip.map(IpBucketKey::Ip).unwrap_or(IpBucketKey::Unknown);
+        let quota = self.quota;
+        let limiter = self
+            .buckets
+            .get_with(key, async move { Arc::new(RateLimiter::direct(quota)) })
+            .await;
+        limiter.check().is_ok()
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerState {
     pub runtime: Arc<AppRuntime>,
     pub proxy: Arc<ProxyConfig>,
+    pub sse_semaphore: Arc<Semaphore>,
+    pub auth_rate_limiter: Arc<AuthRateLimiter>,
+}
+
+pub async fn auth_rate_limit_middleware(
+    State(limiter): State<Arc<AuthRateLimiter>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let client_ip = req
+        .extensions()
+        .get::<RequestContext>()
+        .and_then(|ctx| ctx.client_ip);
+
+    if !limiter.check(client_ip).await {
+        return ApiError::TooManyRequests(
+            "Too many authentication attempts; please try again later".to_string(),
+        )
+        .into_response();
+    }
+
+    next.run(req).await
 }
 
 pub async fn security_headers_middleware(
@@ -34,6 +98,7 @@ pub async fn security_headers_middleware(
         .extensions()
         .get::<RequestContext>()
         .is_some_and(|ctx| ctx.is_https);
+    let is_api_v1 = req.uri().path().contains("/api/v1/");
 
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -62,13 +127,14 @@ pub async fn security_headers_middleware(
         HeaderName::from_static("cross-origin-embedder-policy"),
         HeaderValue::from_static("credentialless"),
     );
+    headers.insert(header::CONTENT_SECURITY_POLICY, proxy.csp_header.clone());
 
-    let csp = format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; frame-ancestors {}; base-uri 'self'; form-action 'self'",
-        proxy.frame_ancestors
-    );
-    if let Ok(val) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, val);
+    if let Some(ref xfo) = proxy.frame_options_header {
+        headers.insert(header::X_FRAME_OPTIONS, xfo.clone());
+    }
+
+    if is_api_v1 && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
 
     if is_https {
@@ -94,28 +160,38 @@ pub async fn csrf_guard_middleware(
         return next.run(req).await;
     }
 
-    let has_non_empty_api_key = req
-        .headers()
-        .get(API_KEY_HEADER_NAME)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+    let path = req.uri().path();
+    let is_cookie_only_auth_endpoint = path == "/auth/logout"
+        || path == "/api/v1/auth/logout"
+        || path == "/auth/login"
+        || path == "/api/v1/auth/login"
+        || path == "/auth/setup"
+        || path == "/api/v1/auth/setup";
 
-    let has_non_empty_bearer = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| {
-            let trimmed = raw.trim();
-            trimmed
-                .get(..7)
-                .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                .map(|_| trimmed[7..].trim())
-        })
-        .is_some_and(|s| !s.is_empty());
+    if !is_cookie_only_auth_endpoint {
+        let has_non_empty_api_key = req
+            .headers()
+            .get(API_KEY_HEADER_NAME)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
 
-    if has_non_empty_api_key || has_non_empty_bearer {
-        return next.run(req).await;
+        let has_non_empty_bearer = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                trimmed
+                    .get(..7)
+                    .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                    .map(|_| trimmed[7..].trim())
+            })
+            .is_some_and(|s| !s.is_empty());
+
+        if has_non_empty_api_key || has_non_empty_bearer {
+            return next.run(req).await;
+        }
     }
 
     let xrw = req
@@ -129,21 +205,31 @@ pub async fn csrf_guard_middleware(
             .into_response();
     }
 
-    let origin_header = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            req.headers()
-                .get(header::REFERER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|r| Url::parse(r).ok())
-                .map(|u| u.origin().ascii_serialization())
-                .filter(|o| o != "null")
-        });
+    let origin_header = if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let Ok(raw) = origin_val.to_str() else {
+            return ApiError::Forbidden("Invalid Origin header".to_string()).into_response();
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return ApiError::Forbidden("Empty Origin header".to_string()).into_response();
+        }
+        Some(trimmed.to_string())
+    } else if let Some(referer_val) = req.headers().get(header::REFERER) {
+        let Ok(raw) = referer_val.to_str() else {
+            return ApiError::Forbidden("Invalid Referer header".to_string()).into_response();
+        };
+        let Ok(parsed) = Url::parse(raw.trim()) else {
+            return ApiError::Forbidden("Malformed Referer header".to_string()).into_response();
+        };
+        let origin = parsed.origin().ascii_serialization();
+        if origin == "null" {
+            return ApiError::Forbidden("Opaque Referer origin rejected".to_string())
+                .into_response();
+        }
+        Some(origin)
+    } else {
+        None
+    };
 
     if let Some(origin) = origin_header {
         let effective_origin = req
@@ -190,19 +276,18 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
             return Ok(Self(principal));
         }
 
-        if let Some(val) = parts.headers.get(header::AUTHORIZATION) {
-            let raw = val
-                .to_str()
-                .ok()
-                .map(str::trim)
-                .and_then(|s| {
-                    s.get(..7)
-                        .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                        .map(|_| s[7..].trim())
-                })
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ApiError::Unauthorized("Invalid Bearer token".to_string()))?;
-            let principal = state.runtime.auth.authenticate_api_key(raw).await?;
+        if let Some(val) = parts.headers.get(header::AUTHORIZATION)
+            && let Ok(trimmed) = val.to_str().map(str::trim)
+            && trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+        {
+            let token = trimmed[7..].trim();
+            if token.is_empty() {
+                return Err(ApiError::Unauthorized("Invalid Bearer token".to_string()));
+            }
+            let principal = state.runtime.auth.authenticate_api_key(token).await?;
             return Ok(Self(principal));
         }
 

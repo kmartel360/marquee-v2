@@ -117,15 +117,20 @@ pub struct ListJobsQuery {
     pub kind: Option<String>,
 }
 
+fn is_library_job_kind(kind: &str) -> bool {
+    kind.starts_with("library.") || kind.starts_with("library_")
+}
+
 #[utoipa::path(
     get,
-    path = "/api/v1/jobs",
+    path = "/jobs",
     tag = "Jobs",
     params(ListJobsQuery),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Paginated background jobs", body = Paginated<JobResponse>),
-        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
     )
 )]
 async fn list_jobs(
@@ -133,10 +138,20 @@ async fn list_jobs(
     AuthUser(principal): AuthUser,
     Query(query): Query<ListJobsQuery>,
 ) -> Result<Json<Paginated<JobResponse>>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("system.settings") {
+    let has_system = principal.has_permission("system.settings");
+    let has_lib = principal.has_permission("library.view");
+    if !has_lib && !has_system {
         return Err(ApiError::Forbidden(
             "Requires library.view or system.settings permission".to_string(),
         ));
+    }
+    if !has_system {
+        let requested_kind = query.kind.as_deref().map(str::trim).unwrap_or("");
+        if requested_kind.is_empty() || !is_library_job_kind(requested_kind) {
+            return Err(ApiError::Forbidden(
+                "Viewing non-library system jobs requires system.settings permission".to_string(),
+            ));
+        }
     }
     let page = state
         .runtime
@@ -163,12 +178,13 @@ async fn list_jobs(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/jobs/{id}",
+    path = "/jobs/{id}",
     tag = "Jobs",
     params(("id" = i64, Path, description = "Job ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Job details", body = JobResponse),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
@@ -177,23 +193,30 @@ async fn get_job(
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Json<JobResponse>, ApiError> {
-    if !principal.has_permission("library.view") && !principal.has_permission("system.settings") {
+    let has_system = principal.has_permission("system.settings");
+    if !principal.has_permission("library.view") && !has_system {
         return Err(ApiError::Forbidden(
             "Requires library.view or system.settings permission".to_string(),
         ));
     }
     let job = state.runtime.jobs.get(JobId::new(id)).await?;
+    if !has_system && !is_library_job_kind(&job.kind) {
+        return Err(ApiError::Forbidden(
+            "Viewing non-library system jobs requires system.settings permission".to_string(),
+        ));
+    }
     Ok(Json(job.into()))
 }
 
 #[utoipa::path(
     post,
-    path = "/api/v1/jobs/{id}/cancel",
+    path = "/jobs/{id}/cancel",
     tag = "Jobs",
     params(("id" = i64, Path, description = "Job ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Cancellation requested", body = JobResponse),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
@@ -203,15 +226,19 @@ async fn cancel_job(
     Path(id): Path<i64>,
 ) -> Result<Json<JobResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    let existing = state.runtime.jobs.get(JobId::new(id)).await?;
+    if !is_library_job_kind(&existing.kind) {
+        principal.require_permission("system.settings")?;
+    }
     let job = state.runtime.jobs.cancel(JobId::new(id)).await?;
     Ok(Json(job.into()))
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/schedules",
+    path = "/schedules",
     tag = "Jobs",
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "List scheduled background tasks", body = [JobScheduleResponse])
     )
@@ -227,10 +254,10 @@ async fn list_schedules(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/schedules/{task_key}/run",
+    path = "/schedules/{task_key}/run",
     tag = "Jobs",
     params(("task_key" = String, Path, description = "Schedule task key")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Scheduled task queued", body = AsyncJobAcceptedResponse),
         (status = 404, description = "Schedule not found", body = ErrorEnvelope)

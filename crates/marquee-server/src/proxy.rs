@@ -1,35 +1,91 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue},
     middleware::Next,
     response::Response,
 };
 use ipnet::IpNet;
 use url::Url;
 
+const MAX_USER_AGENT_LEN: usize = 512;
+
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub trusted_proxies: Vec<IpNet>,
     pub public_origin: Option<String>,
+    pub base_path: String,
     pub frame_ancestors: String,
+    pub csp_header: HeaderValue,
+    pub frame_options_header: Option<HeaderValue>,
+    pub trust_cf_connecting_ip: bool,
+    warned_missing_connect_info: Arc<AtomicBool>,
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
+        let frame_ancestors = "'self'".to_string();
+        let (csp_header, frame_options_header) = build_csp_headers(&frame_ancestors);
         Self {
             trusted_proxies: Vec::new(),
             public_origin: None,
-            frame_ancestors: "'self'".to_string(),
+            base_path: String::new(),
+            frame_ancestors,
+            csp_header,
+            frame_options_header,
+            trust_cf_connecting_ip: false,
+            warned_missing_connect_info: Arc::new(AtomicBool::new(false)),
         }
+    }
+}
+
+fn build_csp_headers(frame_ancestors: &str) -> (HeaderValue, Option<HeaderValue>) {
+    let csp = format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; frame-ancestors {frame_ancestors}; base-uri 'self'; form-action 'self'"
+    );
+    let csp_header = HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
+        )
+    });
+    let frame_options_header = match frame_ancestors.trim() {
+        "'none'" => Some(HeaderValue::from_static("DENY")),
+        "'self'" => Some(HeaderValue::from_static("SAMEORIGIN")),
+        _ => None,
+    };
+    (csp_header, frame_options_header)
+}
+
+fn sanitize_frame_ancestors(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.contains(';')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        tracing::warn!("Invalid FRAME_ANCESTORS value ignored; defaulting to 'self'");
+        return "'self'".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn normalize_base_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
     }
 }
 
 impl ProxyConfig {
     pub fn from_env() -> Self {
-        let trusted_proxies = std::env::var("TRUSTED_PROXIES")
+        let trusted_proxies: Vec<IpNet> = std::env::var("TRUSTED_PROXIES")
             .ok()
             .map(|raw| {
                 raw.split(',')
@@ -38,30 +94,66 @@ impl ProxyConfig {
                         if t.is_empty() {
                             return None;
                         }
-                        t.parse::<IpNet>()
-                            .or_else(|_| t.parse::<IpAddr>().map(IpNet::from))
-                            .ok()
+                        if let Ok(net) = t.parse::<IpNet>() {
+                            return Some(net);
+                        }
+                        if let Ok(ip) = t.parse::<IpAddr>() {
+                            return Some(IpNet::from(ip.to_canonical()));
+                        }
+                        tracing::warn!(entry = t, "Ignoring invalid TRUSTED_PROXIES entry");
+                        None
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        let public_origin = std::env::var("PUBLIC_URL")
-            .ok()
-            .and_then(|raw| Url::parse(raw.trim()).ok())
-            .map(|u| u.origin().ascii_serialization())
-            .filter(|o| o != "null");
+        let mut public_origin = None;
+        let mut base_path = String::new();
+        let mut public_is_https = false;
+        if let Ok(raw) = std::env::var("PUBLIC_URL") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match Url::parse(trimmed) {
+                    Ok(u) if matches!(u.scheme(), "http" | "https") => {
+                        let origin = u.origin().ascii_serialization();
+                        if origin != "null" {
+                            public_origin = Some(origin);
+                            public_is_https = u.scheme() == "https";
+                        }
+                        base_path = normalize_base_path(u.path());
+                    }
+                    _ => {
+                        tracing::warn!(public_url = trimmed, "Ignoring invalid PUBLIC_URL value");
+                    }
+                }
+            }
+        }
+
+        if public_is_https && trusted_proxies.is_empty() {
+            tracing::warn!(
+                "PUBLIC_URL is https:// but TRUSTED_PROXIES is empty; proxy X-Forwarded-Proto headers will be ignored and session cookies may omit Secure"
+            );
+        }
 
         let frame_ancestors = std::env::var("FRAME_ANCESTORS")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_frame_ancestors(&s))
             .unwrap_or_else(|| "'self'".to_string());
+        let (csp_header, frame_options_header) = build_csp_headers(&frame_ancestors);
+
+        let trust_cf_connecting_ip = std::env::var("TRUST_CF_CONNECTING_IP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         Self {
             trusted_proxies,
             public_origin,
+            base_path,
             frame_ancestors,
+            csp_header,
+            frame_options_header,
+            trust_cf_connecting_ip,
+            warned_missing_connect_info: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -71,12 +163,20 @@ impl ProxyConfig {
             .iter()
             .any(|net| net.contains(&canonical))
     }
+
+    pub fn cookie_path(&self) -> &str {
+        if self.base_path.is_empty() {
+            "/"
+        } else {
+            &self.base_path
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct RequestContext {
-    pub peer_ip: IpAddr,
-    pub client_ip: IpAddr,
+    pub peer_ip: Option<IpAddr>,
+    pub client_ip: Option<IpAddr>,
     pub is_trusted_proxy: bool,
     pub effective_scheme: String,
     pub effective_host: Option<String>,
@@ -85,33 +185,50 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    pub fn client_ip_string(&self) -> Option<String> {
+        self.client_ip.map(|ip| ip.to_string())
+    }
+
     pub fn effective_origin(&self) -> Option<String> {
-        self.effective_host
-            .as_ref()
-            .map(|host| format!("{}://{host}", self.effective_scheme))
+        self.effective_host.as_ref().and_then(|host| {
+            let candidate = format!("{}://{host}", self.effective_scheme);
+            Url::parse(&candidate)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .filter(|o| o != "null")
+        })
     }
 
     pub fn from_headers(config: &ProxyConfig, peer_ip: IpAddr, headers: &HeaderMap) -> Self {
-        let peer_ip = peer_ip.to_canonical();
-        let is_trusted_proxy = config.is_trusted_proxy(peer_ip);
+        Self::from_headers_opt(config, Some(peer_ip), headers)
+    }
 
-        let raw_host = header_str(headers, "host");
-        let xff = header_str(headers, "x-forwarded-for");
-        let xfp = header_str(headers, "x-forwarded-proto");
-        let xfh = header_str(headers, "x-forwarded-host");
-        let cf_ip = header_str(headers, "cf-connecting-ip");
-        let user_agent = header_str(headers, "user-agent");
+    pub fn from_headers_opt(
+        config: &ProxyConfig,
+        peer_ip: Option<IpAddr>,
+        headers: &HeaderMap,
+    ) -> Self {
+        let peer_ip = peer_ip.map(|ip| ip.to_canonical());
+        let is_trusted_proxy = peer_ip.is_some_and(|ip| config.is_trusted_proxy(ip));
 
-        let client_ip = if is_trusted_proxy {
-            resolve_trusted_client_ip(config, peer_ip, cf_ip.as_deref(), xff.as_deref())
-        } else {
-            peer_ip
+        let raw_host = last_header_comma_item(headers, "host");
+        let user_agent = last_header_str(headers, "user-agent").map(|ua| {
+            if ua.chars().count() > MAX_USER_AGENT_LEN {
+                ua.chars().take(MAX_USER_AGENT_LEN).collect()
+            } else {
+                ua
+            }
+        });
+
+        let client_ip = match (peer_ip, is_trusted_proxy) {
+            (Some(peer), true) => Some(resolve_trusted_client_ip(config, peer, headers)),
+            (Some(peer), false) => Some(peer),
+            (None, _) => None,
         };
 
         let effective_scheme = if is_trusted_proxy {
-            xfp.as_deref()
-                .and_then(|v| v.split(',').next())
-                .map(|s| s.trim().to_ascii_lowercase())
+            last_header_comma_item(headers, "x-forwarded-proto")
+                .map(|s| s.to_ascii_lowercase())
                 .filter(|s| s == "http" || s == "https")
                 .unwrap_or_else(|| "http".to_string())
         } else {
@@ -119,8 +236,8 @@ impl RequestContext {
         };
 
         let effective_host = if is_trusted_proxy {
-            xfh.as_deref()
-                .and_then(|v| v.split(',').next())
+            last_header_comma_item(headers, "x-forwarded-host")
+                .as_deref()
                 .and_then(sanitize_host)
                 .or_else(|| raw_host.as_deref().and_then(sanitize_host))
         } else {
@@ -149,10 +266,18 @@ pub async fn proxy_context_middleware(
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        .map(|ci| ci.0.ip());
 
-    let ctx = RequestContext::from_headers(&proxy, peer_ip, req.headers());
+    if peer_ip.is_none()
+        && !proxy.trusted_proxies.is_empty()
+        && !proxy.warned_missing_connect_info.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            "ConnectInfo<SocketAddr> missing on request while TRUSTED_PROXIES is configured; forwarding headers will not be trusted"
+        );
+    }
+
+    let ctx = RequestContext::from_headers_opt(&proxy, peer_ip, req.headers());
     req.extensions_mut().insert(ctx);
     next.run(req).await
 }
@@ -160,27 +285,34 @@ pub async fn proxy_context_middleware(
 fn resolve_trusted_client_ip(
     config: &ProxyConfig,
     peer_ip: IpAddr,
-    cf_ip: Option<&str>,
-    xff: Option<&str>,
+    headers: &HeaderMap,
 ) -> IpAddr {
-    if let Some(raw) = xff {
-        let parsed: Vec<IpAddr> = raw
-            .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
-            .collect();
+    let mut parsed_xff = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            if let Ok(ip) = item.trim().parse::<IpAddr>() {
+                parsed_xff.push(ip.to_canonical());
+            }
+        }
+    }
 
-        for ip in parsed.iter().rev() {
+    if !parsed_xff.is_empty() {
+        for ip in parsed_xff.iter().rev() {
             if !config.is_trusted_proxy(*ip) {
                 return *ip;
             }
         }
-        if let Some(first) = parsed.first() {
+        if let Some(first) = parsed_xff.first() {
             return *first;
         }
     }
 
-    if let Some(raw) = cf_ip
-        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    if config.trust_cf_connecting_ip
+        && let Some(raw_cf) = last_header_str(headers, "cf-connecting-ip")
+        && let Ok(ip) = raw_cf.parse::<IpAddr>()
     {
         return ip.to_canonical();
     }
@@ -208,11 +340,23 @@ fn sanitize_host(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+fn last_header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .rfind(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn last_header_comma_item(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .rfind(|s| !s.is_empty())
         .map(str::to_string)
 }

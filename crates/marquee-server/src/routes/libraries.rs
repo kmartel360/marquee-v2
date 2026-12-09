@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -105,6 +105,17 @@ fn default_true() -> bool {
     true
 }
 
+const MAX_ROOT_FOLDERS: usize = 64;
+const MAX_DEFAULT_TAG_IDS: usize = 100;
+
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateLibraryBody {
     pub name: String,
@@ -129,8 +140,12 @@ pub struct CreateLibraryBody {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateLibraryBody {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<QualityProfileId>)]
     pub default_quality_profile_id: Option<Option<QualityProfileId>>,
     pub scan_quality_profile_mode: Option<ScanProfileMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<QualityProfileId>)]
     pub scan_quality_profile_id: Option<Option<QualityProfileId>>,
     pub default_monitor_preset: Option<MonitorPreset>,
     pub default_minimum_availability: Option<MinimumAvailability>,
@@ -149,9 +164,9 @@ pub struct AddRootFolderBody {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/libraries",
+    path = "/libraries",
     tag = "Libraries",
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "List libraries", body = [LibraryResponse]),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope)
@@ -168,10 +183,10 @@ async fn list_libraries(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/libraries",
+    path = "/libraries",
     tag = "Libraries",
     request_body = CreateLibraryBody,
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Library created", body = LibraryResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
@@ -184,6 +199,16 @@ async fn create_library(
     Json(body): Json<CreateLibraryBody>,
 ) -> Result<(StatusCode, Json<LibraryResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if body.root_folders.len() > MAX_ROOT_FOLDERS {
+        return Err(ApiError::BadRequest(format!(
+            "Cannot specify more than {MAX_ROOT_FOLDERS} root folders"
+        )));
+    }
+    if body.default_tag_ids.len() > MAX_DEFAULT_TAG_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "Cannot attach more than {MAX_DEFAULT_TAG_IDS} default tags"
+        )));
+    }
     let created = state
         .runtime
         .libraries
@@ -211,10 +236,10 @@ async fn create_library(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/libraries/{id}",
+    path = "/libraries/{id}",
     tag = "Libraries",
     params(("id" = i64, Path, description = "Library ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Library details", body = LibraryResponse),
         (status = 404, description = "Not found", body = ErrorEnvelope)
@@ -232,11 +257,11 @@ async fn get_library(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/libraries/{id}",
+    path = "/libraries/{id}",
     tag = "Libraries",
     params(("id" = i64, Path, description = "Library ID")),
     request_body = UpdateLibraryBody,
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Library updated", body = LibraryResponse),
         (status = 404, description = "Not found", body = ErrorEnvelope)
@@ -249,6 +274,15 @@ async fn update_library(
     Json(body): Json<UpdateLibraryBody>,
 ) -> Result<Json<LibraryResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    if body
+        .default_tag_ids
+        .as_ref()
+        .is_some_and(|tags| tags.len() > MAX_DEFAULT_TAG_IDS)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "Cannot attach more than {MAX_DEFAULT_TAG_IDS} default tags"
+        )));
+    }
     let updated = state
         .runtime
         .libraries
@@ -273,10 +307,10 @@ async fn update_library(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/libraries/{id}",
+    path = "/libraries/{id}",
     tag = "Libraries",
     params(("id" = i64, Path, description = "Library ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Library deleted"),
         (status = 404, description = "Not found", body = ErrorEnvelope)
@@ -294,11 +328,11 @@ async fn delete_library(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/libraries/{id}/root-folders",
+    path = "/libraries/{id}/root-folders",
     tag = "Libraries",
     params(("id" = i64, Path, description = "Library ID")),
     request_body = AddRootFolderBody,
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Root folder added", body = RootFolderResponse),
         (status = 404, description = "Library not found", body = ErrorEnvelope),
@@ -322,10 +356,10 @@ async fn add_root_folder(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/libraries/root-folders/{id}",
+    path = "/libraries/root-folders/{id}",
     tag = "Libraries",
     params(("id" = i64, Path, description = "Root folder ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Root folder deleted"),
         (status = 404, description = "Not found", body = ErrorEnvelope)
@@ -347,10 +381,10 @@ async fn delete_root_folder(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/libraries/{id}/scan",
+    path = "/libraries/{id}/scan",
     tag = "Libraries",
     params(("id" = i64, Path, description = "Library ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Library scan job queued", body = AsyncJobAcceptedResponse),
         (status = 404, description = "Library not found", body = ErrorEnvelope)
@@ -382,9 +416,9 @@ async fn scan_library(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/libraries/scan-all",
+    path = "/libraries/scan-all",
     tag = "Libraries",
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "All-libraries scan job queued", body = AsyncJobAcceptedResponse)
     )

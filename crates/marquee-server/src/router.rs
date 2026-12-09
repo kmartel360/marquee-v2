@@ -3,18 +3,20 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::{HeaderName, HeaderValue, Request, StatusCode},
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderName, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
-use tower::ServiceBuilder;
+use tokio::sync::Semaphore;
+use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
 use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer, trace::TraceLayer};
 use utoipa::{
     Modify, OpenApi, ToSchema,
-    openapi::security::{ApiKey, HttpAuthScheme, HttpBuilder, SecurityScheme},
+    openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme},
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -24,17 +26,26 @@ use marquee_core::AppRuntime;
 use marquee_db::DbEngine;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{ServerState, csrf_guard_middleware, security_headers_middleware};
+use crate::middleware::{
+    AuthRateLimiter, MAX_SSE_CONNECTIONS, SESSION_COOKIE_NAME, ServerState, csrf_guard_middleware,
+    security_headers_middleware,
+};
 use crate::proxy::{ProxyConfig, proxy_context_middleware};
 use crate::routes;
 
 static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 512;
 
 struct SecurityAddon;
 
 impl Modify for SecurityAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "CookieAuth",
+                SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(SESSION_COOKIE_NAME))),
+            );
             components.add_security_scheme(
                 "BearerAuth",
                 SecurityScheme::Http(
@@ -46,9 +57,7 @@ impl Modify for SecurityAddon {
             );
             components.add_security_scheme(
                 "ApiKeyAuth",
-                SecurityScheme::ApiKey(ApiKey::Header(
-                    utoipa::openapi::security::ApiKeyValue::new("X-Api-Key"),
-                )),
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Api-Key"))),
             );
         }
     }
@@ -66,6 +75,7 @@ impl Modify for SecurityAddon {
         (name = "Health", description = "Health and readiness probes"),
         (name = "Auth", description = "Authentication and setup"),
         (name = "Security", description = "API keys and security management"),
+        (name = "Events", description = "Real-time Server-Sent Events stream"),
         (name = "Tags", description = "First-class entity tags"),
         (name = "Libraries", description = "Libraries, root folders, and scans"),
         (name = "Jobs", description = "Persistent background jobs and schedules")
@@ -88,7 +98,7 @@ pub struct DatabaseHealth {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/health",
+    path = "/health",
     tag = "Health",
     responses(
         (status = 200, description = "Service and database healthy", body = HealthResponse),
@@ -120,13 +130,20 @@ async fn api_not_found() -> ApiError {
     ApiError::NotFound
 }
 
+fn is_valid_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -> Response {
     let request_id = req
         .headers()
         .get(&REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .filter(|s| is_valid_request_id(s))
         .map(str::to_string)
         .unwrap_or_else(|| format!("req_{}", Uuid::new_v4().simple()));
 
@@ -142,29 +159,45 @@ async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -
 
 pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
     let proxy_arc = Arc::new(proxy);
+    let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let state = Arc::new(ServerState {
         runtime: runtime.clone(),
         proxy: proxy_arc.clone(),
+        sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+        auth_rate_limiter: auth_rate_limiter.clone(),
     });
 
-    let (v1_router, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .routes(routes!(api_health))
-        .merge(routes::auth::router())
-        .merge(routes::security::router())
-        .merge(routes::tags::router())
-        .merge(routes::libraries::router())
-        .merge(routes::jobs::router())
+    let build_v1_timed = || {
+        OpenApiRouter::new()
+            .routes(routes!(api_health))
+            .merge(routes::auth::router(auth_rate_limiter.clone()))
+            .merge(routes::security::router())
+            .merge(routes::tags::router())
+            .merge(routes::libraries::router())
+            .merge(routes::jobs::router())
+    };
+    let build_v1_sse = || OpenApiRouter::new().routes(routes!(routes::events::sse_events));
+
+    // Generate the OpenAPI document nested under `/api/v1` so spec paths include `/api/v1/...`.
+    let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .nest("/api/v1", build_v1_timed().merge(build_v1_sse()))
         .split_for_parts();
+    let openapi_bytes = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_else(|_| b"{}".to_vec()));
 
-    let openapi_arc = Arc::new(openapi);
-    let openapi_for_route = openapi_arc.clone();
+    let (v1_timed_router, _) = build_v1_timed().split_for_parts();
+    let (v1_sse_router, _) = build_v1_sse().split_for_parts();
 
-    let api_v1_timed = v1_router
+    let api_v1_timed = v1_timed_router
         .route(
-            "/api/v1/openapi.json",
+            "/openapi.json",
             get(move || {
-                let spec = openapi_for_route.clone();
-                async move { Json((*spec).clone()) }
+                let bytes = openapi_bytes.clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        bytes,
+                    )
+                }
             }),
         )
         .fallback(api_not_found)
@@ -177,10 +210,8 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
             csrf_guard_middleware,
         ));
 
-    // SSE stream mounted outside the 30-second HTTP request timeout layer.
-    let api_v1 = Router::new()
-        .route("/api/v1/events", get(routes::events::sse_events))
-        .merge(api_v1_timed);
+    // Mount SSE outside the 30-second HTTP request timeout layer.
+    let api_v1 = v1_sse_router.merge(api_v1_timed);
 
     let arr_timeout = TimeoutLayer::with_status_code(
         StatusCode::REQUEST_TIMEOUT,
@@ -196,7 +227,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
             "/arr/library/{library_id}/api",
             get(marquee_arr_v3::api_version_info),
         )
-        .merge(api_v1)
+        .nest("/api/v1", api_v1)
         .nest(
             "/api/v3",
             marquee_arr_v3::router(ArrScope::Unified)
@@ -222,18 +253,41 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
                 .layer(arr_timeout),
         );
 
+    let base_scoped = if proxy_arc.base_path.is_empty() {
+        core_app
+    } else {
+        Router::new().nest(&proxy_arc.base_path, core_app)
+    };
+
     let outer_layers = ServiceBuilder::new()
-        .layer(TraceLayer::new_for_http())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
+        .layer(middleware::from_fn(request_id_middleware))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
+                let req_id = req
+                    .headers()
+                    .get(&REQUEST_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                // Log only the path (strip query parameters such as ?apikey=...).
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                    request_id = %req_id,
+                )
+            }),
+        )
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             proxy_arc.clone(),
             proxy_context_middleware,
         ))
-        .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn_with_state(
             proxy_arc,
             security_headers_middleware,
         ));
 
-    core_app.with_state(state).layer(outer_layers)
+    base_scoped.with_state(state).layer(outer_layers)
 }

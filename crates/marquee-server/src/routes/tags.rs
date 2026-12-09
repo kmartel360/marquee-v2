@@ -49,9 +49,9 @@ pub struct RenameTagBody {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/tags",
+    path = "/tags",
     tag = "Tags",
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "List all tags with usage counts", body = [TagResponse]),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope)
@@ -68,10 +68,10 @@ async fn list_tags(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/tags",
+    path = "/tags",
     tag = "Tags",
     request_body = CreateTagBody,
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 201, description = "Tag created", body = TagResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
@@ -90,11 +90,11 @@ async fn create_tag(
 
 #[utoipa::path(
     patch,
-    path = "/api/v1/tags/{id}",
+    path = "/tags/{id}",
     tag = "Tags",
     params(("id" = i64, Path, description = "Tag ID")),
     request_body = RenameTagBody,
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Tag renamed", body = TagResponse),
         (status = 404, description = "Not found", body = ErrorEnvelope),
@@ -114,10 +114,10 @@ async fn rename_tag(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/tags/{id}",
+    path = "/tags/{id}",
     tag = "Tags",
     params(("id" = i64, Path, description = "Tag ID")),
-    security(("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Tag deleted"),
         (status = 404, description = "Not found", body = ErrorEnvelope)
