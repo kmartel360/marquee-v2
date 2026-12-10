@@ -789,8 +789,12 @@ impl TargetService {
                         }
                         None => None,
                     };
+                    let was_monitored = target.monitored;
                     let mut active: version_targets::ActiveModel = target.into();
                     active.monitor_preset = Set(preset.as_str().to_string());
+                    if preset != MonitorPreset::None && !was_monitored {
+                        active.monitored = Set(true);
+                    }
                     active.updated_at = Set(now);
                     active.update(tx).await?;
 
@@ -923,9 +927,57 @@ impl TargetService {
                                 version_target_episodes::Column::VersionTargetId
                                     .eq(target_id.as_i64()),
                             )
-                            .filter(version_target_episodes::Column::EpisodeId.is_in(raw_ep_ids))
+                            .filter(
+                                version_target_episodes::Column::EpisodeId
+                                    .is_in(raw_ep_ids.clone()),
+                            )
                             .exec(tx)
                             .await?;
+
+                        if monitored && !target.monitored {
+                            // Backfill any missing sibling episode rows as unmonitored so promoting
+                            // the parent target never implicitly monitors unselected seasons/episodes.
+                            let existing_vte_ep_ids: BTreeSet<i64> =
+                                version_target_episodes::Entity::find()
+                                    .filter(
+                                        version_target_episodes::Column::VersionTargetId
+                                            .eq(target_id.as_i64()),
+                                    )
+                                    .all(tx)
+                                    .await?
+                                    .into_iter()
+                                    .map(|v| v.episode_id)
+                                    .collect();
+                            let newly_monitored_set: BTreeSet<i64> =
+                                raw_ep_ids.iter().copied().collect();
+                            let all_ep_rows = episodes::Entity::find()
+                                .filter(episodes::Column::MediaItemId.eq(target.media_item_id))
+                                .all(tx)
+                                .await?;
+                            let missing_models: Vec<version_target_episodes::ActiveModel> =
+                                all_ep_rows
+                                    .into_iter()
+                                    .filter(|ep| !existing_vte_ep_ids.contains(&ep.id))
+                                    .map(|ep| version_target_episodes::ActiveModel {
+                                        version_target_id: Set(target_id.as_i64()),
+                                        episode_id: Set(ep.id),
+                                        monitored: Set(newly_monitored_set.contains(&ep.id)),
+                                        has_file: Set(false),
+                                        cutoff_met: Set(false),
+                                    })
+                                    .collect();
+                            for chunk in missing_models.chunks(MAX_BATCH_INPUT) {
+                                version_target_episodes::Entity::insert_many(chunk.to_vec())
+                                    .on_conflict_do_nothing()
+                                    .exec(tx)
+                                    .await?;
+                            }
+
+                            let mut active: version_targets::ActiveModel = target.clone().into();
+                            active.monitored = Set(true);
+                            active.updated_at = Set(Utc::now().fixed_offset());
+                            active.update(tx).await?;
+                        }
                     }
                     recompute_target_rollups(tx, target_id, profile.as_ref(), Some(ruleset.as_ref()))
                         .await?;

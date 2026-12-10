@@ -1853,3 +1853,144 @@ async fn phase_3h_quality_catalog_targets_hardening() {
     assert!(matches!(flip, Err(CoreError::Conflict(_))));
     let _ = added_file;
 }
+
+#[tokio::test]
+async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without_changing_siblings() {
+    let (_tmp, rt) = test_runtime().await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Promo Test".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::None,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/tv".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            series_type: SeriesType::Standard,
+            title: "Promo Show".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "991122".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S1E1".to_string()),
+                        overview: None,
+                        air_date: Some("2026-12-15".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2026-12-01".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S2E1".to_string()),
+                        overview: None,
+                        air_date: Some("2026-12-16".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+            ],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            folder_path: "/media/tv/Promo Show".to_string(),
+            label: "Standard".to_string(),
+            edition: None,
+            quality_profile_id: None,
+            monitored: false,
+            monitor_preset: MonitorPreset::None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    assert!(!target.summary.monitored);
+    assert!(target.episodes.iter().all(|e| !e.monitored));
+
+    // Monitor Season 2 on an unmonitored parent target -> promotes parent, leaves Season 1 unmonitored.
+    let updated = rt
+        .targets
+        .set_season_monitoring(target.summary.id, 2, true)
+        .await
+        .unwrap();
+
+    assert!(updated.summary.monitored, "parent target must be promoted to monitored");
+    let s1 = updated.episodes.iter().find(|e| e.season_number == 1).unwrap();
+    let s2 = updated.episodes.iter().find(|e| e.season_number == 2).unwrap();
+    assert!(!s1.monitored, "sibling Season 1 must remain unmonitored");
+    assert!(s2.monitored, "Season 2 must be monitored");
+
+    // Calendar (include_unmonitored = false) must return only Season 2.
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let end = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let cal = rt.read_models.calendar(start, end, false).await.unwrap();
+    assert_eq!(cal.len(), 1);
+    assert_eq!(cal[0].season_number, Some(2));
+}

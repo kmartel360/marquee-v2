@@ -1327,7 +1327,9 @@ impl ReadModelService {
                 if let Some(item_targets) = targets_by_item.get(&ep.media_item_id) {
                     for t in item_targets {
                         let vte = vte_map.get(&(t.id, ep.id));
-                        let monitored = vte.map(|v| v.monitored).unwrap_or(t.monitored);
+                        let monitored = vte
+                            .map(|v| v.monitored)
+                            .unwrap_or(t.monitored && ep.season_number > 0);
                         if !include_unmonitored && !monitored {
                             continue;
                         }
