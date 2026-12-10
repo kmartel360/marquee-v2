@@ -1,0 +1,92 @@
+<script setup lang="ts">
+import { ArrowDown, ArrowUp, Columns2, EyeOff, Maximize2 } from 'lucide-vue-next';
+
+withDefaults(
+  defineProps<{
+    title: string;
+    width: 'full' | 'half';
+    customizeMode?: boolean;
+    canMoveUp?: boolean;
+    canMoveDown?: boolean;
+  }>(),
+  {
+    customizeMode: false,
+    canMoveUp: true,
+    canMoveDown: true,
+  },
+);
+
+const emit = defineEmits<{
+  moveUp: [];
+  moveDown: [];
+  toggleWidth: [];
+  hide: [];
+}>();
+</script>
+
+<template>
+  <section
+    class="border bg-card rounded-ui overflow-hidden flex flex-col min-w-0"
+    :class="[
+      width === 'full' ? 'lg:col-span-2' : 'lg:col-span-1',
+      customizeMode ? 'border-dashed border-accent' : 'border-border',
+    ]"
+  >
+    <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2 min-w-0">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="micro-label truncate">{{ title }}</span>
+        <slot name="header-badge" />
+      </div>
+
+      <div v-if="customizeMode" class="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          class="flex h-7 w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg rounded-ui cursor-pointer disabled:opacity-35"
+          :disabled="!canMoveUp"
+          aria-label="Move widget up"
+          title="Move up"
+          @click="emit('moveUp')"
+        >
+          <ArrowUp class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          class="flex h-7 w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg rounded-ui cursor-pointer disabled:opacity-35"
+          :disabled="!canMoveDown"
+          aria-label="Move widget down"
+          title="Move down"
+          @click="emit('moveDown')"
+        >
+          <ArrowDown class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-7 items-center gap-1 px-1.5 border border-border bg-bg font-mono text-[10px] text-muted hover:text-fg rounded-ui cursor-pointer"
+          :title="width === 'full' ? 'Switch to half width' : 'Switch to full width'"
+          @click="emit('toggleWidth')"
+        >
+          <Columns2 v-if="width === 'full'" class="h-3 w-3" />
+          <Maximize2 v-else class="h-3 w-3" />
+          <span>{{ width === 'full' ? '1/2' : 'FULL' }}</span>
+        </button>
+        <button
+          type="button"
+          class="flex h-7 w-7 items-center justify-center border border-border bg-bg text-muted hover:text-err rounded-ui cursor-pointer"
+          aria-label="Hide widget"
+          title="Hide widget"
+          @click="emit('hide')"
+        >
+          <EyeOff class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div v-else class="flex items-center gap-2 shrink-0">
+        <slot name="header-actions" />
+      </div>
+    </header>
+
+    <div class="p-3.5 flex-1 min-w-0">
+      <slot />
+    </div>
+  </section>
+</template>
