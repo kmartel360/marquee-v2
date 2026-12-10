@@ -1,7 +1,481 @@
 <script setup lang="ts">
-import PlaceholderView from '@/views/PlaceholderView.vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-vue-next';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
+import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
+import MediaHero from '@/components/media/MediaHero.vue';
+import MediaMetadataRail from '@/components/media/MediaMetadataRail.vue';
+import OrganizeRenameDrawer from '@/components/media/OrganizeRenameDrawer.vue';
+import OwnedFilesLedger from '@/components/media/OwnedFilesLedger.vue';
+import SeasonEpisodeAccordion from '@/components/media/SeasonEpisodeAccordion.vue';
+import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
+import type { LifecycleTone } from '@/components/primitives/types';
+import { automaticSearch } from '@/api/acquisition';
+import { getMedia, rescanMedia, type MediaItemDetailResponse } from '@/api/media';
+import { getMediaManagementConfig } from '@/api/mediaManagement';
+import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import { listTags, type TagResponse } from '@/api/tags';
+import {
+  deleteTarget,
+  getTarget,
+  listTargets,
+  type VersionTargetDetailResponse,
+} from '@/api/targets';
+import { useSseEvent } from '@/composables/useSseEvent';
+import { ApiClientError } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
+import { useShellStore } from '@/stores/shell';
+
+const props = defineProps<{
+  id: string;
+}>();
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const shell = useShellStore();
+
+const loading = ref(true);
+const error = ref('');
+const media = ref<MediaItemDetailResponse | null>(null);
+const targets = ref<VersionTargetDetailResponse[]>([]);
+const activeTargetId = ref<string | null>(null);
+const profiles = ref<QualityProfileResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
+const readOnlyMode = ref(false);
+const recycleBinPath = ref<string | null>(null);
+
+const busyAction = ref<string | null>(null);
+const banner = ref<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+// Drawers & Modals
+const releasePickerOpen = ref(false);
+const releasePickerScope = ref<{
+  targetId: string | null;
+  season: number | null;
+  episode: number | null;
+  label: string | null;
+}>({ targetId: null, season: null, episode: null, label: null });
+
+const organizeOpen = ref(false);
+const organizeTargetId = ref<string | null>(null);
+const editDrawerOpen = ref(false);
+
+const removeTargetId = ref<string | null>(null);
+const addExclusionOnRemove = ref(false);
+const removingTarget = ref(false);
+const removeError = ref<string | null>(null);
+
+const canManage = computed(() => auth.hasPermission('library.manage'));
+const effectiveReadOnly = computed(() => auth.readOnlyMode || readOnlyMode.value);
+
+const activeTarget = computed(
+  () =>
+    targets.value.find((t) => String(t.summary.id) === activeTargetId.value) ??
+    targets.value[0] ??
+    null,
+);
+
+const sourceLibrary = computed(() => {
+  const libId = activeTarget.value?.summary.library_id;
+  if (!libId) return null;
+  return shell.libraries.find((l) => String(l.id) === String(libId)) ?? null;
+});
+
+const lifecycleSummary = computed<{ tone: LifecycleTone; label: string }>(() => {
+  if (targets.value.length === 0) return { tone: 'muted', label: 'No Target' };
+  const monitored = targets.value.filter((t) => t.summary.monitored);
+  if (monitored.length === 0) return { tone: 'muted', label: 'Unmonitored' };
+  if (monitored.every((t) => t.summary.cutoff_met)) return { tone: 'ok', label: 'Cutoff Met' };
+  if (monitored.some((t) => t.summary.file_count > 0)) return { tone: 'warn', label: 'Upgrade Wanted' };
+  return { tone: 'err', label: 'Missing' };
+});
+
+function updateTopbarBreadcrumb(): void {
+  if (!media.value) return;
+  const section =
+    sourceLibrary.value?.name ??
+    (media.value.media_type === 'movie'
+      ? 'Movies'
+      : media.value.media_type === 'anime'
+        ? 'Anime'
+        : 'TV Shows');
+  shell.setPageContext({ section, title: media.value.title }, route.path);
+}
+
+let abortController: AbortController | null = null;
+
+async function loadAll(preferredTargetId?: string): Promise<void> {
+  if (abortController) abortController.abort();
+  abortController = new AbortController();
+  const signal = abortController.signal;
+
+  loading.value = !media.value;
+  error.value = '';
+  try {
+    const [item, targetPage] = await Promise.all([
+      getMedia(props.id, signal),
+      listTargets({ media_item_id: props.id, page: 1, page_size: 100 }, signal),
+    ]);
+    media.value = item;
+
+    const detailResults = await Promise.all(
+      targetPage.items.map((summary) => getTarget(String(summary.id), signal)),
+    );
+    targets.value = detailResults;
+
+    // Pick active target: explicit arg -> query ?target= -> previous -> first
+    const queryTarget = route.query.target ? String(route.query.target) : null;
+    const candidate = preferredTargetId ?? queryTarget ?? activeTargetId.value;
+    if (candidate && detailResults.some((t) => String(t.summary.id) === candidate)) {
+      activeTargetId.value = candidate;
+    } else {
+      activeTargetId.value = detailResults[0] ? String(detailResults[0].summary.id) : null;
+    }
+
+    updateTopbarBreadcrumb();
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') return;
+    error.value = err instanceof ApiClientError ? err.message : 'Unable to load media item.';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadAuxiliary(): Promise<void> {
+  const [profilesRes, tagsRes, mmRes] = await Promise.allSettled([
+    listQualityProfiles(),
+    listTags(),
+    auth.hasPermission('system.settings') ? getMediaManagementConfig() : Promise.reject(new Error('no-perm')),
+  ]);
+  if (profilesRes.status === 'fulfilled') profiles.value = profilesRes.value;
+  if (tagsRes.status === 'fulfilled') tags.value = tagsRes.value;
+  if (mmRes.status === 'fulfilled') {
+    readOnlyMode.value = Boolean(mmRes.value.read_only_mode);
+    recycleBinPath.value = mmRes.value.recycle_bin_path ?? null;
+  }
+}
+
+watch(
+  () => props.id,
+  () => {
+    media.value = null;
+    targets.value = [];
+    activeTargetId.value = null;
+    banner.value = null;
+    void loadAll();
+    void loadAuxiliary();
+  },
+  { immediate: true },
+);
+
+watch(sourceLibrary, () => {
+  updateTopbarBreadcrumb();
+});
+
+onUnmounted(() => {
+  if (abortController) abortController.abort();
+  shell.setPageContext(null);
+});
+
+// Live SSE refresh for this item
+useSseEvent('media.updated', (ev) => {
+  if (!ev.media_item_id || String(ev.media_item_id) === String(props.id)) {
+    void loadAll();
+  }
+});
+useSseEvent('download.imported', () => {
+  void loadAll();
+});
+
+// ── Actions ───────────────────────────────────────────────────────────────
+
+async function handleAutoSearch(scope?: { targetId: string; season?: number; episode?: number }): Promise<void> {
+  const targetId = scope?.targetId ?? activeTargetId.value;
+  if (!targetId || !canManage.value) return;
+  busyAction.value = 'autoSearch';
+  banner.value = null;
+  try {
+    const res = await automaticSearch({
+      version_target_id: targetId,
+      season: scope?.season ?? undefined,
+      episode: scope?.episode ?? undefined,
+    });
+    const accepted = res.releases.filter((r) => r.accepted).length;
+    banner.value = {
+      tone: 'ok',
+      text: `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable of ${res.releases.length} release(s).`,
+    };
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Automatic search failed.',
+    };
+  } finally {
+    busyAction.value = null;
+  }
+}
+
+function openInteractiveSearch(scope?: {
+  targetId: string;
+  season?: number;
+  episode?: number;
+  label?: string;
+}): void {
+  const targetId = scope?.targetId ?? activeTargetId.value;
+  if (!targetId) return;
+  const targetObj = targets.value.find((t) => String(t.summary.id) === targetId);
+  releasePickerScope.value = {
+    targetId,
+    season: scope?.season ?? null,
+    episode: scope?.episode ?? null,
+    label: scope?.label ?? targetObj?.summary.label ?? null,
+  };
+  releasePickerOpen.value = true;
+}
+
+async function handleRescan(): Promise<void> {
+  if (!canManage.value) return;
+  busyAction.value = 'rescan';
+  banner.value = null;
+  try {
+    const res = await rescanMedia(props.id);
+    banner.value = {
+      tone: 'ok',
+      text: `Disk rescan queued (job #${res.job_id}).`,
+    };
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Failed to queue rescan.',
+    };
+  } finally {
+    busyAction.value = null;
+  }
+}
+
+function openOrganize(targetId?: string): void {
+  const id = targetId ?? activeTargetId.value;
+  if (!id) return;
+  organizeTargetId.value = id;
+  organizeOpen.value = true;
+}
+
+function requestRemoveTarget(targetId?: string): void {
+  const id = targetId ?? activeTargetId.value;
+  if (!id || effectiveReadOnly.value) return;
+  removeTargetId.value = id;
+  addExclusionOnRemove.value = false;
+  removeError.value = null;
+}
+
+async function confirmRemoveTarget(): Promise<void> {
+  if (!removeTargetId.value) return;
+  removingTarget.value = true;
+  removeError.value = null;
+  const libId = sourceLibrary.value ? String(sourceLibrary.value.id) : null;
+  const wasLastTarget = targets.value.length <= 1;
+  try {
+    await deleteTarget(removeTargetId.value, addExclusionOnRemove.value);
+    removeTargetId.value = null;
+    if (wasLastTarget && libId) {
+      await router.push(`/library/${libId}`);
+    } else {
+      await loadAll();
+    }
+  } catch (err) {
+    removeError.value = err instanceof ApiClientError ? err.message : 'Failed to remove version target.';
+  } finally {
+    removingTarget.value = false;
+  }
+}
+
+const organizeTargetLabel = computed(() => {
+  const t = targets.value.find((item) => String(item.summary.id) === organizeTargetId.value);
+  return t ? `${media.value?.title ?? ''} · ${t.summary.label}` : media.value?.title ?? null;
+});
 </script>
 
 <template>
-  <PlaceholderView />
+  <div class="space-y-5 min-w-0">
+    <!-- Loading -->
+    <div
+      v-if="loading"
+      class="border border-border bg-card rounded-ui py-16 flex flex-col items-center justify-center gap-2 text-muted"
+    >
+      <Loader2 class="h-6 w-6 animate-spin text-accent" />
+      <span class="font-mono text-xs">Loading media details…</span>
+    </div>
+
+    <!-- Error -->
+    <div
+      v-else-if="error"
+      class="border border-err/40 bg-err-soft text-err rounded-ui p-4 flex items-center justify-between gap-3"
+      role="alert"
+    >
+      <div class="flex items-center gap-2 text-sm">
+        <AlertCircle class="h-4 w-4 shrink-0" />
+        <span>{{ error }}</span>
+      </div>
+      <button type="button" class="btn btn-sm" @click="loadAll()">Retry</button>
+    </div>
+
+    <!-- Loaded Content -->
+    <template v-else-if="media">
+      <!-- Feedback Banner -->
+      <div
+        v-if="banner"
+        class="flex items-center justify-between gap-2 px-3.5 py-2.5 border rounded-ui text-xs font-mono"
+        :class="
+          banner.tone === 'ok'
+            ? 'border-ok/40 bg-ok-soft text-ok'
+            : 'border-err/40 bg-err-soft text-err'
+        "
+        role="status"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <CheckCircle2 v-if="banner.tone === 'ok'" class="h-4 w-4 shrink-0" />
+          <AlertCircle v-else class="h-4 w-4 shrink-0" />
+          <span class="break-words">{{ banner.text }}</span>
+        </div>
+        <button
+          type="button"
+          class="text-xs underline shrink-0 cursor-pointer"
+          @click="banner = null"
+        >
+          Dismiss
+        </button>
+      </div>
+
+      <!-- 4.1 Hero Band & Action Bar -->
+      <MediaHero
+        :media="media"
+        :library-id="sourceLibrary ? String(sourceLibrary.id) : null"
+        :library-name="sourceLibrary?.name ?? null"
+        :lifecycle-tone="lifecycleSummary.tone"
+        :lifecycle-label="lifecycleSummary.label"
+        :can-manage="canManage"
+        :read-only-mode="effectiveReadOnly"
+        :busy-action="busyAction"
+        :has-active-target="Boolean(activeTarget)"
+        @auto-search="handleAutoSearch()"
+        @interactive-search="openInteractiveSearch()"
+        @rescan="handleRescan()"
+        @organize="openOrganize()"
+        @edit="editDrawerOpen = true"
+        @delete="requestRemoveTarget()"
+      />
+
+      <!-- 4.2 Two-Column Workspace (xl:grid-cols-12) -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        <!-- Main Column (8 cols) -->
+        <div class="xl:col-span-8 space-y-5 min-w-0">
+          <VersionTargetStrip
+            :media-item-id="String(media.id)"
+            :media-type="media.media_type"
+            :media-title="media.title"
+            :targets="targets"
+            :active-target-id="activeTargetId"
+            :libraries="shell.libraries"
+            :profiles="profiles"
+            :tags="tags"
+            :can-manage="canManage"
+            :read-only-mode="effectiveReadOnly"
+            :busy-action="busyAction"
+            @update:active-target-id="(id) => (activeTargetId = id)"
+            @changed="(id) => loadAll(id)"
+            @auto-search-target="(tid) => handleAutoSearch({ targetId: tid })"
+            @interactive-search-target="(tid) => openInteractiveSearch({ targetId: tid })"
+            @organize-target="(tid) => openOrganize(tid)"
+            @remove-target="(tid) => requestRemoveTarget(tid)"
+          >
+            <template #files="{ target }">
+              <OwnedFilesLedger
+                :files="target.files"
+                :can-manage="canManage"
+                :read-only-mode="effectiveReadOnly"
+                :recycle-bin-path="recycleBinPath"
+                @deleted="loadAll(String(target.summary.id))"
+              />
+            </template>
+          </VersionTargetStrip>
+
+          <!-- Collapsible Seasons & Episodes (TV / Anime) -->
+          <SeasonEpisodeAccordion
+            v-if="media.media_type !== 'movie'"
+            :media-type="media.media_type"
+            :seasons="media.seasons"
+            :targets="targets"
+            :active-target="activeTarget"
+            :can-manage="canManage"
+            :busy-action="busyAction"
+            @changed="loadAll()"
+            @auto-search-scope="(scope) => handleAutoSearch(scope)"
+            @interactive-search-scope="(scope) => openInteractiveSearch(scope)"
+          />
+        </div>
+
+        <!-- Right Metadata Rail (4 cols) -->
+        <div class="xl:col-span-4 min-w-0">
+          <MediaMetadataRail
+            :media="media"
+            :targets="targets"
+            :active-target="activeTarget"
+            :recycle-bin-path="recycleBinPath"
+            :read-only-mode="effectiveReadOnly"
+          />
+        </div>
+      </div>
+
+      <!-- Interactive Release Picker Modal -->
+      <InteractiveReleasePickerModal
+        :open="releasePickerOpen"
+        :target-id="releasePickerScope.targetId"
+        :title="media.title"
+        :scope-label="releasePickerScope.label"
+        :season="releasePickerScope.season"
+        :episode="releasePickerScope.episode"
+        @close="releasePickerOpen = false"
+        @grabbed="loadAll()"
+      />
+
+      <!-- Organize / Rename Drawer -->
+      <OrganizeRenameDrawer
+        :open="organizeOpen"
+        :target-id="organizeTargetId"
+        :target-label="organizeTargetLabel"
+        :read-only-mode="effectiveReadOnly"
+        @close="organizeOpen = false"
+        @applied="loadAll()"
+      />
+
+      <!-- Edit Media Drawer -->
+      <EditMediaDrawer
+        :open="editDrawerOpen"
+        :media="media"
+        @close="editDrawerOpen = false"
+        @saved="loadAll()"
+      />
+
+      <!-- Remove Version Target Confirmation -->
+      <ConfirmModal
+        :open="Boolean(removeTargetId)"
+        title="Remove Version Target"
+        message="Remove this version target from Marquee? Media files on disk are preserved."
+        confirm-label="Remove Target"
+        danger
+        :busy="removingTarget"
+        :error="removeError"
+        @close="removeTargetId = null"
+        @confirm="confirmRemoveTarget"
+      >
+        <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer pt-1">
+          <input v-model="addExclusionOnRemove" type="checkbox" class="accent-[var(--accent)]" />
+          <span>Add to import exclusion list (prevent automatic re-add)</span>
+        </label>
+      </ConfirmModal>
+    </template>
+  </div>
 </template>

@@ -1,0 +1,513 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue';
+import {
+  AlertTriangle,
+  Check,
+  Clock,
+  Download,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+} from 'lucide-vue-next';
+import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import {
+  grabRelease,
+  interactiveSearch,
+  type EvaluatedReleaseResponse,
+  type TargetSearchResponse,
+} from '@/api/acquisition';
+import { ApiClientError } from '@/lib/api';
+import { formatBytes } from '@/lib/format';
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    targetId: string | null;
+    title: string;
+    scopeLabel?: string | null;
+    season?: number | null;
+    episode?: number | null;
+  }>(),
+  {
+    scopeLabel: null,
+    season: null,
+    episode: null,
+  },
+);
+
+const emit = defineEmits<{
+  close: [];
+  grabbed: [];
+}>();
+
+const loading = ref(false);
+const error = ref('');
+const response = ref<TargetSearchResponse | null>(null);
+
+const filterTab = ref<'all' | 'accepted' | 'rejected'>('all');
+const protocolFilter = ref<'all' | 'torrent' | 'usenet'>('all');
+const searchQuery = ref('');
+const sortBy = ref<'score' | 'quality' | 'size' | 'seeders' | 'age'>('score');
+
+const grabbingGuid = ref<string | null>(null);
+const grabStatus = ref<Record<string, { outcome: 'grabbed' | 'delayed' | 'error'; message: string }>>({});
+
+let abortController: AbortController | null = null;
+
+async function runSearch(): Promise<void> {
+  if (!props.targetId || !props.open) return;
+  if (abortController) abortController.abort();
+  abortController = new AbortController();
+
+  loading.value = true;
+  error.value = '';
+  grabStatus.value = {};
+  try {
+    response.value = await interactiveSearch(
+      {
+        version_target_id: props.targetId,
+        season: props.season ?? undefined,
+        episode: props.episode ?? undefined,
+      },
+      abortController.signal,
+    );
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') return;
+    error.value = err instanceof ApiClientError ? err.message : 'Indexer search failed.';
+  } finally {
+    loading.value = false;
+  }
+}
+
+watch(
+  () => [props.open, props.targetId, props.season, props.episode],
+  ([isOpen]) => {
+    if (isOpen) {
+      filterTab.value = 'all';
+      protocolFilter.value = 'all';
+      searchQuery.value = '';
+      void runSearch();
+    } else if (abortController) {
+      abortController.abort();
+      abortController = null;
+    }
+  },
+  { immediate: true },
+);
+
+const allReleases = computed(() => response.value?.releases ?? []);
+const acceptedCount = computed(() => allReleases.value.filter((r) => r.accepted).length);
+const rejectedCount = computed(() => allReleases.value.length - acceptedCount.value);
+
+const filteredReleases = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  const list = allReleases.value.filter((r) => {
+    if (filterTab.value === 'accepted' && !r.accepted) return false;
+    if (filterTab.value === 'rejected' && r.accepted) return false;
+    if (protocolFilter.value !== 'all' && r.protocol !== protocolFilter.value) return false;
+    if (q) {
+      const hay = `${r.title} ${r.indexer_name} ${r.quality}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return [...list].sort((a, b) => {
+    switch (sortBy.value) {
+      case 'quality':
+        return (b.quality_rank ?? -1) - (a.quality_rank ?? -1) || b.custom_format_score - a.custom_format_score;
+      case 'size':
+        return (b.size_bytes ?? 0) - (a.size_bytes ?? 0);
+      case 'seeders':
+        return (b.seeders ?? -1) - (a.seeders ?? -1);
+      case 'age':
+        return (a.age_hours ?? Number.MAX_SAFE_INTEGER) - (b.age_hours ?? Number.MAX_SAFE_INTEGER);
+      case 'score':
+      default:
+        if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
+        return b.custom_format_score - a.custom_format_score || (b.quality_rank ?? -1) - (a.quality_rank ?? -1);
+    }
+  });
+});
+
+function formatAge(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) return '—';
+  if (hours < 24) return `${Math.max(1, Math.round(hours))}h`;
+  const days = Math.round(hours / 24);
+  if (days < 365) return `${days}d`;
+  return `${(days / 365).toFixed(1)}y`;
+}
+
+function formatCf(score: number): string {
+  return score > 0 ? `+${score}` : String(score);
+}
+
+async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): Promise<void> {
+  if (!props.targetId || grabbingGuid.value) return;
+  grabbingGuid.value = rel.guid;
+  try {
+    const res = await grabRelease({
+      version_target_id: props.targetId,
+      release_title: rel.title,
+      download_url: rel.download_url_redacted,
+      protocol: rel.protocol,
+      indexer_id: rel.indexer_id,
+      indexer_name: rel.indexer_name,
+      info_hash: rel.info_hash ?? null,
+      size_bytes: rel.size_bytes ?? null,
+      quality: rel.quality,
+      custom_format_score: rel.custom_format_score,
+      episode_ids: rel.matched_episode_ids,
+      is_season_pack: rel.is_season_pack,
+      published_at: rel.published_at ?? null,
+      bypass_delay: bypassDelay,
+    });
+    grabStatus.value[rel.guid] = {
+      outcome: res.outcome,
+      message: res.outcome === 'delayed' ? 'Queued (Delayed)' : 'Grabbed',
+    };
+    emit('grabbed');
+  } catch (err) {
+    grabStatus.value[rel.guid] = {
+      outcome: 'error',
+      message: err instanceof ApiClientError ? err.message : 'Grab failed',
+    };
+  } finally {
+    grabbingGuid.value = null;
+  }
+}
+</script>
+
+<template>
+  <ArchitecturalModal
+    :open="open"
+    title="Interactive Release Search"
+    :subtitle="scopeLabel ? `${title} · ${scopeLabel}` : title"
+    size="full"
+    @close="emit('close')"
+  >
+    <div class="space-y-4">
+      <!-- Indexer Telemetry Strip -->
+      <div
+        v-if="response"
+        class="flex flex-wrap items-center justify-between gap-2 border border-border bg-obi px-3 py-2 rounded-ui font-mono text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted">
+          <span>
+            Query: <strong class="text-fg">{{ response.query_used || '—' }}</strong>
+          </span>
+          <span class="tabular-nums">
+            Indexers: <strong class="text-fg">{{ response.indexers_queried }}</strong>
+          </span>
+          <span class="tabular-nums">
+            Matches: <strong class="text-ok">{{ acceptedCount }}</strong> accepted /
+            <strong class="text-fg">{{ allReleases.length }}</strong> total
+          </span>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="loading"
+          @click="runSearch"
+        >
+          <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
+          <RefreshCw v-else class="h-3.5 w-3.5" />
+          <span>Re-search</span>
+        </button>
+      </div>
+
+      <!-- Indexer Errors -->
+      <div
+        v-if="response && response.indexer_errors.length > 0"
+        class="border border-warn/40 bg-warn-soft text-warn px-3 py-2 rounded-ui text-xs space-y-1"
+      >
+        <div class="flex items-center gap-1.5 font-semibold">
+          <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+          <span>{{ response.indexer_errors.length }} indexer warning(s)</span>
+        </div>
+        <ul class="list-disc pl-5 font-mono text-[11px] space-y-0.5">
+          <li v-for="(msg, i) in response.indexer_errors" :key="i" class="break-words">{{ msg }}</li>
+        </ul>
+      </div>
+
+      <!-- Filter & Sort Bar -->
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="px-2.5 py-1.5 text-xs font-mono border rounded-ui cursor-pointer transition-colors"
+            :class="
+              filterTab === 'all'
+                ? 'border-border-strong bg-obi text-fg font-semibold'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="filterTab = 'all'"
+          >
+            ALL ({{ allReleases.length }})
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1.5 text-xs font-mono border rounded-ui cursor-pointer transition-colors"
+            :class="
+              filterTab === 'accepted'
+                ? 'border-ok/40 bg-ok-soft text-ok font-semibold'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="filterTab = 'accepted'"
+          >
+            ACCEPTED ({{ acceptedCount }})
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1.5 text-xs font-mono border rounded-ui cursor-pointer transition-colors"
+            :class="
+              filterTab === 'rejected'
+                ? 'border-err/40 bg-err-soft text-err font-semibold'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="filterTab = 'rejected'"
+          >
+            REJECTED ({{ rejectedCount }})
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="relative flex-1 sm:flex-initial sm:w-52">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-subtle" />
+            <input
+              v-model="searchQuery"
+              type="search"
+              class="field pl-8 text-base sm:text-sm"
+              placeholder="Filter releases..."
+            />
+          </div>
+
+          <select v-model="protocolFilter" class="field w-auto text-base sm:text-sm" aria-label="Protocol filter">
+            <option value="all">All Protocols</option>
+            <option value="torrent">Torrent</option>
+            <option value="usenet">Usenet</option>
+          </select>
+
+          <select v-model="sortBy" class="field w-auto text-base sm:text-sm" aria-label="Sort releases">
+            <option value="score">Sort: CF Score</option>
+            <option value="quality">Sort: Quality</option>
+            <option value="size">Sort: Size</option>
+            <option value="seeders">Sort: Seeders</option>
+            <option value="age">Sort: Age</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Loading / Error / Empty -->
+      <div v-if="loading" class="py-12 flex flex-col items-center justify-center gap-2 text-muted">
+        <Loader2 class="h-6 w-6 animate-spin text-accent" />
+        <p class="text-xs font-mono">Querying enabled indexers and scoring releases…</p>
+      </div>
+
+      <p v-else-if="error" class="alert alert-err" role="alert">{{ error }}</p>
+
+      <div
+        v-else-if="filteredReleases.length === 0"
+        class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted"
+      >
+        No releases matched the current filters.
+      </div>
+
+      <!-- Release Ledger (Desktop Table + Mobile Cards) -->
+      <div v-else>
+        <!-- Desktop Table (md+) -->
+        <div class="hidden md:block border border-border rounded-ui overflow-hidden">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="border-b border-border bg-obi font-mono text-[10px] uppercase tracking-wider text-muted">
+                <th class="px-3 py-2">Source</th>
+                <th class="px-3 py-2">Age</th>
+                <th class="px-3 py-2">Release</th>
+                <th class="px-3 py-2 text-right">Size</th>
+                <th class="px-3 py-2 text-right">Peers</th>
+                <th class="px-3 py-2">Quality</th>
+                <th class="px-3 py-2 text-right">CF</th>
+                <th class="px-3 py-2 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border text-xs">
+              <tr
+                v-for="rel in filteredReleases"
+                :key="rel.guid"
+                class="align-top hover:bg-obi/50 transition-colors"
+                :class="!rel.accepted ? 'opacity-80' : ''"
+              >
+                <td class="px-3 py-2.5 whitespace-nowrap">
+                  <div class="font-mono text-[11px] font-medium text-fg">{{ rel.indexer_name }}</div>
+                  <div class="font-mono text-[10px] uppercase text-subtle">{{ rel.protocol }}</div>
+                </td>
+                <td class="px-3 py-2.5 font-mono tabular-nums text-muted whitespace-nowrap">
+                  {{ formatAge(rel.age_hours) }}
+                </td>
+                <td class="px-3 py-2.5 min-w-0 max-w-md space-y-1.5">
+                  <div class="flex items-start gap-1.5 min-w-0">
+                    <span class="font-mono text-xs text-fg break-all leading-snug">
+                      {{ rel.title }}
+                    </span>
+                    <a
+                      v-if="rel.info_url"
+                      :href="rel.info_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="shrink-0 text-subtle hover:text-fg mt-0.5"
+                      title="Open release page"
+                    >
+                      <ExternalLink class="h-3 w-3" />
+                    </a>
+                  </div>
+
+                  <!-- Badges & Matched Custom Formats -->
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span
+                      v-if="rel.is_freeleech"
+                      class="px-1.5 py-0.5 font-mono text-[10px] bg-ok-soft text-ok border border-ok/30 rounded-chip"
+                    >
+                      FL
+                    </span>
+                    <span
+                      v-if="rel.is_season_pack"
+                      class="px-1.5 py-0.5 font-mono text-[10px] bg-obi text-fg border border-border rounded-chip"
+                    >
+                      SEASON PACK
+                    </span>
+                    <span
+                      v-if="rel.is_upgrade"
+                      class="px-1.5 py-0.5 font-mono text-[10px] bg-warn-soft text-warn border border-warn/30 rounded-chip"
+                    >
+                      UPGRADE
+                    </span>
+                    <span
+                      v-for="mf in rel.matched_formats"
+                      :key="`${rel.guid}-${mf.name}`"
+                      class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-chip text-fg rounded-chip tabular-nums"
+                    >
+                      {{ mf.name }} ({{ formatCf(mf.score) }})
+                    </span>
+                  </div>
+
+                  <!-- Rejection Reasons -->
+                  <div
+                    v-if="rel.rejection_reasons.length > 0"
+                    class="flex flex-wrap items-center gap-1 text-[11px] text-err"
+                  >
+                    <ShieldAlert class="h-3 w-3 shrink-0" />
+                    <span>{{ rel.rejection_reasons.join(' · ') }}</span>
+                  </div>
+                </td>
+                <td class="px-3 py-2.5 text-right font-mono tabular-nums text-muted whitespace-nowrap">
+                  {{ formatBytes(rel.size_bytes) }}
+                </td>
+                <td class="px-3 py-2.5 text-right font-mono tabular-nums text-muted whitespace-nowrap">
+                  <template v-if="rel.protocol === 'torrent'">
+                    {{ rel.seeders ?? '—' }} / {{ rel.peers ?? '—' }}
+                  </template>
+                  <template v-else>—</template>
+                </td>
+                <td class="px-3 py-2.5 font-mono text-[11px] text-fg whitespace-nowrap">
+                  {{ rel.quality }}
+                </td>
+                <td
+                  class="px-3 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap"
+                  :class="
+                    rel.custom_format_score > 0
+                      ? 'text-ok'
+                      : rel.custom_format_score < 0
+                        ? 'text-err'
+                        : 'text-muted'
+                  "
+                >
+                  {{ formatCf(rel.custom_format_score) }}
+                </td>
+                <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                  <div v-if="grabStatus[rel.guid]" class="inline-flex items-center gap-1 font-mono text-[11px]">
+                    <Check v-if="grabStatus[rel.guid].outcome === 'grabbed'" class="h-3.5 w-3.5 text-ok" />
+                    <Clock v-else-if="grabStatus[rel.guid].outcome === 'delayed'" class="h-3.5 w-3.5 text-warn" />
+                    <AlertTriangle v-else class="h-3.5 w-3.5 text-err" />
+                    <span
+                      :class="
+                        grabStatus[rel.guid].outcome === 'grabbed'
+                          ? 'text-ok'
+                          : grabStatus[rel.guid].outcome === 'delayed'
+                            ? 'text-warn'
+                            : 'text-err'
+                      "
+                    >
+                      {{ grabStatus[rel.guid].message }}
+                    </span>
+                  </div>
+                  <button
+                    v-else
+                    type="button"
+                    class="btn btn-sm"
+                    :class="rel.accepted ? 'btn-primary' : ''"
+                    :disabled="Boolean(grabbingGuid)"
+                    @click="handleGrab(rel, !rel.accepted)"
+                  >
+                    <Loader2 v-if="grabbingGuid === rel.guid" class="h-3.5 w-3.5 animate-spin" />
+                    <Download v-else class="h-3.5 w-3.5" />
+                    <span>{{ rel.accepted ? 'Grab' : 'Override' }}</span>
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Mobile Cards (< md) -->
+        <div class="md:hidden space-y-2.5">
+          <div
+            v-for="rel in filteredReleases"
+            :key="rel.guid"
+            class="border border-border bg-bg rounded-ui p-3 space-y-2 min-w-0"
+          >
+            <div class="font-mono text-xs text-fg break-all leading-snug">
+              {{ rel.title }}
+            </div>
+
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted tabular-nums">
+              <span>{{ rel.indexer_name }} ({{ rel.protocol }})</span>
+              <span>{{ rel.quality }}</span>
+              <span>{{ formatBytes(rel.size_bytes) }}</span>
+              <span>CF {{ formatCf(rel.custom_format_score) }}</span>
+              <span>{{ formatAge(rel.age_hours) }}</span>
+            </div>
+
+            <div v-if="rel.rejection_reasons.length" class="text-[11px] text-err">
+              {{ rel.rejection_reasons.join(' · ') }}
+            </div>
+
+            <div class="flex items-center justify-end pt-1">
+              <span
+                v-if="grabStatus[rel.guid]"
+                class="font-mono text-xs"
+                :class="grabStatus[rel.guid].outcome === 'error' ? 'text-err' : 'text-ok'"
+              >
+                {{ grabStatus[rel.guid].message }}
+              </span>
+              <button
+                v-else
+                type="button"
+                class="btn btn-sm"
+                :class="rel.accepted ? 'btn-primary' : ''"
+                :disabled="Boolean(grabbingGuid)"
+                @click="handleGrab(rel, !rel.accepted)"
+              >
+                <Loader2 v-if="grabbingGuid === rel.guid" class="h-3.5 w-3.5 animate-spin" />
+                <Download v-else class="h-3.5 w-3.5" />
+                <span>{{ rel.accepted ? 'Grab' : 'Override' }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </ArchitecturalModal>
+</template>
