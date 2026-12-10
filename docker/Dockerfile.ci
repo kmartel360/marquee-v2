@@ -1,0 +1,72 @@
+# syntax=docker/dockerfile:1.7
+
+# -----------------------------------------------------------------------------
+# Custom Ubuntu 26.04 CI Builder Image for Marquee v2 (GitHub Actions & Forgejo)
+# Preinstalls: Node.js 24, Rust stable + clippy + rustfmt, cargo-deny,
+#              cargo-nextest, trivy, lld, cmake, build-essential, psql client.
+# -----------------------------------------------------------------------------
+FROM node:24-slim AS node-dist
+
+FROM ubuntu:26.04
+
+LABEL org.opencontainers.image.title="Marquee v2 CI Runner Image" \
+      org.opencontainers.image.description="Pre-baked Ubuntu 26.04 CI environment for Marquee v2 (Rust, Node 24, cargo-deny, cargo-nextest, Trivy)" \
+      org.opencontainers.image.source="https://github.com/kmartel360/marquee-v2" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    CARGO_TERM_COLOR=always \
+    CARGO_INCREMENTAL=0 \
+    CARGO_NET_RETRY=10 \
+    PATH="/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+
+# 1. Base OS packages, C/C++ toolchain, lld, cmake, git, psql client
+RUN apt-get update \
+    && apt-get dist-upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        lld \
+        pkg-config \
+        postgresql-client \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Node.js 24 LTS (copied from official glibc node:24-slim image)
+COPY --from=node-dist /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-dist /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+# 3. Rust stable toolchain + clippy + rustfmt
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y \
+        --default-toolchain stable \
+        --profile minimal \
+        --component clippy,rustfmt \
+    && chmod -R a+rX "$RUSTUP_HOME" "$CARGO_HOME"
+
+# 4. Prebuilt CI tools: cargo-binstall -> cargo-deny & cargo-nextest
+RUN curl -L --proto '=https' --tlsv1.2 -sSf \
+        https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash \
+    && cargo binstall --no-confirm cargo-deny cargo-nextest \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git \
+    && chmod -R a+rX "$CARGO_HOME"
+
+# 5. Trivy CLI for fast filesystem vulnerability & secret scanning
+RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+        | sh -s -- -b /usr/local/bin
+
+# Smoke-check all preinstalled tools during image build
+RUN node --version \
+    && npm --version \
+    && rustc --version \
+    && cargo --version \
+    && cargo clippy --version \
+    && cargo deny --version \
+    && cargo nextest --version \
+    && trivy --version
