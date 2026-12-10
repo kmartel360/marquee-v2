@@ -5,10 +5,10 @@
  */
 (function () {
   var STORAGE_KEY = 'marquee.appearance.v2';
-  var PRESETS = ['indigo', 'cobalt', 'gallery', 'brass', 'teal'];
+  var PRESETS = ['ink', 'indigo', 'cobalt', 'gallery', 'brass', 'teal'];
   var MODES = ['dark', 'light', 'system'];
   var RADII = ['sharp', 'subtle', 'soft'];
-  var preset = 'teal';
+  var preset = 'ink';
   var colorMode = 'dark';
   var radius = 'sharp';
 

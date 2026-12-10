@@ -23,21 +23,21 @@ describe('Modernist Obi Theme Engine', () => {
     window.localStorage.clear();
   });
 
-  it('defaults to teal dark sharp and applies DOM attributes', () => {
+  it('defaults to ink dark sharp and applies DOM attributes', () => {
     const store = useAppearanceStore();
-    expect(store.preset).toBe('teal');
+    expect(store.preset).toBe('ink');
     expect(store.colorMode).toBe('dark');
     expect(store.resolvedMode).toBe('dark');
     expect(store.radius).toBe('sharp');
 
-    expect(document.documentElement.getAttribute('data-preset')).toBe('teal');
+    expect(document.documentElement.getAttribute('data-preset')).toBe('ink');
     expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
     expect(document.documentElement.getAttribute('data-radius')).toBe('sharp');
   });
 
-  it('applies all 5 presets in both dark and light modes', async () => {
+  it('applies all 6 presets in both dark and light modes', async () => {
     const store = useAppearanceStore();
-    const ids: ThemePresetId[] = ['indigo', 'cobalt', 'gallery', 'brass', 'teal'];
+    const ids: ThemePresetId[] = ['ink', 'indigo', 'cobalt', 'gallery', 'brass', 'teal'];
     expect(THEME_PRESETS.map((p) => p.id)).toEqual(ids);
 
     for (const id of ids) {
@@ -78,6 +78,6 @@ describe('Modernist Obi Theme Engine', () => {
     expect(store.preset).toBe(DEFAULT_APPEARANCE.preset);
     expect(store.colorMode).toBe(DEFAULT_APPEARANCE.colorMode);
     expect(store.radius).toBe(DEFAULT_APPEARANCE.radius);
-    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_STORAGE_KEY) || '{}').preset).toBe('teal');
+    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_STORAGE_KEY) || '{}').preset).toBe('ink');
   });
 });

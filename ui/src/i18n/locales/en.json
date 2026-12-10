@@ -179,6 +179,10 @@
       "description": "All five Modernist Obi palettes preserve 1px hairline separation, unobstructed artwork, and semantic lifecycle contrast across Dark & Light modes.",
       "active": "Active",
       "items": {
+        "ink": {
+          "name": "Ink Navy",
+          "desc": "Calm architectural ledger navy with crisp slate surfaces and neutral-first contrast."
+        },
         "indigo": {
           "name": "Indigo + Vermilion",
           "desc": "Deep midnight-indigo rail & Obi bands paired with warm stone/charcoal ground and sharp vermilion accent."

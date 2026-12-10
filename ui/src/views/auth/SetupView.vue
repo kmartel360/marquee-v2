@@ -6,6 +6,8 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Eye,
+  EyeOff,
   FlaskConical,
   Loader2,
   Plus,
@@ -55,8 +57,17 @@ const username = ref('');
 const email = ref('');
 const password = ref('');
 const confirmPassword = ref('');
+const showPassword = ref(false);
+const showConfirmPassword = ref(false);
 const adminError = ref('');
 const creatingAdmin = ref(false);
+
+const passwordMismatch = computed(
+  () => confirmPassword.value.length > 0 && password.value !== confirmPassword.value,
+);
+const passwordMatched = computed(
+  () => confirmPassword.value.length > 0 && password.value === confirmPassword.value,
+);
 
 // Post-auth wizard state
 const currentStep = ref<WizardStep>('metadata');
@@ -326,17 +337,53 @@ onMounted(() => {
         </label>
         <label class="flex flex-col gap-1.5">
           <span class="micro-label block">Password</span>
-          <input v-model="password" type="password" autocomplete="new-password" required class="field text-base sm:text-sm" />
+          <div class="relative">
+            <input
+              v-model="password"
+              :type="showPassword ? 'text' : 'password'"
+              autocomplete="new-password"
+              required
+              class="field pr-10 text-base sm:text-sm"
+            />
+            <button
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted hover:text-fg cursor-pointer"
+              :aria-label="showPassword ? 'Hide password' : 'Show password'"
+              @click="showPassword = !showPassword"
+            >
+              <EyeOff v-if="showPassword" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
         </label>
         <label class="flex flex-col gap-1.5">
           <span class="micro-label block">Confirm Password</span>
-          <input
-            v-model="confirmPassword"
-            type="password"
-            autocomplete="new-password"
-            required
-            class="field text-base sm:text-sm"
-          />
+          <div class="relative">
+            <input
+              v-model="confirmPassword"
+              :type="showConfirmPassword ? 'text' : 'password'"
+              autocomplete="new-password"
+              required
+              class="field pr-10 text-base sm:text-sm"
+              :class="passwordMismatch ? 'border-err focus:border-err' : ''"
+            />
+            <button
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted hover:text-fg cursor-pointer"
+              :aria-label="showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'"
+              @click="showConfirmPassword = !showConfirmPassword"
+            >
+              <EyeOff v-if="showConfirmPassword" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
+          <p v-if="passwordMismatch" class="text-xs text-err font-mono" role="alert">
+            Passwords do not match.
+          </p>
+          <p v-else-if="passwordMatched" class="text-xs text-ok font-mono flex items-center gap-1">
+            <Check class="h-3.5 w-3.5" />
+            <span>Passwords match</span>
+          </p>
         </label>
 
         <div class="flex items-center justify-between pt-2">
@@ -344,7 +391,11 @@ onMounted(() => {
             <ArrowLeft class="h-3.5 w-3.5" />
             <span>Back</span>
           </button>
-          <button type="submit" class="btn btn-primary" :disabled="creatingAdmin">
+          <button
+            type="submit"
+            class="btn btn-primary"
+            :disabled="creatingAdmin || passwordMismatch"
+          >
             <Loader2 v-if="creatingAdmin" class="h-3.5 w-3.5 animate-spin" />
             <span>Create Admin &amp; Continue</span>
           </button>

@@ -1,4 +1,4 @@
-export type ThemePresetId = 'indigo' | 'cobalt' | 'gallery' | 'brass' | 'teal';
+export type ThemePresetId = 'ink' | 'indigo' | 'cobalt' | 'gallery' | 'brass' | 'teal';
 export type ColorMode = 'dark' | 'light' | 'system';
 export type ResolvedColorMode = 'dark' | 'light';
 export type CornerRadius = 'sharp' | 'subtle' | 'soft';
@@ -38,13 +38,35 @@ export interface CornerRadiusDefinition {
 export const APPEARANCE_STORAGE_KEY = 'marquee.appearance.v2';
 
 export const DEFAULT_APPEARANCE: AppearancePreferences = {
-  preset: 'teal',
+  preset: 'ink',
   colorMode: 'dark',
   radius: 'sharp',
   locale: 'auto',
 };
 
 export const THEME_PRESETS: ThemePresetDefinition[] = [
+  {
+    id: 'ink',
+    isDefault: true,
+    nameKey: 'appearance.presets.items.ink.name',
+    descKey: 'appearance.presets.items.ink.desc',
+    dark: {
+      bg: '#111720',
+      rail: '#1B2430',
+      card: '#171F2B',
+      obi: '#1F2937',
+      accent: '#6D8099',
+      border: '#2C3747',
+    },
+    light: {
+      bg: '#F6F7F9',
+      rail: '#1B2430',
+      card: '#FFFFFF',
+      obi: '#FAFBFC',
+      accent: '#1B2430',
+      border: '#D8DEE6',
+    },
+  },
   {
     id: 'indigo',
     nameKey: 'appearance.presets.items.indigo.name',
@@ -131,7 +153,6 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
   },
   {
     id: 'teal',
-    isDefault: true,
     nameKey: 'appearance.presets.items.teal.name',
     descKey: 'appearance.presets.items.teal.desc',
     dark: {
