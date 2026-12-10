@@ -205,8 +205,13 @@ impl MediaManagementConfig {
 
 fn normalize_octal(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim();
-    if (3..=4).contains(&trimmed.len()) && trimmed.chars().all(|c| matches!(c, '0'..='7')) {
-        trimmed.to_string()
+    if (3..=4).contains(&trimmed.len())
+        && trimmed.chars().all(|c| matches!(c, '0'..='7'))
+        && let Ok(mode) = u32::from_str_radix(trimmed, 8)
+        && mode <= 0o777
+        && (mode & 0o700) != 0
+    {
+        format!("{mode:03o}")
     } else {
         fallback.to_string()
     }

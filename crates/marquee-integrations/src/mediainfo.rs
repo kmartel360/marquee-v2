@@ -54,6 +54,18 @@ impl MediaInfoProber {
         Self { semaphore }
     }
 
+    /// Check whether `ffprobe` binary is reachable on PATH.
+    pub async fn is_available(&self) -> bool {
+        Command::new("ffprobe")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    }
+
     /// Run `ffprobe` on a media file and extract real technical metadata.
     /// Restricts protocols strictly to `file` (no network SSRF via crafted playlists/atoms),
     /// detaches stdin/stderr, and caps stdout at 8 MiB.

@@ -1101,3 +1101,305 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
     assert!(!old_bin_sub.exists()); // empty subdir pruned
     assert!(fresh_file.exists());
 }
+
+#[tokio::test]
+async fn phase_3h_fs_scanner_importer_hardening() {
+    use marquee_core::media_fs::{
+        atomic_transfer_file, hash_dedup_key, move_to_recycle_bin_as, TransferMode,
+    };
+
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, tv_prof) = create_movie_and_tv_profiles(&rt).await;
+
+    // 1. Octal hardening against SUID / zero owner bits
+    let mut cfg = MediaManagementConfig::preset_trash();
+    cfg.chmod_folder = "4755".to_string();
+    cfg.chmod_file = "0000".to_string();
+    cfg.normalize();
+    assert_eq!(cfg.chmod_folder, "755");
+    assert_eq!(cfg.chmod_file, "644");
+
+    // 2. Relative / root recycle_bin_path rejected
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.recycle_bin_path = Some("relative/bin".to_string());
+    assert!(matches!(
+        rt.importer.update_media_management_config(bad_cfg).await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // 3. ensure_within_root rejects dangling symlinks & in-root symlinks (Unix)
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    let recycle = dir.path().join("recycle");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&recycle).unwrap();
+
+    #[cfg(unix)]
+    {
+        let dangling_link = root.join("dangling_link");
+        std::os::unix::fs::symlink(outside.join("nonexistent.mkv"), &dangling_link).unwrap();
+        assert!(ensure_within_root(&root, &dangling_link.join("child.mkv")).is_err());
+
+        let inner_target = root.join("real.mkv");
+        std::fs::write(&inner_target, b"data").unwrap();
+        let inner_link = root.join("alias.mkv");
+        std::os::unix::fs::symlink(&inner_target, &inner_link).unwrap();
+        assert!(ensure_within_root(&root, &inner_link).is_err());
+    }
+
+    // 4. atomic_transfer_file non-canonical spelling returns AlreadyInPlace; recycle updates mtime
+    let sample = root.join("same.mkv");
+    std::fs::write(&sample, b"video").unwrap();
+    let alt_spelling = root.join(".").join("same.mkv");
+    let outcome = atomic_transfer_file(&alt_spelling, &sample, TransferMode::Move, None).unwrap();
+    assert_eq!(outcome, TransferOutcome::AlreadyInPlace);
+    assert!(sample.exists());
+
+    // Old file recycled gets refreshed recent mtime
+    let stale_file = root.join("old_movie.mkv");
+    std::fs::write(&stale_file, b"old").unwrap();
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&stale_file) {
+        let _ = f.set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400));
+    }
+    let recycled = move_to_recycle_bin_as(&stale_file, &stale_file, &root, &recycle).unwrap();
+    let rec_age = SystemTime::now()
+        .duration_since(std::fs::metadata(&recycled).unwrap().modified().unwrap())
+        .unwrap_or_default();
+    assert!(rec_age < Duration::from_secs(60));
+
+    // 5. Outbox dedup key hashing stays well below VARCHAR(255) for deep paths
+    let deep_path = "/media/".to_string() + &"nested_dir/".repeat(40);
+    let key = hash_dedup_key("refresh", &deep_path);
+    assert!(key.len() < 80);
+
+    // 6. In-place re-import with replace_existing = true is NOT reported as an upgrade
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Mov 3H".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let mov_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "InPlaceCheck".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "554433".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let mov_target_dir = root.join("InPlaceCheck (2024)");
+    std::fs::create_dir_all(&mov_target_dir).unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov_item.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "InPlaceCheck (2024)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let existing_mov = mov_target_dir.join("InPlaceCheck (2024).mkv");
+    std::fs::write(&existing_mov, b"moviebytes").unwrap();
+
+    let mut prod_cfg = MediaManagementConfig::preset_trash();
+    prod_cfg.use_ffprobe = false;
+    prod_cfg.rename_movies = false;
+    rt.importer.update_media_management_config(prod_cfg).await.unwrap();
+
+    rt.scanner
+        .scan_target(vt.summary.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    let reimport = rt
+        .importer
+        .import_file(ImportFileRequest {
+            version_target_id: vt.summary.id,
+            source_path: existing_mov.clone(),
+            source_title: None,
+            episode_ids: vec![],
+            mode: ImportMode::Auto,
+            replace_existing: true,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+            tracked_download_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reimport.transfer_outcome, TransferOutcome::AlreadyInPlace);
+    assert!(!reimport.is_upgrade);
+
+    // 7. Empty root mountpoint guard: if root is completely empty, rescan does NOT prune existing DB file
+    std::fs::remove_dir_all(&mov_target_dir).unwrap();
+    let _ = std::fs::remove_file(&sample);
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(root.join("dangling_link"));
+        let _ = std::fs::remove_file(root.join("alias.mkv"));
+        let _ = std::fs::remove_file(root.join("real.mkv"));
+    }
+    let after_empty_root = rt
+        .scanner
+        .scan_target(vt.summary.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(after_empty_root.files_pruned, 0);
+    assert_eq!(rt.targets.get_target(vt.summary.id).await.unwrap().summary.file_count, 1);
+
+    // 8. Scene offset should NOT double-match two episodes for a single file + manual episode preserve
+    let tv_root = dir.path().join("tv_3h");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV 3H".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            series_type: SeriesType::Standard,
+            title: "Scene Offset Show".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(24),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "991234".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: None,
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(24),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: Some(1),
+                        scene_episode_number: Some(1),
+                        scene_absolute_number: None,
+                        title: Some("Ep 2 with Scene Ep 1".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(24),
+                    },
+                ],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+    let show_dir = tv_root.join("Scene Offset Show (2024)/Season 01");
+    std::fs::create_dir_all(&show_dir).unwrap();
+    std::fs::write(show_dir.join("Scene.Offset.Show.S01E01.1080p.WEB-DL.mkv"), b"ep1").unwrap();
+    let show_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Scene Offset Show (2024)".to_string(),
+            quality_profile_id: Some(tv_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_target(show_vt.summary.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    let detail = rt.targets.get_target(show_vt.summary.id).await.unwrap();
+    assert_eq!(detail.files.len(), 1);
+    assert_eq!(detail.files[0].episode_ids.len(), 1);
+    assert_eq!(detail.summary.available_episode_count, 1);
+}

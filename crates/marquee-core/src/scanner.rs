@@ -17,7 +17,8 @@ use marquee_domain::parser::{
 use marquee_domain::{
     EpisodeId, LibraryId, MediaFileId, MediaItemId, QualityProfileId, RootFolderId, VersionTargetId,
 };
-use marquee_integrations::mediainfo::MediaInfoProber;
+use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,13 +35,19 @@ use crate::media_fs::{
     load_media_management_config, normalize_rel_path, resolve_target_dir,
 };
 use crate::quality::QualityService;
-use crate::targets::{TargetService, UpsertMediaFileInput};
+use crate::targets::TargetService;
 
 pub const JOB_LIBRARY_SCAN: &str = "library_scan";
 pub const JOB_LIBRARY_RESCAN: &str = "library_rescan";
 
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_UNMATCHED_FILES: usize = 10_000;
+const PROBE_FAILED_SENTINEL: &str = r#"{"probe_failed":true}"#;
+const SCAN_DB_BATCH_CHUNK: usize = 250;
+
+fn is_probe_failed_sentinel(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| s.trim() == PROBE_FAILED_SENTINEL || s.contains("\"probe_failed\":true"))
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ScanOptions {
@@ -222,15 +229,33 @@ impl ScannerService {
         };
 
         let root_path = PathBuf::from(&root_folder.path);
-        let target_dir = resolve_target_dir(&root_path, &target.folder_path)?;
+        let root_path_chk = root_path.clone();
+        let target_folder_rel = target.folder_path.clone();
+        let (target_dir, root_is_empty, target_exists) = tokio::task::spawn_blocking(move || {
+            let root_exists = root_path_chk.exists() && root_path_chk.is_dir();
+            let root_is_empty = if root_exists {
+                std::fs::read_dir(&root_path_chk)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(true)
+            } else {
+                true
+            };
+            let target_dir = resolve_target_dir(&root_path_chk, &target_folder_rel)?;
+            let target_exists = target_dir.exists();
+            Ok::<_, CoreError>((target_dir, root_is_empty, target_exists))
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Scan dir resolution panicked: {e}")))??;
+
+        let can_prune = opts.prune_missing && !(root_is_empty && !existing_files.is_empty());
 
         let mut existing_by_path: HashMap<String, &media_files::Model> = existing_files
             .iter()
             .map(|f| (f.relative_path.clone(), f))
             .collect();
 
-        if !target_dir.exists() {
-            if opts.prune_missing && !existing_files.is_empty() {
+        if !target_exists {
+            if can_prune && !existing_files.is_empty() {
                 let mut unmonitor_ep_ids = BTreeSet::new();
                 for existing in &existing_files {
                     if let Some(ep_ids) = file_ep_map.get(&existing.id) {
@@ -255,6 +280,12 @@ impl ScannerService {
             return Ok(report);
         }
 
+        let ffprobe_ok = if cfg.use_ffprobe {
+            self.prober.is_available().await
+        } else {
+            false
+        };
+
         let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
         let discovered = discover_video_files_in_dir(
             root_path.clone(),
@@ -265,6 +296,19 @@ impl ScannerService {
 
         report.files_scanned = discovered.len();
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
+        let valid_ep_set: HashSet<i64> = item_episodes.iter().map(|e| e.id).collect();
+
+        struct PendingScanFile {
+            relative_path: String,
+            size_bytes: i64,
+            part_number: Option<i32>,
+            meta: crate::media_fs::ExtractedFileMetadata,
+            source_name: String,
+            media_info_json: Option<String>,
+            episode_ids: Vec<i64>,
+            target_edition: Option<String>,
+        }
+        let mut pending_upserts: Vec<PendingScanFile> = Vec::new();
 
         for file in discovered {
             if cancel.is_cancelled() {
@@ -273,15 +317,18 @@ impl ScannerService {
             seen_paths.insert(file.relative_path.clone());
 
             let existing_opt = existing_by_path.remove(&file.relative_path);
-            let existing_ep_ids = existing_opt
+            let existing_ep_ids: Vec<EpisodeId> = existing_opt
                 .and_then(|e| file_ep_map.get(&e.id))
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|eid| valid_ep_set.contains(&eid.as_i64()))
+                .collect();
 
             let unchanged = existing_opt.is_some_and(|e| {
                 e.size_bytes == file.size_bytes
                     && !opts.force_reprobe
-                    && (!cfg.use_ffprobe || e.media_info_json.is_some())
+                    && (!cfg.use_ffprobe || !ffprobe_ok || e.media_info_json.is_some())
                     && (media_item.media_type == "movie" || !existing_ep_ids.is_empty())
             });
             if unchanged {
@@ -294,30 +341,55 @@ impl ScannerService {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&file.file_name);
 
-            let parsed_for_matching = parse_release_name(source_name);
-            let matched_episode_ids = if media_item.media_type != "movie" {
-                let ep_ids = match_episodes_for_file(
-                    &media_item.media_type,
-                    &parsed_for_matching,
-                    &file.file_name,
-                    file.parent_dir_name.as_deref(),
-                    &item_episodes,
-                );
-                if ep_ids.is_empty() {
-                    report.unmapped_video_files.push(file.relative_path);
-                    continue;
+            let matched_episode_ids: Vec<i64> = if media_item.media_type != "movie" {
+                if !existing_ep_ids.is_empty() {
+                    existing_ep_ids.iter().map(|e| e.as_i64()).collect()
+                } else {
+                    let parsed_for_matching = parse_release_name(source_name);
+                    let mut ep_ids = match_episodes_for_file(
+                        &media_item.media_type,
+                        &parsed_for_matching,
+                        &file.file_name,
+                        file.parent_dir_name.as_deref(),
+                        &item_episodes,
+                    );
+                    if ep_ids.is_empty() && source_name != file.file_name {
+                        let fallback_parsed = parse_release_name(&file.file_name);
+                        ep_ids = match_episodes_for_file(
+                            &media_item.media_type,
+                            &fallback_parsed,
+                            &file.file_name,
+                            file.parent_dir_name.as_deref(),
+                            &item_episodes,
+                        );
+                    }
+                    if ep_ids.is_empty() {
+                        report.unmapped_video_files.push(file.relative_path);
+                        continue;
+                    }
+                    ep_ids.into_iter().map(|e| e.as_i64()).collect()
                 }
-                ep_ids
             } else {
                 Vec::new()
             };
 
-            let probed = if cfg.use_ffprobe {
+            let probed = if cfg.use_ffprobe && ffprobe_ok {
                 let p = self.prober.probe_file(&file.abs_path).await;
                 if p.is_some() {
                     report.files_probed += 1;
                 }
                 p
+            } else {
+                None
+            };
+
+            let existing_real_json = existing_opt
+                .and_then(|e| e.media_info_json.clone())
+                .filter(|s| !is_probe_failed_sentinel(Some(s)));
+            let preserved_probed = if probed.is_none() {
+                existing_real_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ProbedMediaInfo>(s).ok())
             } else {
                 None
             };
@@ -328,65 +400,275 @@ impl ScannerService {
                 file.size_bytes,
                 media_item.runtime_mins,
                 media_item.original_language.as_deref(),
-                probed.as_ref(),
+                probed.as_ref().or(preserved_probed.as_ref()),
                 profile.as_ref(),
                 Some(ruleset.as_ref()),
             );
 
-            self.targets
-                .upsert_media_file(UpsertMediaFileInput {
-                    version_target_id: target_id,
-                    relative_path: file.relative_path,
-                    size_bytes: file.size_bytes,
-                    part_number: existing_opt.and_then(|e| e.part_number),
-                    resolution: meta.resolution,
-                    video_codec: meta.video_codec,
-                    hdr_format: meta.hdr_format,
-                    audio_codec: meta.audio_codec,
-                    audio_channels: meta.audio_channels,
-                    audio_languages: meta.audio_languages_csv,
-                    subtitle_languages: meta.subtitle_languages_csv,
-                    release_group: meta.release_group,
-                    quality_source: meta.quality_source,
-                    quality_tier: meta.quality_tier,
-                    custom_format_score: meta.custom_format_score,
-                    edition: meta.edition.or_else(|| target.edition.clone()),
-                    original_filename: Some(source_name.to_string()),
-                    media_info_json: meta.media_info_json,
-                    episode_ids: matched_episode_ids,
-                })
-                .await?;
+            let final_media_info_json = if probed.is_some() {
+                meta.media_info_json.clone()
+            } else if let Some(prev) = existing_real_json {
+                Some(prev)
+            } else if cfg.use_ffprobe {
+                Some(PROBE_FAILED_SENTINEL.to_string())
+            } else {
+                existing_opt.and_then(|e| e.media_info_json.clone())
+            };
 
             if existing_opt.is_some() {
                 report.files_updated += 1;
             } else {
                 report.files_added += 1;
             }
+
+            pending_upserts.push(PendingScanFile {
+                relative_path: file.relative_path,
+                size_bytes: file.size_bytes,
+                part_number: existing_opt.and_then(|e| e.part_number),
+                meta,
+                source_name: source_name.to_string(),
+                media_info_json: final_media_info_json,
+                episode_ids: matched_episode_ids,
+                target_edition: target.edition.clone(),
+            });
         }
 
-        if opts.prune_missing {
-            let mut pruned_ep_ids = BTreeSet::new();
+        let mut pruned_ids: Vec<i64> = Vec::new();
+        let mut pruned_ep_ids: BTreeSet<i64> = BTreeSet::new();
+        if can_prune {
             for existing in &existing_files {
                 if !seen_paths.contains(&existing.relative_path) {
                     if let Some(ep_ids) = file_ep_map.get(&existing.id) {
                         pruned_ep_ids.extend(ep_ids.iter().map(|e| e.as_i64()));
                     }
-                    self.targets
-                        .remove_media_file(MediaFileId::new(existing.id))
-                        .await?;
+                    pruned_ids.push(existing.id);
                     report.files_pruned += 1;
                 }
             }
-            if cfg.unmonitor_deleted_media && report.files_pruned > 0 {
-                self.apply_unmonitor_deleted(
-                    target_id,
-                    &media_item.media_type,
-                    pruned_ep_ids,
-                    profile.as_ref(),
-                    ruleset.as_ref(),
-                )
+        }
+
+        if !pending_upserts.is_empty() || !pruned_ids.is_empty() {
+            let now = Utc::now().fixed_offset();
+            let media_item_type = media_item.media_type.clone();
+            let unmonitor_deleted = cfg.unmonitor_deleted_media;
+            let profile_tx = profile.clone();
+            let ruleset_tx = Arc::clone(&ruleset);
+
+            self.db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let Some(target_row) =
+                            version_targets::Entity::find_by_id(target_id.as_i64())
+                                .one(tx)
+                                .await?
+                        else {
+                            return Err(CoreError::NotFound(format!(
+                                "Version target {} not found",
+                                target_id.as_i64()
+                            )));
+                        };
+
+                        if !pending_upserts.is_empty() {
+                            let ep_by_rel: HashMap<String, Vec<i64>> = pending_upserts
+                                .iter()
+                                .map(|p| (p.relative_path.clone(), p.episode_ids.clone()))
+                                .collect();
+                            let models: Vec<media_files::ActiveModel> = pending_upserts
+                                .into_iter()
+                                .map(|p| media_files::ActiveModel {
+                                    version_target_id: Set(target_row.id),
+                                    relative_path: Set(p.relative_path),
+                                    size_bytes: Set(p.size_bytes),
+                                    part_number: Set(p.part_number),
+                                    resolution: Set(clean_opt_len_str(p.meta.resolution, 32)),
+                                    video_codec: Set(clean_opt_len_str(p.meta.video_codec, 32)),
+                                    hdr_format: Set(clean_opt_len_str(p.meta.hdr_format, 32)),
+                                    audio_codec: Set(clean_opt_len_str(p.meta.audio_codec, 32)),
+                                    audio_channels: Set(clean_opt_len_str(
+                                        p.meta.audio_channels,
+                                        16,
+                                    )),
+                                    audio_languages: Set(clean_opt_len_str(
+                                        p.meta.audio_languages_csv,
+                                        255,
+                                    )),
+                                    subtitle_languages: Set(clean_opt_len_str(
+                                        p.meta.subtitle_languages_csv,
+                                        255,
+                                    )),
+                                    release_group: Set(clean_opt_len_str(
+                                        p.meta.release_group,
+                                        64,
+                                    )),
+                                    quality_source: Set(clean_opt_len_str(
+                                        p.meta.quality_source,
+                                        32,
+                                    )),
+                                    quality_tier: Set(clean_opt_len_str(p.meta.quality_tier, 64)),
+                                    custom_format_score: Set(p.meta.custom_format_score),
+                                    edition: Set(clean_opt_len_str(
+                                        p.meta.edition.or(p.target_edition),
+                                        128,
+                                    )),
+                                    original_filename: Set(clean_opt_len_str(
+                                        Some(p.source_name),
+                                        512,
+                                    )),
+                                    media_info_json: Set(p.media_info_json),
+                                    discovered_at: Set(now),
+                                    ..Default::default()
+                                })
+                                .collect();
+
+                            for chunk in models.chunks(SCAN_DB_BATCH_CHUNK) {
+                                match media_files::Entity::insert_many(chunk.to_vec())
+                                    .on_conflict(
+                                        OnConflict::columns([
+                                            media_files::Column::VersionTargetId,
+                                            media_files::Column::RelativePath,
+                                        ])
+                                        .update_columns([
+                                            media_files::Column::SizeBytes,
+                                            media_files::Column::PartNumber,
+                                            media_files::Column::Resolution,
+                                            media_files::Column::VideoCodec,
+                                            media_files::Column::HdrFormat,
+                                            media_files::Column::AudioCodec,
+                                            media_files::Column::AudioChannels,
+                                            media_files::Column::AudioLanguages,
+                                            media_files::Column::SubtitleLanguages,
+                                            media_files::Column::ReleaseGroup,
+                                            media_files::Column::QualitySource,
+                                            media_files::Column::QualityTier,
+                                            media_files::Column::CustomFormatScore,
+                                            media_files::Column::Edition,
+                                            media_files::Column::OriginalFilename,
+                                            media_files::Column::MediaInfoJson,
+                                        ])
+                                        .to_owned(),
+                                    )
+                                    .exec(tx)
+                                    .await
+                                {
+                                    Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
+
+                            let all_target_files = media_files::Entity::find()
+                                .filter(media_files::Column::VersionTargetId.eq(target_row.id))
+                                .all(tx)
+                                .await?;
+                            let touched_ids: Vec<i64> = all_target_files
+                                .iter()
+                                .filter(|f| ep_by_rel.contains_key(&f.relative_path))
+                                .map(|f| f.id)
+                                .collect();
+                            for chunk in touched_ids.chunks(SCAN_DB_BATCH_CHUNK) {
+                                media_file_episodes::Entity::delete_many()
+                                    .filter(
+                                        media_file_episodes::Column::MediaFileId
+                                            .is_in(chunk.to_vec()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                            }
+                            let mut join_models: Vec<media_file_episodes::ActiveModel> = Vec::new();
+                            for f in &all_target_files {
+                                if let Some(ep_ids) = ep_by_rel.get(&f.relative_path) {
+                                    for &eid in ep_ids {
+                                        join_models.push(media_file_episodes::ActiveModel {
+                                            media_file_id: Set(f.id),
+                                            episode_id: Set(eid),
+                                        });
+                                    }
+                                }
+                            }
+                            for chunk in join_models.chunks(SCAN_DB_BATCH_CHUNK) {
+                                media_file_episodes::Entity::insert_many(chunk.to_vec())
+                                    .exec(tx)
+                                    .await?;
+                            }
+                        }
+
+                        if !pruned_ids.is_empty() {
+                            for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
+                                media_files::Entity::delete_many()
+                                    .filter(media_files::Column::Id.is_in(chunk.to_vec()))
+                                    .exec(tx)
+                                    .await?;
+                            }
+                            if unmonitor_deleted {
+                                let remaining_files = media_files::Entity::find()
+                                    .filter(media_files::Column::VersionTargetId.eq(target_row.id))
+                                    .all(tx)
+                                    .await?;
+                                if media_item_type == "movie" {
+                                    if remaining_files.is_empty() && target_row.monitored {
+                                        let mut active: version_targets::ActiveModel =
+                                            target_row.clone().into();
+                                        active.monitored = Set(false);
+                                        active.updated_at = Set(now);
+                                        active.update(tx).await?;
+                                    }
+                                } else if !pruned_ep_ids.is_empty() {
+                                    let remaining_ids: Vec<i64> =
+                                        remaining_files.iter().map(|f| f.id).collect();
+                                    let still_covered: HashSet<i64> = if remaining_ids.is_empty() {
+                                        HashSet::new()
+                                    } else {
+                                        media_file_episodes::Entity::find()
+                                            .filter(
+                                                media_file_episodes::Column::MediaFileId
+                                                    .is_in(remaining_ids),
+                                            )
+                                            .all(tx)
+                                            .await?
+                                            .into_iter()
+                                            .map(|j| j.episode_id)
+                                            .collect()
+                                    };
+                                    let to_unmonitor: Vec<i64> = pruned_ep_ids
+                                        .into_iter()
+                                        .filter(|eid| !still_covered.contains(eid))
+                                        .collect();
+                                    for chunk in to_unmonitor.chunks(SCAN_DB_BATCH_CHUNK) {
+                                        version_target_episodes::Entity::update_many()
+                                            .col_expr(
+                                                version_target_episodes::Column::Monitored,
+                                                Expr::value(false),
+                                            )
+                                            .filter(
+                                                version_target_episodes::Column::VersionTargetId
+                                                    .eq(target_row.id),
+                                            )
+                                            .filter(
+                                                version_target_episodes::Column::EpisodeId
+                                                    .is_in(chunk.to_vec()),
+                                            )
+                                            .exec(tx)
+                                            .await?;
+                                    }
+                                }
+                            }
+                        }
+
+                        recompute_target_rollups(
+                            tx,
+                            target_id,
+                            profile_tx.as_ref(),
+                            Some(ruleset_tx.as_ref()),
+                        )
+                        .await?;
+                        Ok::<_, CoreError>(())
+                    })
+                })
                 .await?;
-            }
+
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: MediaItemId::new(media_item.id),
+                reason: "scan.target_updated".to_string(),
+            });
         }
 
         Ok(report)
@@ -435,35 +717,63 @@ impl ScannerService {
             warnings: Vec::new(),
         };
 
-        let mut owned_dirs: HashSet<PathBuf> = HashSet::new();
+        let target_dir_pairs: Vec<(String, String)> = targets
+            .iter()
+            .filter_map(|t| {
+                rf_map
+                    .get(&t.root_folder_id)
+                    .map(|r| (r.clone(), t.folder_path.clone()))
+            })
+            .collect();
+        let mut owned_dirs: HashSet<PathBuf> = tokio::task::spawn_blocking(move || {
+            let mut set = HashSet::new();
+            for (root_str, folder_str) in target_dir_pairs {
+                if let Ok(td) = resolve_target_dir(Path::new(&root_str), &folder_str) {
+                    if let Ok(canon) = std::fs::canonicalize(&td) {
+                        set.insert(canon);
+                    } else {
+                        set.insert(td);
+                    }
+                }
+            }
+            set
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Resolve target dirs panicked: {e}")))?;
+
+        let _ = &mut owned_dirs;
         for target in &targets {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
             }
-            if let Some(root_str) = rf_map.get(&target.root_folder_id)
-                && let Ok(td) = resolve_target_dir(Path::new(root_str), &target.folder_path)
-            {
-                if let Ok(canon) = std::fs::canonicalize(&td) {
-                    owned_dirs.insert(canon);
-                } else {
-                    owned_dirs.insert(td);
-                }
-            }
-            let target_report = self
+            match self
                 .scan_target(VersionTargetId::new(target.id), opts, cancel.clone())
-                .await?;
-            report.targets_scanned += 1;
-            report.files_scanned += target_report.files_scanned;
-            report.files_added += target_report.files_added;
-            report.files_updated += target_report.files_updated;
-            report.files_unchanged += target_report.files_unchanged;
-            report.files_probed += target_report.files_probed;
-            report.files_pruned += target_report.files_pruned;
-            for unmapped in target_report.unmapped_video_files {
-                report.warnings.push(format!(
-                    "Unmapped video file in target {}: {}",
-                    target_report.target_id, unmapped
-                ));
+                .await
+            {
+                Ok(target_report) => {
+                    report.targets_scanned += 1;
+                    report.files_scanned += target_report.files_scanned;
+                    report.files_added += target_report.files_added;
+                    report.files_updated += target_report.files_updated;
+                    report.files_unchanged += target_report.files_unchanged;
+                    report.files_probed += target_report.files_probed;
+                    report.files_pruned += target_report.files_pruned;
+                    for unmapped in target_report.unmapped_video_files {
+                        report.warnings.push(format!(
+                            "Unmapped video file in target {}: {}",
+                            target_report.target_id, unmapped
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err(err);
+                    }
+                    report.warnings.push(format!(
+                        "Target {} ('{}') scan failed: {err}",
+                        target.id, target.label
+                    ));
+                }
             }
         }
 
@@ -474,7 +784,13 @@ impl ScannerService {
                 return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
             }
             let rf_path = PathBuf::from(&rf.path);
-            if !rf_path.exists() || !rf_path.is_dir() {
+            let rf_check_path = rf_path.clone();
+            let rf_accessible = tokio::task::spawn_blocking(move || {
+                rf_check_path.exists() && rf_check_path.is_dir()
+            })
+            .await
+            .unwrap_or(false);
+            if !rf_accessible {
                 report.warnings.push(format!(
                     "Root folder '{}' does not exist or is not a directory",
                     rf.path
@@ -935,16 +1251,23 @@ fn match_episodes_for_file(
 
     let mut matched_ids = BTreeSet::new();
 
-    // 1. Standard (season, episode) or scene (scene_season, scene_episode) matching.
+    // 1. Standard (season, episode) first; fall back to scene (scene_season, scene_episode) per token.
     if let Some(s) = season
         && !ep_nums.is_empty()
     {
         for &ep_num in &ep_nums {
+            let mut found_canonical = false;
             for ep in episodes {
-                if (ep.season_number == s && ep.episode_number == ep_num)
-                    || (ep.scene_season_number == Some(s) && ep.scene_episode_number == Some(ep_num))
-                {
+                if ep.season_number == s && ep.episode_number == ep_num {
                     matched_ids.insert(ep.id);
+                    found_canonical = true;
+                }
+            }
+            if !found_canonical {
+                for ep in episodes {
+                    if ep.scene_season_number == Some(s) && ep.scene_episode_number == Some(ep_num) {
+                        matched_ids.insert(ep.id);
+                    }
                 }
             }
         }
@@ -963,7 +1286,7 @@ fn match_episodes_for_file(
 
     // 3. Anime / absolute episode matching (single or bounded range).
     if matched_ids.is_empty()
-        && (media_type == "anime" || season.is_none())
+        && (media_type == "anime" || parsed.season.is_none())
         && let Some(abs_start) = parsed.absolute_episode
     {
         let abs_end = parsed
@@ -971,14 +1294,29 @@ fn match_episodes_for_file(
             .filter(|&end| end >= abs_start && end - abs_start <= 50)
             .unwrap_or(abs_start);
         for abs_num in abs_start..=abs_end {
+            let mut found_canonical = false;
             for ep in episodes {
-                if ep.absolute_number == Some(abs_num) || ep.scene_absolute_number == Some(abs_num)
-                {
+                if ep.absolute_number == Some(abs_num) {
                     matched_ids.insert(ep.id);
+                    found_canonical = true;
+                }
+            }
+            if !found_canonical {
+                for ep in episodes {
+                    if ep.scene_absolute_number == Some(abs_num) {
+                        matched_ids.insert(ep.id);
+                    }
                 }
             }
         }
     }
 
     matched_ids.into_iter().map(EpisodeId::new).collect()
+}
+
+fn clean_opt_len_str(raw: Option<String>, max_len: usize) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(max_len).collect())
 }

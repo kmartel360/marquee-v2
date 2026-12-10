@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -11,6 +12,7 @@ use marquee_domain::quality::{
 };
 use marquee_integrations::mediainfo::ProbedMediaInfo;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -21,6 +23,12 @@ pub const CONFIG_KEY_MEDIA_MANAGEMENT: &str = "media_management";
 pub const CONFIG_KEY_HYGIENE_POLICY: &str = "hygiene_policy";
 pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
 pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
+
+/// Build a fixed-length outbox `dedup_key` (always well below `VARCHAR(255)`).
+pub fn hash_dedup_key(prefix: &str, value: &str) -> String {
+    let digest = hex::encode(Sha256::digest(value.as_bytes()));
+    format!("{prefix}:{digest}")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,26 +96,52 @@ pub async fn save_media_management_config(
 ) -> Result<MediaManagementConfig, CoreError> {
     cfg.normalize();
     if let Some(ref bin) = cfg.recycle_bin_path {
-        if bin.contains('\0') {
-            return Err(CoreError::validation(
-                "recycle_bin_path must not contain NUL bytes",
-                Some("recycle_bin_path"),
-            ));
-        }
-        if Path::new(bin)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(CoreError::validation(
-                "recycle_bin_path must not contain '..' segments",
-                Some("recycle_bin_path"),
-            ));
-        }
+        validate_recycle_bin_path(Path::new(bin))?;
     }
     config_store
         .set_json(CONFIG_KEY_MEDIA_MANAGEMENT, &cfg, 1)
         .await?;
     Ok(cfg)
+}
+
+fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError> {
+    let raw = bin_path.to_string_lossy();
+    if raw.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "recycle_bin_path must not contain control characters or NUL bytes",
+            Some("recycle_bin_path"),
+        ));
+    }
+    if !bin_path.is_absolute() || bin_path.parent().is_none() {
+        return Err(CoreError::validation(
+            "recycle_bin_path must be an absolute non-root directory path",
+            Some("recycle_bin_path"),
+        ));
+    }
+    if bin_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::validation(
+            "recycle_bin_path must not contain '..' segments",
+            Some("recycle_bin_path"),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(bin_path) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::validation(
+                "recycle_bin_path must not be a symlink",
+                Some("recycle_bin_path"),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(CoreError::validation(
+                "recycle_bin_path must point to a directory",
+                Some("recycle_bin_path"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub async fn load_hygiene_policy(config_store: &ConfigStore) -> Result<HygienePolicy, CoreError> {
@@ -180,9 +214,9 @@ pub fn ensure_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, Core
     }
 
     let raw_str = candidate.to_string_lossy();
-    if raw_str.contains('\0') {
+    if raw_str.chars().any(char::is_control) {
         return Err(CoreError::validation(
-            "Path contains NUL byte",
+            "Path contains control characters or NUL bytes",
             Some("path"),
         ));
     }
@@ -195,63 +229,56 @@ pub fn ensure_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, Core
         }
     }
 
-    // If the candidate already exists, check both its symlink target and canonical path.
-    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
-        if meta.file_type().is_symlink() {
-            let link_canon = std::fs::canonicalize(candidate).map_err(|e| {
-                CoreError::validation(
-                    format!("Symlink '{}' cannot be resolved: {e}", candidate.display()),
-                    Some("path"),
-                )
-            })?;
-            if !link_canon.starts_with(&root_canon) {
+    // Fast path when `candidate` is directly rooted under `root` or `root_canon`:
+    // inspect every component below `root_canon` using `symlink_metadata` so neither
+    // existing in-root symlinks nor dangling symlinks can pass.
+    if let Ok(rel) = candidate
+        .strip_prefix(root)
+        .or_else(|_| candidate.strip_prefix(&root_canon))
+    {
+        return resolve_no_symlink_tail(&root_canon, rel, candidate, &root_canon);
+    }
+
+    // General path: walk upward using `symlink_metadata` (never `exists()`, which
+    // misclassifies dangling symlinks as non-existent ancestors).
+    let mut existing = candidate.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::validation(
+                        format!(
+                            "Symlink '{}' is not permitted inside root '{}'",
+                            existing.display(),
+                            root_canon.display()
+                        ),
+                        Some("path"),
+                    ));
+                }
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+                    return Err(CoreError::validation(
+                        format!("Path '{}' has no existing ancestor", candidate.display()),
+                        Some("path"),
+                    ));
+                };
+                tail.push(name);
+                if !existing.pop() {
+                    return Err(CoreError::validation(
+                        format!("Path '{}' has no existing ancestor", candidate.display()),
+                        Some("path"),
+                    ));
+                }
+            }
+            Err(e) => {
                 return Err(CoreError::validation(
-                    format!(
-                        "Path '{}' escapes root folder '{}'",
-                        candidate.display(),
-                        root_canon.display()
-                    ),
+                    format!("Path '{}' cannot be inspected: {e}", existing.display()),
                     Some("path"),
                 ));
             }
-            return Ok(link_canon);
-        }
-        let canon = std::fs::canonicalize(candidate).map_err(|e| {
-            CoreError::validation(
-                format!("Path '{}' cannot be canonicalized: {e}", candidate.display()),
-                Some("path"),
-            )
-        })?;
-        if !canon.starts_with(&root_canon) {
-            return Err(CoreError::validation(
-                format!(
-                    "Path '{}' escapes root folder '{}'",
-                    candidate.display(),
-                    root_canon.display()
-                ),
-                Some("path"),
-            ));
-        }
-        return Ok(canon);
-    }
-
-    // Candidate does not exist yet: walk upward to find the deepest existing ancestor,
-    // verify no symlink on that ancestor escapes `root_canon`, and re-append non-existing parts.
-    let mut existing = candidate.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
-            return Err(CoreError::validation(
-                format!("Path '{}' has no existing ancestor", candidate.display()),
-                Some("path"),
-            ));
-        };
-        tail.push(name);
-        if !existing.pop() {
-            return Err(CoreError::validation(
-                format!("Path '{}' has no existing ancestor", candidate.display()),
-                Some("path"),
-            ));
         }
     }
 
@@ -261,32 +288,86 @@ pub fn ensure_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, Core
             Some("path"),
         )
     })?;
-    if !ancestor_canon.starts_with(&root_canon) {
-        return Err(CoreError::validation(
+    let rel_anc = ancestor_canon.strip_prefix(&root_canon).map_err(|_| {
+        CoreError::validation(
             format!(
                 "Path '{}' escapes root folder '{}'",
                 candidate.display(),
                 root_canon.display()
             ),
             Some("path"),
-        ));
-    }
-
-    let mut out = ancestor_canon;
+        )
+    })?;
+    let checked_anc = resolve_no_symlink_tail(&root_canon, rel_anc, candidate, &root_canon)?;
+    let mut tail_path = PathBuf::new();
     for part in tail.into_iter().rev() {
-        out.push(part);
+        tail_path.push(part);
     }
-    if !out.starts_with(&root_canon) {
+    resolve_no_symlink_tail(&checked_anc, &tail_path, candidate, &root_canon)
+}
+
+fn resolve_no_symlink_tail(
+    base: &Path,
+    tail: &Path,
+    orig_candidate: &Path,
+    root_canon: &Path,
+) -> Result<PathBuf, CoreError> {
+    let mut cur = base.to_path_buf();
+    let mut missing_started = false;
+    for comp in tail.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                if !missing_started {
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(CoreError::validation(
+                                    format!(
+                                        "Symlink '{}' is not permitted inside root '{}'",
+                                        cur.display(),
+                                        root_canon.display()
+                                    ),
+                                    Some("path"),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            missing_started = true;
+                        }
+                        Err(e) => {
+                            return Err(CoreError::validation(
+                                format!("Path '{}' cannot be inspected: {e}", cur.display()),
+                                Some("path"),
+                            ));
+                        }
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::validation(
+                    format!(
+                        "Path '{}' escapes root folder '{}'",
+                        orig_candidate.display(),
+                        root_canon.display()
+                    ),
+                    Some("path"),
+                ));
+            }
+        }
+    }
+    if !cur.starts_with(root_canon) {
         return Err(CoreError::validation(
             format!(
                 "Path '{}' escapes root folder '{}'",
-                candidate.display(),
+                orig_candidate.display(),
                 root_canon.display()
             ),
             Some("path"),
         ));
     }
-    Ok(out)
+    Ok(cur)
 }
 
 pub fn resolve_target_dir(root_path: &Path, folder_path: &str) -> Result<PathBuf, CoreError> {
@@ -355,6 +436,10 @@ pub fn is_within_recycle_bin(candidate: &Path, recycle_bin: Option<&Path>) -> bo
     candidate.starts_with(bin)
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::CrossesDevices || matches!(err.raw_os_error(), Some(18) | Some(17))
+}
+
 pub fn atomic_transfer_file(
     src: &Path,
     dest: &Path,
@@ -364,10 +449,18 @@ pub fn atomic_transfer_file(
     if let (Ok(src_c), Ok(dest_c)) = (std::fs::canonicalize(src), std::fs::canonicalize(dest))
         && src_c == dest_c
     {
-        if src == dest {
+        let same_parent = matches!(
+            (
+                src.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+                dest.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            ),
+            (Some(sp), Some(dp)) if sp == dp
+        );
+        let casing_matches = src_c.file_name() == dest.file_name();
+        if mode != TransferMode::Move || (same_parent && casing_matches) {
             return Ok(TransferOutcome::AlreadyInPlace);
         }
-        // Handle case-only rename safely via intermediate temp sibling.
+        // Handle true case-only rename safely via intermediate temp sibling.
         let parent = dest.parent().ok_or_else(|| {
             CoreError::Internal(anyhow::anyhow!("Destination path has no parent directory"))
         })?;
@@ -423,16 +516,24 @@ pub fn atomic_transfer_file(
         }
         TransferMode::Move => match std::fs::rename(src, dest) {
             Ok(()) => TransferOutcome::Moved,
-            Err(_) => {
+            Err(e) if is_cross_device_error(&e) => {
                 copy_to_tmp_and_rename(src, &tmp, dest)?;
-                std::fs::remove_file(src).map_err(|e| {
-                    CoreError::Internal(anyhow::anyhow!(
-                        "Moved file copied to '{}' but failed removing source '{}': {e}",
+                if let Err(rm_err) = std::fs::remove_file(src) {
+                    let _ = std::fs::remove_file(dest);
+                    return Err(CoreError::Internal(anyhow::anyhow!(
+                        "Moved file copied to '{}' but failed removing source '{}': {rm_err}",
                         dest.display(),
                         src.display()
-                    ))
-                })?;
+                    )));
+                }
                 TransferOutcome::Moved
+            }
+            Err(e) => {
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "Failed moving '{}' to '{}': {e}",
+                    src.display(),
+                    dest.display()
+                )));
             }
         },
     };
@@ -469,21 +570,51 @@ fn copy_to_tmp_and_rename(src: &Path, tmp: &Path, dest: &Path) -> Result<(), Cor
     Ok(())
 }
 
+#[cfg(unix)]
+fn parse_safe_unix_mode(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if !(3..=4).contains(&trimmed.len()) || !trimmed.chars().all(|c| matches!(c, '0'..='7')) {
+        return None;
+    }
+    let mode = u32::from_str_radix(trimmed, 8).ok()?;
+    if mode <= 0o777 && (mode & 0o700) != 0 {
+        Some(mode)
+    } else {
+        None
+    }
+}
+
 fn create_dir_all_with_perms(dir: &Path, dir_mode: Option<&str>) -> Result<(), CoreError> {
-    if !dir.exists() {
+    let mut to_create = Vec::new();
+    let mut cur = dir.to_path_buf();
+    while !cur.exists() {
+        to_create.push(cur.clone());
+        if !cur.pop() {
+            break;
+        }
+    }
+    if !to_create.is_empty() {
         std::fs::create_dir_all(dir).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
                 "Failed creating directory '{}': {e}",
                 dir.display()
             ))
         })?;
-    }
-    #[cfg(unix)]
-    if let Some(mode_str) = dir_mode
-        && let Ok(mode) = u32::from_str_radix(mode_str.trim(), 8)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+        #[cfg(unix)]
+        if let Some(mode) = dir_mode.and_then(parse_safe_unix_mode) {
+            use std::os::unix::fs::PermissionsExt;
+            for created_dir in to_create.into_iter().rev() {
+                if let Ok(meta) = std::fs::symlink_metadata(&created_dir)
+                    && !meta.file_type().is_symlink()
+                    && meta.file_type().is_dir()
+                {
+                    let _ = std::fs::set_permissions(
+                        &created_dir,
+                        std::fs::Permissions::from_mode(mode),
+                    );
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
     let _ = dir_mode;
@@ -493,7 +624,10 @@ fn create_dir_all_with_perms(dir: &Path, dir_mode: Option<&str>) -> Result<(), C
 fn apply_file_permissions(path: &Path, perms: Option<(&str, &str)>) {
     #[cfg(unix)]
     if let Some((_, file_mode)) = perms
-        && let Ok(mode) = u32::from_str_radix(file_mode.trim(), 8)
+        && let Some(mode) = parse_safe_unix_mode(file_mode)
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
@@ -516,7 +650,10 @@ pub fn move_to_recycle_bin_as(
     root_path: &Path,
     recycle_bin_path: &Path,
 ) -> Result<PathBuf, CoreError> {
-    let rel = match (
+    validate_recycle_bin_path(recycle_bin_path)?;
+    create_dir_all_with_perms(recycle_bin_path, None)?;
+
+    let raw_rel = match (
         std::fs::canonicalize(logical_path),
         std::fs::canonicalize(root_path),
     ) {
@@ -531,15 +668,19 @@ pub fn move_to_recycle_bin_as(
             .map(Path::to_path_buf),
     };
 
-    let rel_target = rel.unwrap_or_else(|| {
-        logical_path
-            .file_name()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("deleted_file"))
-    });
+    let safe_rel = raw_rel
+        .as_deref()
+        .and_then(|p| normalize_rel_path(p).ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            logical_path
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("deleted_file"))
+        });
 
-    let mut dest = recycle_bin_path.join(&rel_target);
-    if dest.exists() {
+    let mut dest = ensure_within_root(recycle_bin_path, &recycle_bin_path.join(&safe_rel))?;
+    if std::fs::symlink_metadata(&dest).is_ok() {
         let ts = Utc::now().format("%Y%m%d%H%M%S").to_string();
         let short = &Uuid::new_v4().simple().to_string()[..8];
         let stem = dest
@@ -551,13 +692,14 @@ pub fn move_to_recycle_bin_as(
             Some(e) if !e.is_empty() => format!("{stem}.{ts}.{short}.{e}"),
             _ => format!("{stem}.{ts}.{short}"),
         };
-        dest = dest
-            .parent()
-            .unwrap_or(recycle_bin_path)
-            .join(renamed);
+        let parent_dir = dest.parent().unwrap_or(recycle_bin_path);
+        dest = ensure_within_root(recycle_bin_path, &parent_dir.join(renamed))?;
     }
 
     atomic_transfer_file(src_path, &dest, TransferMode::Move, None)?;
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&dest) {
+        let _ = file.set_modified(SystemTime::now());
+    }
     Ok(dest)
 }
 
@@ -567,7 +709,14 @@ pub fn prune_empty_dirs_up_to(start_dir: &Path, stop_at_root: &Path) -> usize {
     };
     let mut removed = 0usize;
     let mut current = start_dir.to_path_buf();
-    while let Ok(curr_canon) = std::fs::canonicalize(&current) {
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+            _ => break,
+        }
+        let Ok(curr_canon) = std::fs::canonicalize(&current) else {
+            break;
+        };
         if curr_canon == root_canon || !curr_canon.starts_with(&root_canon) {
             break;
         }
@@ -592,8 +741,28 @@ pub fn cleanup_expired_recycle_bin(
     recycle_bin_path: &Path,
     cleanup_days: u32,
 ) -> Result<RecycleBinCleanupSummary, CoreError> {
-    if cleanup_days == 0 || !recycle_bin_path.exists() {
+    if cleanup_days == 0 {
         return Ok(RecycleBinCleanupSummary::default());
+    }
+    validate_recycle_bin_path(recycle_bin_path)?;
+    match std::fs::symlink_metadata(recycle_bin_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(CoreError::validation(
+                    "recycle_bin_path must be a non-symlink directory",
+                    Some("recycle_bin_path"),
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(RecycleBinCleanupSummary::default());
+        }
+        Err(e) => {
+            return Err(CoreError::Internal(anyhow::anyhow!(
+                "Failed inspecting recycle bin '{}': {e}",
+                recycle_bin_path.display()
+            )));
+        }
     }
     let bin_canon = std::fs::canonicalize(recycle_bin_path).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(

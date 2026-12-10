@@ -35,9 +35,10 @@ use crate::jobs::{JobContext, JobHandler};
 use crate::media_fs::{
     ExtractedFileMetadata, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
     RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
-    cleanup_expired_recycle_bin, ensure_within_root, extract_file_metadata, load_hygiene_policy,
-    load_media_management_config, move_to_recycle_bin, move_to_recycle_bin_as, normalize_rel_path,
-    prune_empty_dirs_up_to, resolve_target_dir, save_hygiene_policy, save_media_management_config,
+    cleanup_expired_recycle_bin, ensure_within_root, extract_file_metadata, hash_dedup_key,
+    load_hygiene_policy, load_media_management_config, move_to_recycle_bin,
+    move_to_recycle_bin_as, normalize_rel_path, prune_empty_dirs_up_to, resolve_target_dir,
+    save_hygiene_policy, save_media_management_config,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::quality::QualityService;
@@ -336,8 +337,6 @@ impl ImportService {
         );
 
         let root_path = PathBuf::from(&ctx.root_folder.path);
-        let target_dir = resolve_target_dir(&root_path, &ctx.target.folder_path)?;
-
         let req_ep_set: HashSet<i64> = ep_ids_raw.iter().copied().collect();
         let superseded_files: Vec<&media_files::Model> = if req.replace_existing {
             if ctx.media_item.media_type == "movie" {
@@ -356,19 +355,10 @@ impl ImportService {
             Vec::new()
         };
 
-        let superseded_paths_abs: HashSet<PathBuf> = superseded_files
+        let superseded_entries: Vec<(i64, String)> = superseded_files
             .iter()
-            .filter_map(|f| ensure_within_root(&root_path, &target_dir.join(&f.relative_path)).ok())
+            .map(|f| (f.id, f.relative_path.clone()))
             .collect();
-        let replaced_abs_paths: Vec<PathBuf> = superseded_paths_abs.iter().cloned().collect();
-
-        let (dest_abs, final_rel_path) = resolve_non_colliding_destination(
-            &root_path,
-            &target_dir,
-            &proposed_rel,
-            &req.source_path,
-            &superseded_paths_abs,
-        )?;
 
         let transfer_mode = match req.mode {
             ImportMode::Auto => {
@@ -383,36 +373,88 @@ impl ImportService {
             ImportMode::Move => TransferMode::Move,
         };
 
+        let root_path_clone = root_path.clone();
+        let target_folder_rel = ctx.target.folder_path.clone();
+        let proposed_rel_clone = proposed_rel.clone();
         let source_path_clone = req.source_path.clone();
-        let dest_abs_clone = dest_abs.clone();
         let cfg_clone = cfg.clone();
         let compiled_hygiene_clone = compiled_hygiene.clone();
-        let disk_transfer = tokio::task::spawn_blocking(move || {
-            transfer_primary_and_sidecars(
+        let prep_and_transfer = tokio::task::spawn_blocking(move || {
+            let target_dir = resolve_target_dir(&root_path_clone, &target_folder_rel)?;
+            let source_canon = std::fs::canonicalize(&source_path_clone).ok();
+            let mut superseded_paths_abs: HashSet<PathBuf> = HashSet::new();
+            let mut replaced_abs_paths: Vec<PathBuf> = Vec::new();
+            let mut other_superseded_ids: Vec<i64> = Vec::new();
+            let mut other_replaced_rels: Vec<String> = Vec::new();
+            let mut all_superseded_ids: Vec<i64> = Vec::new();
+
+            for (fid, rel) in superseded_entries {
+                all_superseded_ids.push(fid);
+                if let Ok(abs) = ensure_within_root(&root_path_clone, &target_dir.join(&rel)) {
+                    let is_same_as_source = source_canon.as_ref().is_some_and(|sc| *sc == abs);
+                    if !is_same_as_source {
+                        other_superseded_ids.push(fid);
+                        other_replaced_rels.push(rel);
+                    }
+                    superseded_paths_abs.insert(abs.clone());
+                    replaced_abs_paths.push(abs);
+                } else {
+                    other_superseded_ids.push(fid);
+                    other_replaced_rels.push(rel);
+                }
+            }
+
+            let (dest_abs, final_rel_path) = resolve_non_colliding_destination(
+                &root_path_clone,
+                &target_dir,
+                &proposed_rel_clone,
                 &source_path_clone,
-                &dest_abs_clone,
+                &superseded_paths_abs,
+            )?;
+
+            let disk_transfer = transfer_primary_and_sidecars(
+                &root_path_clone,
+                &source_path_clone,
+                &dest_abs,
                 &target_dir,
                 transfer_mode,
                 &cfg_clone,
                 &compiled_hygiene_clone,
                 &superseded_paths_abs,
-            )
+            )?;
+
+            Ok::<_, CoreError>((
+                dest_abs,
+                final_rel_path,
+                replaced_abs_paths,
+                other_superseded_ids,
+                other_replaced_rels,
+                all_superseded_ids,
+                disk_transfer,
+            ))
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Disk transfer task panicked: {e}")))??;
 
-        let is_upgrade = !superseded_files.is_empty();
-        let superseded_ids: Vec<i64> = superseded_files.iter().map(|f| f.id).collect();
-        let replaced_rel_paths: Vec<String> = superseded_files
-            .iter()
-            .map(|f| f.relative_path.clone())
-            .collect();
+        let (
+            dest_abs,
+            final_rel_path,
+            replaced_abs_paths,
+            other_superseded_ids,
+            replaced_rel_paths,
+            superseded_ids,
+            disk_transfer,
+        ) = prep_and_transfer;
+
+        let is_upgrade =
+            disk_transfer.outcome != TransferOutcome::AlreadyInPlace && !other_superseded_ids.is_empty();
         let primary_episode_id = matched_episodes.first().map(|e| e.id);
         let dest_parent_str = dest_abs
             .parent()
             .unwrap_or(dest_abs.as_path())
             .to_string_lossy()
             .to_string();
+        let refresh_dedup_key = hash_dedup_key("refresh", &dest_parent_str);
 
         let now = Utc::now().fixed_offset();
         let tx_res = self
@@ -428,6 +470,8 @@ impl ImportService {
                 let replaced_rel_paths = replaced_rel_paths.clone();
                 let extra_rel_paths = disk_transfer.extra_rel_paths.clone();
                 let meta = meta.clone();
+                let refresh_dedup_key = refresh_dedup_key.clone();
+                let dest_parent_str = dest_parent_str.clone();
                 let edition_clean = naming_ctx.edition.clone();
                 let orig_name_clean = clean_opt_len(Some(orig_name.to_string()), 512);
                 let req_source_title = clean_opt_len(req.source_title.clone(), 512)
@@ -438,7 +482,6 @@ impl ImportService {
                 let tracked_download_id = req.tracked_download_id.map(TrackedDownloadId::as_i64);
                 let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
-                let dest_parent_str = dest_parent_str.clone();
                 let outcome = disk_transfer.outcome;
                 Box::pin(async move {
                     let existing_same = media_files::Entity::find()
@@ -569,7 +612,7 @@ impl ImportService {
                         tx,
                         OutboxEventInput {
                             topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                            dedup_key: Some(format!("refresh:{dest_parent_str}")),
+                            dedup_key: Some(refresh_dedup_key),
                             payload: json!({
                                 "library_id": LibraryId::new(library_id),
                                 "media_item_id": MediaItemId::new(media_item_id),
@@ -608,20 +651,50 @@ impl ImportService {
             Ok(pair) => pair,
             Err(err) => {
                 let rollback_outcome = disk_transfer.outcome;
+                let src_rollback = req.source_path.clone();
                 let dest_rollback = dest_abs.clone();
-                let extra_rollback = disk_transfer.extra_abs_paths.clone();
-                let backup_rollback = disk_transfer.same_path_backup.clone();
+                let extras_rollback = disk_transfer.extras;
+                let backup_rollback = disk_transfer.same_path_backup;
                 let _ = tokio::task::spawn_blocking(move || {
-                    if rollback_outcome != TransferOutcome::AlreadyInPlace {
-                        let _ = std::fs::remove_file(&dest_rollback);
+                    for extra in extras_rollback.into_iter().rev() {
+                        match extra.outcome {
+                            TransferOutcome::Moved => {
+                                let _ = atomic_transfer_file(
+                                    &extra.dest_abs,
+                                    &extra.src_abs,
+                                    TransferMode::Move,
+                                    None,
+                                );
+                            }
+                            TransferOutcome::Copied | TransferOutcome::Hardlinked => {
+                                let _ = std::fs::remove_file(&extra.dest_abs);
+                            }
+                            TransferOutcome::AlreadyInPlace => {}
+                        }
+                        if let Some((bak, orig)) = extra.overwritten_backup
+                            && bak.exists()
+                        {
+                            let _ = atomic_transfer_file(&bak, &orig, TransferMode::Move, None);
+                        }
                     }
-                    for extra in extra_rollback {
-                        let _ = std::fs::remove_file(extra);
+                    match rollback_outcome {
+                        TransferOutcome::Moved => {
+                            let _ = atomic_transfer_file(
+                                &dest_rollback,
+                                &src_rollback,
+                                TransferMode::Move,
+                                None,
+                            );
+                        }
+                        TransferOutcome::Copied | TransferOutcome::Hardlinked => {
+                            let _ = std::fs::remove_file(&dest_rollback);
+                        }
+                        TransferOutcome::AlreadyInPlace => {}
                     }
                     if let Some((bak, orig)) = backup_rollback
                         && bak.exists()
                     {
-                        let _ = std::fs::rename(bak, orig);
+                        let _ = atomic_transfer_file(&bak, &orig, TransferMode::Move, None);
                     }
                 })
                 .await;
@@ -633,21 +706,34 @@ impl ImportService {
         let cfg_retire = cfg.clone();
         let root_retire = root_path.clone();
         let same_path_backup = disk_transfer.same_path_backup;
+        let extra_backups: Vec<(PathBuf, PathBuf)> = disk_transfer
+            .extras
+            .into_iter()
+            .filter_map(|e| e.overwritten_backup)
+            .collect();
         let dest_abs_retire = dest_abs.clone();
         let retired = tokio::task::spawn_blocking(move || {
             let mut recycled = Vec::new();
             let recycle_bin = cfg_retire.recycle_bin_path.as_deref().map(PathBuf::from);
-            if let Some((bak_path, orig_path)) = same_path_backup
-                && bak_path.exists()
-            {
+            for (bak_path, orig_path) in same_path_backup.into_iter().chain(extra_backups) {
+                if !bak_path.exists() {
+                    continue;
+                }
                 if let Some(ref bin) = recycle_bin {
-                    if let Ok(rec_path) =
-                        move_to_recycle_bin_as(&bak_path, &orig_path, &root_retire, bin)
-                    {
-                        recycled.push(rec_path);
+                    match move_to_recycle_bin_as(&bak_path, &orig_path, &root_retire, bin) {
+                        Ok(rec_path) => recycled.push(rec_path),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            backup_path = %bak_path.display(),
+                            "Failed moving overwritten backup file to recycle bin"
+                        ),
                     }
-                } else {
-                    let _ = std::fs::remove_file(&bak_path);
+                } else if let Err(e) = std::fs::remove_file(&bak_path) {
+                    tracing::warn!(
+                        error = %e,
+                        backup_path = %bak_path.display(),
+                        "Failed removing temporary overwritten backup file"
+                    );
                 }
             }
             for old_path in replaced_abs_paths {
@@ -655,11 +741,20 @@ impl ImportService {
                     continue;
                 }
                 if let Some(ref bin) = recycle_bin {
-                    if let Ok(rec_path) = move_to_recycle_bin(&old_path, &root_retire, bin) {
-                        recycled.push(rec_path);
+                    match move_to_recycle_bin(&old_path, &root_retire, bin) {
+                        Ok(rec_path) => recycled.push(rec_path),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            old_path = %old_path.display(),
+                            "Failed moving superseded file to recycle bin"
+                        ),
                     }
-                } else {
-                    let _ = std::fs::remove_file(&old_path);
+                } else if let Err(e) = std::fs::remove_file(&old_path) {
+                    tracing::warn!(
+                        error = %e,
+                        old_path = %old_path.display(),
+                        "Failed deleting superseded file"
+                    );
                 }
                 if cfg_retire.delete_empty_folders
                     && let Some(parent) = old_path.parent()
@@ -811,158 +906,332 @@ impl ImportService {
         let preview = self.preview_organize(target_id).await?;
         let ctx = self.load_target_context(target_id).await?;
         let root_path = PathBuf::from(&ctx.root_folder.path);
-        let target_dir = resolve_target_dir(&root_path, &ctx.target.folder_path)?;
+        let folder_rel = ctx.target.folder_path.clone();
+
+        #[derive(Clone)]
+        struct PlannedOrganizeMove {
+            media_file_id: i64,
+            old_rel: String,
+            new_rel: String,
+            src_abs: PathBuf,
+            tmp_abs: PathBuf,
+            dest_abs: PathBuf,
+            dest_parent_str: String,
+        }
+
+        fn run_two_phase_moves(
+            moves: &[PlannedOrganizeMove],
+            perms: Option<(&str, &str)>,
+        ) -> Result<(), CoreError> {
+            let mut staged: Vec<usize> = Vec::new();
+            for (idx, mv) in moves.iter().enumerate() {
+                if let Err(err) =
+                    atomic_transfer_file(&mv.src_abs, &mv.tmp_abs, TransferMode::Move, perms)
+                {
+                    for &done_idx in staged.iter().rev() {
+                        let done_mv = &moves[done_idx];
+                        let _ = atomic_transfer_file(
+                            &done_mv.tmp_abs,
+                            &done_mv.src_abs,
+                            TransferMode::Move,
+                            None,
+                        );
+                    }
+                    return Err(err);
+                }
+                staged.push(idx);
+            }
+
+            let mut finalized: Vec<usize> = Vec::new();
+            for (idx, mv) in moves.iter().enumerate() {
+                let err_opt = if std::fs::symlink_metadata(&mv.dest_abs).is_ok() {
+                    Some(CoreError::Conflict(format!(
+                        "Destination '{}' appeared unexpectedly during organize",
+                        mv.dest_abs.display()
+                    )))
+                } else {
+                    atomic_transfer_file(&mv.tmp_abs, &mv.dest_abs, TransferMode::Move, perms).err()
+                };
+                if let Some(err) = err_opt {
+                    let rollback_pairs: Vec<PlannedOrganizeMove> = finalized
+                        .iter()
+                        .map(|&i| {
+                            let m = &moves[i];
+                            PlannedOrganizeMove {
+                                media_file_id: m.media_file_id,
+                                old_rel: m.old_rel.clone(),
+                                new_rel: m.new_rel.clone(),
+                                src_abs: m.dest_abs.clone(),
+                                tmp_abs: m
+                                    .src_abs
+                                    .parent()
+                                    .unwrap_or(m.src_abs.as_path())
+                                    .join(format!(".marquee-rb-{}", Uuid::new_v4().simple())),
+                                dest_abs: m.src_abs.clone(),
+                                dest_parent_str: m.dest_parent_str.clone(),
+                            }
+                        })
+                        .collect();
+                    let _ = rollback_two_phase(&rollback_pairs);
+                    for &rem_idx in staged.iter().skip(finalized.len()).rev() {
+                        let rem_mv = &moves[rem_idx];
+                        if rem_mv.tmp_abs.exists() {
+                            let _ = atomic_transfer_file(
+                                &rem_mv.tmp_abs,
+                                &rem_mv.src_abs,
+                                TransferMode::Move,
+                                None,
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+                finalized.push(idx);
+            }
+            Ok(())
+        }
+
+        fn rollback_two_phase(moves: &[PlannedOrganizeMove]) -> Result<(), CoreError> {
+            for mv in moves {
+                if mv.src_abs.exists() {
+                    let _ = atomic_transfer_file(&mv.src_abs, &mv.tmp_abs, TransferMode::Move, None);
+                }
+            }
+            for mv in moves {
+                if mv.tmp_abs.exists() {
+                    let _ =
+                        atomic_transfer_file(&mv.tmp_abs, &mv.dest_abs, TransferMode::Move, None);
+                }
+            }
+            Ok(())
+        }
+
+        let preview_clone = preview.clone();
+        let root_clone = root_path.clone();
+        let cfg_clone = cfg.clone();
+        let (planned_moves, initial_skipped) = tokio::task::spawn_blocking(move || {
+            let target_dir = resolve_target_dir(&root_clone, &folder_rel)?;
+            let target_dir_canon = ensure_within_root(&root_clone, &target_dir)?;
+
+            struct CandidateMove {
+                media_file_id: i64,
+                old_rel: String,
+                new_rel: String,
+                src_abs: PathBuf,
+                src_canon: PathBuf,
+                dest_abs: PathBuf,
+            }
+
+            let mut candidates: Vec<CandidateMove> = Vec::new();
+            let mut skipped = 0usize;
+
+            for item in preview_clone {
+                if !item.changed {
+                    continue;
+                }
+                let src_check = ensure_within_root(
+                    &root_clone,
+                    &target_dir_canon.join(&item.current_relative_path),
+                )?;
+                let _dest_check = ensure_within_root(
+                    &root_clone,
+                    &target_dir_canon.join(&item.proposed_relative_path),
+                )?;
+                let Ok(meta) = std::fs::symlink_metadata(&src_check) else {
+                    skipped += 1;
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    skipped += 1;
+                    continue;
+                }
+                let src_abs = target_dir_canon.join(&item.current_relative_path);
+                let dest_abs = target_dir_canon.join(&item.proposed_relative_path);
+                candidates.push(CandidateMove {
+                    media_file_id: item.media_file_id.as_i64(),
+                    old_rel: item.current_relative_path,
+                    new_rel: item.proposed_relative_path,
+                    src_abs,
+                    src_canon: src_check,
+                    dest_abs,
+                });
+            }
+
+            let active_src_canons: HashSet<PathBuf> =
+                candidates.iter().map(|c| c.src_canon.clone()).collect();
+            let mut claimed_dest_keys: HashSet<String> = HashSet::new();
+            let mut active: Vec<PlannedOrganizeMove> = Vec::new();
+
+            for cand in candidates {
+                let dest_key = cand.dest_abs.to_string_lossy().to_string();
+                if !claimed_dest_keys.insert(dest_key) {
+                    skipped += 1;
+                    continue;
+                }
+                if std::fs::symlink_metadata(&cand.dest_abs).is_ok() {
+                    let is_safe_same_or_swap = std::fs::canonicalize(&cand.dest_abs)
+                        .ok()
+                        .is_some_and(|dc| dc == cand.src_canon || active_src_canons.contains(&dc));
+                    if !is_safe_same_or_swap {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                let dest_parent = cand.dest_abs.parent().ok_or_else(|| {
+                    CoreError::Internal(anyhow::anyhow!(
+                        "Organize destination '{}' has no parent directory",
+                        cand.dest_abs.display()
+                    ))
+                })?;
+                let tmp_abs = dest_parent.join(format!(
+                    ".marquee-org-{}",
+                    Uuid::new_v4().simple()
+                ));
+                let dest_parent_str = dest_parent.to_string_lossy().to_string();
+                active.push(PlannedOrganizeMove {
+                    media_file_id: cand.media_file_id,
+                    old_rel: cand.old_rel,
+                    new_rel: cand.new_rel,
+                    src_abs: cand.src_abs,
+                    tmp_abs,
+                    dest_abs: cand.dest_abs,
+                    dest_parent_str,
+                });
+            }
+
+            if active.is_empty() {
+                return Ok::<_, CoreError>((active, skipped));
+            }
+
+            let perms = cfg_clone
+                .set_permissions
+                .then_some((cfg_clone.chmod_folder.as_str(), cfg_clone.chmod_file.as_str()));
+            run_two_phase_moves(&active, perms)?;
+            Ok((active, skipped))
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Organize rename panicked: {e}")))??;
 
         let mut renamed_count = 0usize;
-        let mut skipped_count = 0usize;
+        let skipped_count = initial_skipped;
 
-        for item in &preview {
-            if !item.changed {
-                continue;
-            }
-
-            let src_abs = ensure_within_root(
-                &root_path,
-                &target_dir.join(&item.current_relative_path),
-            )?;
-            let dest_abs = ensure_within_root(
-                &root_path,
-                &target_dir.join(&item.proposed_relative_path),
-            )?;
-
-            if !src_abs.exists() {
-                skipped_count += 1;
-                continue;
-            }
-
-            // Skip overwriting an unrelated file at destination unless case-only rename of same file.
-            let is_case_only_same = match (
-                std::fs::canonicalize(&src_abs),
-                std::fs::canonicalize(&dest_abs),
-            ) {
-                (Ok(sc), Ok(dc)) => sc == dc,
-                _ => false,
-            };
-            if dest_abs.exists() && !is_case_only_same {
-                skipped_count += 1;
-                continue;
-            }
-
-            let src_clone = src_abs.clone();
-            let dest_clone = dest_abs.clone();
-            let cfg_clone = cfg.clone();
-            tokio::task::spawn_blocking(move || {
-                let perms = cfg_clone
-                    .set_permissions
-                    .then_some((cfg_clone.chmod_folder.as_str(), cfg_clone.chmod_file.as_str()));
-                atomic_transfer_file(&src_clone, &dest_clone, TransferMode::Move, perms)
-            })
-            .await
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Organize rename panicked: {e}")))??;
-
+        if !planned_moves.is_empty() {
             let now = Utc::now().fixed_offset();
-            let dest_parent_str = dest_abs
-                .parent()
-                .unwrap_or(dest_abs.as_path())
-                .to_string_lossy()
-                .to_string();
+            let moves_for_tx = planned_moves.clone();
+            let target_id_i64 = ctx.target.id;
+            let media_item_id = ctx.media_item.id;
+            let library_id = ctx.target.library_id;
 
             let db_res = self
                 .db
                 .write_tx(|tx| {
-                    let media_file_id = item.media_file_id.as_i64();
-                    let new_rel = item.proposed_relative_path.clone();
-                    let old_rel = item.current_relative_path.clone();
-                    let target_id_i64 = ctx.target.id;
-                    let media_item_id = ctx.media_item.id;
-                    let library_id = ctx.target.library_id;
-                    let dest_parent_str = dest_parent_str.clone();
                     Box::pin(async move {
-                        let Some(file_row) = media_files::Entity::find_by_id(media_file_id)
-                            .one(tx)
-                            .await?
-                        else {
-                            return Ok::<(), CoreError>(());
-                        };
-                        let title = file_row
-                            .original_filename
-                            .clone()
-                            .unwrap_or_else(|| new_rel.clone());
-                        let quality = file_row.quality_tier.clone();
-                        let cf_score = file_row.custom_format_score;
+                        for mv in &moves_for_tx {
+                            let Some(file_row) =
+                                media_files::Entity::find_by_id(mv.media_file_id)
+                                    .one(tx)
+                                    .await?
+                            else {
+                                return Err(CoreError::NotFound(format!(
+                                    "Media file {} disappeared during organize",
+                                    mv.media_file_id
+                                )));
+                            };
+                            let title = file_row
+                                .original_filename
+                                .clone()
+                                .unwrap_or_else(|| mv.new_rel.clone());
+                            let quality = file_row.quality_tier.clone();
+                            let cf_score = file_row.custom_format_score;
 
-                        let mut active: media_files::ActiveModel = file_row.into();
-                        active.relative_path = Set(new_rel.clone());
-                        active.update(tx).await?;
+                            let mut active: media_files::ActiveModel = file_row.into();
+                            active.relative_path = Set(mv.new_rel.clone());
+                            active.update(tx).await?;
 
-                        activity_history::ActiveModel {
-                            event_type: Set(ActivityEventType::Relocated.as_str().to_string()),
-                            media_item_id: Set(Some(media_item_id)),
-                            version_target_id: Set(Some(target_id_i64)),
-                            episode_id: Set(None),
-                            tracked_download_id: Set(None),
-                            source_title: Set(title.chars().take(512).collect()),
-                            quality: Set(quality),
-                            custom_format_score: Set(cf_score),
-                            protocol: Set(None),
-                            indexer_name: Set(None),
-                            download_client_name: Set(None),
-                            details_json: Set(
-                                json!({
-                                    "from": old_rel,
-                                    "to": new_rel,
-                                })
-                                .to_string(),
-                            ),
-                            created_at: Set(now),
-                            ..Default::default()
+                            activity_history::ActiveModel {
+                                event_type: Set(ActivityEventType::Relocated.as_str().to_string()),
+                                media_item_id: Set(Some(media_item_id)),
+                                version_target_id: Set(Some(target_id_i64)),
+                                episode_id: Set(None),
+                                tracked_download_id: Set(None),
+                                source_title: Set(title.chars().take(512).collect()),
+                                quality: Set(quality),
+                                custom_format_score: Set(cf_score),
+                                protocol: Set(None),
+                                indexer_name: Set(None),
+                                download_client_name: Set(None),
+                                details_json: Set(
+                                    json!({
+                                        "from": mv.old_rel,
+                                        "to": mv.new_rel,
+                                    })
+                                    .to_string(),
+                                ),
+                                created_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
+
+                            OutboxDispatcher::enqueue_in_tx(
+                                tx,
+                                OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                    dedup_key: Some(hash_dedup_key(
+                                        "refresh",
+                                        &mv.dest_parent_str,
+                                    )),
+                                    payload: json!({
+                                        "library_id": LibraryId::new(library_id),
+                                        "media_item_id": MediaItemId::new(media_item_id),
+                                        "version_target_id": VersionTargetId::new(target_id_i64),
+                                        "path": mv.dest_parent_str,
+                                    }),
+                                },
+                            )
+                            .await?;
                         }
-                        .insert(tx)
-                        .await?;
-
-                        OutboxDispatcher::enqueue_in_tx(
-                            tx,
-                            OutboxEventInput {
-                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                dedup_key: Some(format!("refresh:{dest_parent_str}")),
-                                payload: json!({
-                                    "library_id": LibraryId::new(library_id),
-                                    "media_item_id": MediaItemId::new(media_item_id),
-                                    "version_target_id": VersionTargetId::new(target_id_i64),
-                                    "path": dest_parent_str,
-                                }),
-                            },
-                        )
-                        .await?;
-
-                        Ok(())
+                        Ok::<(), CoreError>(())
                     })
                 })
                 .await;
 
             if let Err(err) = db_res {
-                // Roll back the disk move if DB update fails.
-                let src_rollback = src_abs.clone();
-                let dest_rollback = dest_abs.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::rename(dest_rollback, src_rollback);
-                })
-                .await;
+                let rollback_moves: Vec<PlannedOrganizeMove> = planned_moves
+                    .iter()
+                    .rev()
+                    .map(|m| PlannedOrganizeMove {
+                        media_file_id: m.media_file_id,
+                        old_rel: m.old_rel.clone(),
+                        new_rel: m.new_rel.clone(),
+                        src_abs: m.dest_abs.clone(),
+                        tmp_abs: m
+                            .src_abs
+                            .parent()
+                            .unwrap_or(m.src_abs.as_path())
+                            .join(format!(".marquee-rb-{}", Uuid::new_v4().simple())),
+                        dest_abs: m.src_abs.clone(),
+                        dest_parent_str: m.dest_parent_str.clone(),
+                    })
+                    .collect();
+                let _ = tokio::task::spawn_blocking(move || rollback_two_phase(&rollback_moves))
+                    .await;
                 return Err(err);
             }
 
-            if cfg.delete_empty_folders
-                && let Some(old_parent) = src_abs.parent()
-            {
-                let old_parent_buf = old_parent.to_path_buf();
+            renamed_count = planned_moves.len();
+            if cfg.delete_empty_folders {
+                let prune_moves = planned_moves;
                 let root_buf = root_path.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    prune_empty_dirs_up_to(&old_parent_buf, &root_buf);
+                    for mv in prune_moves {
+                        if let Some(old_parent) = mv.src_abs.parent() {
+                            prune_empty_dirs_up_to(old_parent, &root_buf);
+                        }
+                    }
                 })
                 .await;
             }
-
-            renamed_count += 1;
         }
 
         if renamed_count > 0 {
@@ -1163,14 +1432,23 @@ impl JobHandler for RecycleBinCleanupJobHandler {
     }
 }
 
+struct TransferredExtra {
+    src_abs: PathBuf,
+    dest_abs: PathBuf,
+    outcome: TransferOutcome,
+    overwritten_backup: Option<(PathBuf, PathBuf)>,
+}
+
 struct DiskTransferResult {
     outcome: TransferOutcome,
     extra_rel_paths: Vec<String>,
-    extra_abs_paths: Vec<PathBuf>,
+    extras: Vec<TransferredExtra>,
     same_path_backup: Option<(PathBuf, PathBuf)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transfer_primary_and_sidecars(
+    root_path: &Path,
     source_path: &Path,
     dest_abs: &Path,
     target_dir: &Path,
@@ -1193,7 +1471,7 @@ fn transfer_primary_and_sidecars(
 
     let mut same_path_backup: Option<(PathBuf, PathBuf)> = None;
     if !is_same_file_in_place
-        && dest_abs.exists()
+        && std::fs::symlink_metadata(dest_abs).is_ok()
         && let Ok(dest_canon) = std::fs::canonicalize(dest_abs)
         && superseded_paths.contains(&dest_canon)
         && let Some(parent) = dest_abs.parent()
@@ -1214,14 +1492,14 @@ fn transfer_primary_and_sidecars(
             if let Some((bak, orig)) = &same_path_backup
                 && bak.exists()
             {
-                let _ = std::fs::rename(bak, orig);
+                let _ = atomic_transfer_file(bak, orig, TransferMode::Move, None);
             }
             return Err(err);
         }
     };
 
     let mut extra_rel_paths = Vec::new();
-    let mut extra_abs_paths = Vec::new();
+    let mut extras = Vec::new();
     if cfg.import_extra_files
         && outcome != TransferOutcome::AlreadyInPlace
         && !cfg.extra_file_extensions.is_empty()
@@ -1240,6 +1518,9 @@ fn transfer_primary_and_sidecars(
             .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|e| !e.is_empty())
             .collect();
+
+        let dest_dir_canon = ensure_within_root(root_path, dest_dir)?;
+        let target_dir_canon = ensure_within_root(root_path, target_dir)?;
 
         if let Ok(entries) = std::fs::read_dir(src_dir) {
             for entry in entries.filter_map(Result::ok) {
@@ -1275,15 +1556,56 @@ fn transfer_primary_and_sidecars(
                 }
 
                 let suffix = &name[prefix.len()..];
-                let dest_extra_name = format!("{dest_stem}.{suffix}");
-                let dest_extra = dest_dir.join(&dest_extra_name);
-                if atomic_transfer_file(&extra_src, &dest_extra, mode, perms).is_ok() {
-                    if let Ok(rel) = dest_extra.strip_prefix(target_dir)
-                        && let Ok(rel_norm) = normalize_rel_path(rel)
-                    {
-                        extra_rel_paths.push(rel_norm);
+                let dest_extra_name = sanitize_and_cap_sidecar_name(dest_stem, suffix);
+                let Ok(_) = ensure_within_root(root_path, &dest_dir_canon.join(&dest_extra_name))
+                else {
+                    continue;
+                };
+                let dest_extra = dest_dir_canon.join(&dest_extra_name);
+
+                let mut overwritten_backup = None;
+                if let Ok(existing_meta) = std::fs::symlink_metadata(&dest_extra) {
+                    if existing_meta.file_type().is_symlink() {
+                        continue;
                     }
-                    extra_abs_paths.push(dest_extra);
+                    let same_sidecar = matches!(
+                        (
+                            std::fs::canonicalize(&extra_src),
+                            std::fs::canonicalize(&dest_extra),
+                        ),
+                        (Ok(sc), Ok(dc)) if sc == dc
+                    );
+                    if !same_sidecar {
+                        let bak = dest_dir_canon
+                            .join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
+                        if std::fs::rename(&dest_extra, &bak).is_err() {
+                            continue;
+                        }
+                        overwritten_backup = Some((bak, dest_extra.clone()));
+                    }
+                }
+
+                match atomic_transfer_file(&extra_src, &dest_extra, mode, perms) {
+                    Ok(extra_outcome) => {
+                        if let Ok(rel) = dest_extra.strip_prefix(&target_dir_canon)
+                            && let Ok(rel_norm) = normalize_rel_path(rel)
+                        {
+                            extra_rel_paths.push(rel_norm);
+                        }
+                        extras.push(TransferredExtra {
+                            src_abs: extra_src,
+                            dest_abs: dest_extra,
+                            outcome: extra_outcome,
+                            overwritten_backup,
+                        });
+                    }
+                    Err(_) => {
+                        if let Some((bak, orig)) = overwritten_backup
+                            && bak.exists()
+                        {
+                            let _ = atomic_transfer_file(&bak, &orig, TransferMode::Move, None);
+                        }
+                    }
                 }
             }
         }
@@ -1292,9 +1614,61 @@ fn transfer_primary_and_sidecars(
     Ok(DiskTransferResult {
         outcome,
         extra_rel_paths,
-        extra_abs_paths,
+        extras,
         same_path_backup,
     })
+}
+
+fn sanitize_and_cap_sidecar_name(dest_stem: &str, raw_suffix: &str) -> String {
+    let clean_suffix: String = raw_suffix
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let full = format!("{dest_stem}.{clean_suffix}");
+    if full.len() <= 255 {
+        return full;
+    }
+
+    let ext_part = Path::new(&clean_suffix)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_else(|| ".sub".to_string());
+    let prefix_str = format!("{dest_stem}.");
+    let budget = 255usize.saturating_sub(prefix_str.len() + ext_part.len());
+    let stem_suffix = clean_suffix
+        .strip_suffix(&ext_part)
+        .unwrap_or(&clean_suffix);
+    let mut end = stem_suffix.len().min(budget);
+    while end > 0 && !stem_suffix.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trimmed_mid = stem_suffix[..end].trim_end_matches(['.', '-', ' ']);
+    if trimmed_mid.is_empty() {
+        format!(
+            "{}{}",
+            trim_utf8_bytes(dest_stem, 255usize.saturating_sub(ext_part.len())),
+            ext_part
+        )
+    } else {
+        format!("{prefix_str}{trimmed_mid}{ext_part}")
+    }
+}
+
+fn trim_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn resolve_non_colliding_destination(
@@ -1304,17 +1678,19 @@ fn resolve_non_colliding_destination(
     source_path: &Path,
     superseded_paths: &HashSet<PathBuf>,
 ) -> Result<(PathBuf, String), CoreError> {
-    let initial_abs = ensure_within_root(root_path, &target_dir.join(proposed_rel))?;
-    if !initial_abs.exists() {
-        return Ok((initial_abs, proposed_rel.to_string()));
+    let target_dir_canon = ensure_within_root(root_path, target_dir)?;
+    let initial_checked = ensure_within_root(root_path, &target_dir_canon.join(proposed_rel))?;
+    let initial_preserving_case = target_dir_canon.join(proposed_rel);
+    if std::fs::symlink_metadata(&initial_checked).is_err() {
+        return Ok((initial_preserving_case, proposed_rel.to_string()));
     }
 
     if let (Ok(sc), Ok(dc)) = (
         std::fs::canonicalize(source_path),
-        std::fs::canonicalize(&initial_abs),
+        std::fs::canonicalize(&initial_checked),
     ) && (sc == dc || superseded_paths.contains(&dc))
     {
-        return Ok((initial_abs, proposed_rel.to_string()));
+        return Ok((initial_preserving_case, proposed_rel.to_string()));
     }
 
     let rel_path = Path::new(proposed_rel);
@@ -1343,7 +1719,7 @@ fn resolve_non_colliding_destination(
 
     Err(CoreError::Conflict(format!(
         "Too many filename collisions at '{}'",
-        initial_abs.display()
+        initial_preserving_case.display()
     )))
 }
 
