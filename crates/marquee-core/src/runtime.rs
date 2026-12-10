@@ -38,9 +38,10 @@ pub struct AppRuntime {
 
 impl AppRuntime {
     pub fn new(db: DbPools, secret_key: Arc<SecretKey>) -> Self {
+        let tasks = TaskTracker::new();
         let events = EventBus::new();
         let config_store = ConfigStore::new(db.clone(), secret_key.clone());
-        let auth = AuthService::new(db.clone());
+        let auth = AuthService::new(db.clone()).with_task_tracker(tasks.clone());
         let tags = TagService::new(db.clone());
         let libraries = LibraryService::new(db.clone());
         let jobs = JobEngine::new(db.clone(), events.clone());
@@ -57,7 +58,7 @@ impl AppRuntime {
             outbox,
             events,
             shutdown: CancellationToken::new(),
-            tasks: TaskTracker::new(),
+            tasks,
             ffprobe_semaphore: Arc::new(Semaphore::new(2)),
             started_at: Utc::now(),
         }

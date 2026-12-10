@@ -3,8 +3,8 @@ use std::path::{Component, Path};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter,
-    QueryOrder, Set, Statement,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 use serde::Serialize;
 
@@ -323,6 +323,23 @@ impl LibraryService {
                         )));
                     };
 
+                    let effective_mode = input
+                        .scan_quality_profile_mode
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| existing.scan_quality_profile_mode.clone());
+                    let effective_scan_qp = match input.scan_quality_profile_id {
+                        Some(qp) => qp.map(QualityProfileId::as_i64),
+                        None => existing.scan_quality_profile_id,
+                    };
+                    if effective_mode == ScanProfileMode::Explicit.as_str()
+                        && effective_scan_qp.is_none()
+                    {
+                        return Err(CoreError::validation(
+                            "scan_quality_profile_id is required when scan_quality_profile_mode is 'explicit'",
+                            Some("scan_quality_profile_id"),
+                        ));
+                    }
+
                     let mut active: libraries::ActiveModel = existing.into();
                     if let Some(raw_name) = input.name {
                         let clean = raw_name.trim().to_string();
@@ -463,14 +480,38 @@ impl LibraryService {
             .write_tx(|tx| {
                 let clean = clean.clone();
                 Box::pin(async move {
-                    if libraries::Entity::find_by_id(library_id.as_i64())
-                        .one(tx)
-                        .await?
-                        .is_none()
-                    {
+                    let mut lib_query = libraries::Entity::find_by_id(library_id.as_i64());
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        lib_query = lib_query.lock_exclusive();
+                    }
+                    if lib_query.one(tx).await?.is_none() {
                         return Err(CoreError::NotFound(format!(
                             "Library {} not found",
                             library_id.as_i64()
+                        )));
+                    }
+
+                    let existing_count = root_folders::Entity::find()
+                        .filter(root_folders::Column::LibraryId.eq(library_id.as_i64()))
+                        .count(tx)
+                        .await?;
+                    if existing_count >= MAX_ROOT_FOLDERS_PER_LIBRARY as u64 {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Cannot configure more than {MAX_ROOT_FOLDERS_PER_LIBRARY} root folders per library"
+                            ),
+                            Some("path"),
+                        ));
+                    }
+
+                    if root_folders::Entity::find()
+                        .filter(root_folders::Column::Path.eq(&clean))
+                        .one(tx)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(CoreError::Conflict(format!(
+                            "Root folder '{clean}' already exists"
                         )));
                     }
 

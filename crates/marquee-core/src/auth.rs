@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -10,6 +11,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use tokio_util::task::TaskTracker;
 
 use marquee_db::{
     DbPools,
@@ -99,6 +101,7 @@ struct CachedSession {
 #[derive(Clone)]
 pub struct SessionStore {
     cache: Cache<String, CachedSession>,
+    invalidation_epoch: Arc<AtomicU64>,
 }
 
 impl SessionStore {
@@ -108,14 +111,21 @@ impl SessionStore {
                 .max_capacity(2048)
                 .time_to_live(Duration::from_secs(30))
                 .build(),
+            invalidation_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
+    fn epoch(&self) -> u64 {
+        self.invalidation_epoch.load(Ordering::Acquire)
+    }
+
     pub async fn invalidate(&self, token_hash: &str) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate(token_hash).await;
     }
 
     pub async fn invalidate_user(&self, user_id: UserId) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self
             .cache
             .invalidate_entries_if(move |_, v| v.principal.user_id == user_id);
@@ -123,6 +133,7 @@ impl SessionStore {
     }
 
     pub async fn invalidate_all(&self) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate_all();
     }
 }
@@ -139,6 +150,7 @@ pub struct AuthService {
     sessions: SessionStore,
     api_key_touch_cache: Cache<i64, ()>,
     password_semaphore: Arc<Semaphore>,
+    task_tracker: Option<TaskTracker>,
 }
 
 impl AuthService {
@@ -151,7 +163,13 @@ impl AuthService {
                 .time_to_live(Duration::from_secs(300))
                 .build(),
             password_semaphore: Arc::new(Semaphore::new(MAX_PASSWORD_CONCURRENCY)),
+            task_tracker: None,
         }
+    }
+
+    pub fn with_task_tracker(mut self, tracker: TaskTracker) -> Self {
+        self.task_tracker = Some(tracker);
+        self
     }
 
     pub fn sessions(&self) -> &SessionStore {
@@ -223,6 +241,14 @@ impl AuthService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(ref e) = email
+            && e.len() > 255
+        {
+            return Err(CoreError::validation(
+                "Email must not exceed 255 characters",
+                Some("email"),
+            ));
+        }
 
         let pw_hash = self.hash_password_offloaded(&req.password).await?;
         let raw_token = generate_opaque_token();
@@ -462,14 +488,32 @@ impl AuthService {
         let principal = self
             .db
             .write_tx(|tx| {
-                let user = user.clone();
+                let user_id = user.id.clone();
+                let expected_hash = pw_hash.clone();
                 let token_hash = token_hash.clone();
                 let ip = ip.clone();
                 let ua = ua.clone();
                 Box::pin(async move {
+                    let mut user_query = users::Entity::find_by_id(&user_id);
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        user_query = user_query.lock_exclusive();
+                    }
+                    let Some(fresh_user) = user_query.one(tx).await? else {
+                        return Err(CoreError::Unauthorized(
+                            "Invalid username or password".to_string(),
+                        ));
+                    };
+                    if fresh_user.disabled
+                        || fresh_user.password_hash.as_deref() != Some(expected_hash.as_str())
+                    {
+                        return Err(CoreError::Unauthorized(
+                            "Invalid username or password".to_string(),
+                        ));
+                    }
+
                     sessions::ActiveModel {
                         id: Set(session_id.to_string()),
-                        user_id: Set(user.id.clone()),
+                        user_id: Set(fresh_user.id.clone()),
                         token_hash: Set(token_hash),
                         user_agent: Set(ua.clone()),
                         ip_address: Set(ip.clone()),
@@ -481,7 +525,7 @@ impl AuthService {
 
                     record_audit_tx(
                         tx,
-                        Some(&user.id),
+                        Some(&fresh_user.id),
                         "auth.login",
                         Some("local"),
                         ip.as_deref(),
@@ -490,7 +534,7 @@ impl AuthService {
                     )
                     .await?;
 
-                    load_principal_conn(tx, &user).await
+                    load_principal_conn(tx, &fresh_user).await
                 })
             })
             .await?;
@@ -539,6 +583,8 @@ impl AuthService {
             self.sessions.invalidate(&token_hash).await;
         }
 
+        let before_epoch = self.sessions.epoch();
+
         let Some(sess) = sessions::Entity::find()
             .filter(sessions::Column::TokenHash.eq(&token_hash))
             .one(self.db.read().conn())
@@ -564,16 +610,18 @@ impl AuthService {
         }
 
         let principal = load_principal_conn(self.db.read().conn(), &user).await?;
-        self.sessions
-            .cache
-            .insert(
-                token_hash,
-                CachedSession {
-                    principal: principal.clone(),
-                    expires_at,
-                },
-            )
-            .await;
+        if self.sessions.epoch() == before_epoch {
+            self.sessions
+                .cache
+                .insert(
+                    token_hash,
+                    CachedSession {
+                        principal: principal.clone(),
+                        expires_at,
+                    },
+                )
+                .await;
+        }
 
         Ok(principal)
     }
@@ -653,6 +701,14 @@ impl AuthService {
                 let ip = ip_owned.clone();
                 let ua = ua_owned.clone();
                 Box::pin(async move {
+                    let mut user_query = users::Entity::find_by_id(&uid);
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        user_query = user_query.lock_exclusive();
+                    }
+                    if user_query.one(tx).await?.is_none() {
+                        return Err(CoreError::NotFound("User not found".to_string()));
+                    }
+
                     let existing_count = api_keys::Entity::find()
                         .filter(api_keys::Column::UserId.eq(&uid))
                         .count(tx)
@@ -809,11 +865,11 @@ impl AuthService {
             principal.auth_method = AuthMethod::ApiKey { scoped: false };
         }
 
-        if self.api_key_touch_cache.get(&key_row.id).await.is_none() {
-            self.api_key_touch_cache.insert(key_row.id, ()).await;
+        let touch_entry = self.api_key_touch_cache.entry(key_row.id).or_insert(()).await;
+        if touch_entry.is_fresh() {
             let key_id = key_row.id;
             let db = self.db.clone();
-            tokio::spawn(async move {
+            let fut = async move {
                 let now = Utc::now().fixed_offset();
                 let _ = db
                     .write_tx(|tx| {
@@ -830,7 +886,12 @@ impl AuthService {
                         })
                     })
                     .await;
-            });
+            };
+            if let Some(tracker) = &self.task_tracker {
+                tracker.spawn(fut);
+            } else {
+                tokio::spawn(fut);
+            }
         }
 
         Ok(principal)
@@ -875,16 +936,6 @@ pub async fn ensure_not_last_admin(
     tx: &DatabaseTransaction,
     target_user_id: UserId,
 ) -> Result<(), CoreError> {
-    let Some(target_user) = users::Entity::find_by_id(target_user_id.to_string())
-        .one(tx)
-        .await?
-    else {
-        return Ok(());
-    };
-    if target_user.disabled {
-        return Ok(());
-    }
-
     let mut admin_query = roles::Entity::find().filter(roles::Column::Name.eq(ROLE_ADMIN));
     if tx.get_database_backend() == DatabaseBackend::Postgres {
         admin_query = admin_query.lock_exclusive();
@@ -892,6 +943,17 @@ pub async fn ensure_not_last_admin(
     let Some(admin_role) = admin_query.one(tx).await? else {
         return Ok(());
     };
+
+    let mut user_query = users::Entity::find_by_id(target_user_id.to_string());
+    if tx.get_database_backend() == DatabaseBackend::Postgres {
+        user_query = user_query.lock_exclusive();
+    }
+    let Some(target_user) = user_query.one(tx).await? else {
+        return Ok(());
+    };
+    if target_user.disabled {
+        return Ok(());
+    }
 
     let target_has_admin = user_roles::Entity::find()
         .filter(user_roles::Column::UserId.eq(&target_user.id))

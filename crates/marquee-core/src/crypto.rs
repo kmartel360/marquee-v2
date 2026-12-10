@@ -273,6 +273,19 @@ fn decode_key_material(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
 
 fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut suffix_bytes = [0u8; 8];
+    let _ = SysRng.try_fill_bytes(&mut suffix_bytes);
+    let tmp_name = format!(
+        ".secret.key.{}.{:016x}.tmp",
+        std::process::id(),
+        u64::from_le_bytes(suffix_bytes)
+    );
+    let tmp_path = parent.join(tmp_name);
+
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -280,9 +293,21 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(content.as_bytes())?;
-    Ok(())
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let link_res = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    link_res
 }
 
 pub fn hash_password(password: &str) -> Result<String> {

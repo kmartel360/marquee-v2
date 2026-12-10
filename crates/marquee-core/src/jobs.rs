@@ -86,6 +86,7 @@ pub struct JobContext {
     pub payload: Value,
     pub cancel: CancellationToken,
     pub runtime: Arc<AppRuntime>,
+    attempt: i32,
     last_progress_emit: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -118,32 +119,37 @@ impl JobContext {
         }
 
         let msg_clone = message.clone();
-        self.runtime
+        let attempt = self.attempt;
+        let rows_affected = self
+            .runtime
             .db
             .write_tx(|tx| {
                 let msg = msg_clone.clone();
                 let job_id = self.job_id.as_i64();
                 Box::pin(async move {
-                    jobs::Entity::update_many()
+                    let res = jobs::Entity::update_many()
                         .col_expr(jobs::Column::ProgressCurrent, Expr::value(current))
                         .col_expr(jobs::Column::ProgressTotal, Expr::value(total))
                         .col_expr(jobs::Column::ProgressMessage, Expr::value(msg))
                         .filter(jobs::Column::Id.eq(job_id))
                         .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                        .filter(jobs::Column::Attempts.eq(attempt))
                         .exec(tx)
                         .await?;
-                    Ok::<(), CoreError>(())
+                    Ok::<u64, CoreError>(res.rows_affected)
                 })
             })
             .await?;
 
-        self.runtime.events.publish(DomainEvent::JobProgress {
-            job_id: self.job_id,
-            kind: self.kind.clone(),
-            current,
-            total,
-            message,
-        });
+        if rows_affected > 0 {
+            self.runtime.events.publish(DomainEvent::JobProgress {
+                job_id: self.job_id,
+                kind: self.kind.clone(),
+                current,
+                total,
+                message,
+            });
+        }
         Ok(())
     }
 }
@@ -180,6 +186,14 @@ impl JobEngine {
     }
 
     pub async fn enqueue(&self, req: EnqueueJobRequest) -> Result<EnqueueJobResult, CoreError> {
+        let kind = req.kind.trim().to_string();
+        if kind.is_empty() || kind.len() > 64 {
+            return Err(CoreError::validation(
+                "Job kind must be between 1 and 64 characters",
+                Some("kind"),
+            ));
+        }
+
         let now = Utc::now().fixed_offset();
         let payload_json = serde_json::to_string(&req.payload)
             .map_err(|e| CoreError::Internal(e.into()))?;
@@ -190,6 +204,14 @@ impl JobEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(ref dk) = dedup_key
+            && dk.len() > 128
+        {
+            return Err(CoreError::validation(
+                "Job dedup_key must not exceed 128 characters",
+                Some("dedup_key"),
+            ));
+        }
 
         enum InsertOutcome {
             Inserted(jobs::Model),
@@ -203,7 +225,7 @@ impl JobEngine {
                 let insert_res = self
                     .db
                     .write_tx(|tx| {
-                        let kind = req.kind.clone();
+                        let kind = kind.clone();
                         let dedup = dedup_key.clone();
                         let payload_json = payload_json.clone();
                         let created_by = req.created_by_user_id.map(|u| u.to_string());
@@ -349,9 +371,25 @@ impl JobEngine {
         } else if updated.state == JobState::Running.as_str() {
             // Close the window between `claim_next` committing `running` and `execute_claimed_job`
             // inserting its `CancellationToken`.
-            self.pending_cancellations.write().await.insert(id);
+            {
+                let mut pending = self.pending_cancellations.write().await;
+                if pending.len() >= 1024 {
+                    pending.clear();
+                }
+                pending.insert(id);
+            }
             if let Some(token) = self.active_cancellations.read().await.get(&id) {
                 token.cancel();
+                self.pending_cancellations.write().await.remove(&id);
+            } else {
+                // Re-verify DB state so a concurrent completion does not strand `id`.
+                let still_running = jobs::Entity::find_by_id(id.as_i64())
+                    .one(self.db.read().conn())
+                    .await?
+                    .is_some_and(|r| r.state == JobState::Running.as_str());
+                if !still_running {
+                    self.pending_cancellations.write().await.remove(&id);
+                }
             }
         }
 
@@ -409,48 +447,78 @@ impl JobEngine {
     /// Recover any jobs left in `running` state with expired or missing leases.
     pub async fn recover_stale_leases(&self) -> Result<u64, CoreError> {
         let now = Utc::now().fixed_offset();
-        let recovered = self
+        let recovered_ids = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let expired = jobs::Entity::find()
+                    let mut q = jobs::Entity::find()
                         .filter(jobs::Column::State.eq(JobState::Running.as_str()))
                         .filter(
                             Condition::any()
                                 .add(jobs::Column::LeasedUntil.is_null())
                                 .add(jobs::Column::LeasedUntil.lte(now)),
-                        )
-                        .all(tx)
-                        .await?;
+                        );
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
+                    }
+                    let expired = q.all(tx).await?;
 
-                    let mut count = 0u64;
+                    let mut ids = Vec::new();
                     for row in expired {
                         let can_retry = row.attempts < row.max_attempts;
                         let row_id = row.id;
                         let row_attempts = row.attempts;
-                        let mut active: jobs::ActiveModel = row.into();
-                        active.leased_until = Set(None);
+                        let mut upd = jobs::Entity::update_many().col_expr(
+                            jobs::Column::LeasedUntil,
+                            Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                        );
                         if can_retry {
-                            active.state = Set(JobState::Queued.as_str().to_string());
-                            active.run_after = Set(now);
-                            active.error_message =
-                                Set(Some("Recovered after stale lease".to_string()));
+                            upd = upd
+                                .col_expr(jobs::Column::State, Expr::value(JobState::Queued.as_str()))
+                                .col_expr(jobs::Column::RunAfter, Expr::value(now))
+                                .col_expr(
+                                    jobs::Column::ErrorMessage,
+                                    Expr::value(Some("Recovered after stale lease".to_string())),
+                                );
                         } else {
-                            active.state = Set(JobState::Failed.as_str().to_string());
-                            active.finished_at = Set(Some(now));
-                            active.error_message =
-                                Set(Some("Interrupted by stale lease / server restart".to_string()));
+                            upd = upd
+                                .col_expr(jobs::Column::State, Expr::value(JobState::Failed.as_str()))
+                                .col_expr(jobs::Column::FinishedAt, Expr::value(Some(now)))
+                                .col_expr(
+                                    jobs::Column::ErrorMessage,
+                                    Expr::value(Some(
+                                        "Interrupted by stale lease / server restart".to_string(),
+                                    )),
+                                );
                         }
-                        let _ = (row_id, row_attempts);
-                        active.update(tx).await?;
-                        count += 1;
+                        let res = upd
+                            .filter(jobs::Column::Id.eq(row_id))
+                            .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                            .filter(jobs::Column::Attempts.eq(row_attempts))
+                            .filter(
+                                Condition::any()
+                                    .add(jobs::Column::LeasedUntil.is_null())
+                                    .add(jobs::Column::LeasedUntil.lte(now)),
+                            )
+                            .exec(tx)
+                            .await?;
+                        if res.rows_affected > 0 {
+                            ids.push(JobId::new(row_id));
+                        }
                     }
-                    Ok::<u64, CoreError>(count)
+                    Ok::<Vec<JobId>, CoreError>(ids)
                 })
             })
             .await?;
 
-        if recovered > 0 {
+        let recovered = recovered_ids.len() as u64;
+        if !recovered_ids.is_empty() {
+            {
+                let mut pending = self.pending_cancellations.write().await;
+                for jid in &recovered_ids {
+                    pending.remove(jid);
+                }
+            }
             tracing::warn!(recovered, "recovered stale running jobs");
             self.notify.notify_one();
         }
@@ -641,19 +709,38 @@ impl JobEngine {
                     _ = heartbeat_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let new_lease = (Utc::now() + Duration::seconds(LEASE_DURATION_SECS)).fixed_offset();
-                        let _ = heartbeat_db.write_tx(|tx| {
+                        match heartbeat_db.write_tx(|tx| {
                             let id = job_id.as_i64();
                             Box::pin(async move {
-                                jobs::Entity::update_many()
+                                let res = jobs::Entity::update_many()
                                     .col_expr(jobs::Column::LeasedUntil, Expr::value(Some(new_lease)))
                                     .filter(jobs::Column::Id.eq(id))
                                     .filter(jobs::Column::State.eq(JobState::Running.as_str()))
                                     .filter(jobs::Column::Attempts.eq(job_attempt))
                                     .exec(tx)
                                     .await?;
-                                Ok::<(), sea_orm::DbErr>(())
+                                Ok::<u64, sea_orm::DbErr>(res.rows_affected)
                             })
-                        }).await;
+                        }).await {
+                            Ok(0) => {
+                                tracing::warn!(
+                                    job_id = %job_id,
+                                    attempt = job_attempt,
+                                    "job lease lost during heartbeat; cancelling execution"
+                                );
+                                heartbeat_cancel.cancel();
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    job_id = %job_id,
+                                    attempt = job_attempt,
+                                    error = ?err,
+                                    "job heartbeat renewal failed"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -666,6 +753,7 @@ impl JobEngine {
             payload,
             cancel: cancel.clone(),
             runtime: runtime.clone(),
+            attempt: job_attempt,
             last_progress_emit: Arc::new(Mutex::new(None)),
         };
 
@@ -743,7 +831,7 @@ impl JobEngine {
                 }
             };
 
-        let mut commit_ok = false;
+        let mut commit_applied = false;
         for attempt_idx in 0..2 {
             let db_res = self
                 .db
@@ -776,13 +864,15 @@ impl JobEngine {
                             q = q.col_expr(jobs::Column::FinishedAt, Expr::value(Some(finished_at)));
                         }
 
-                        q.filter(jobs::Column::Id.eq(job_id.as_i64()))
+                        let res = q
+                            .filter(jobs::Column::Id.eq(job_id.as_i64()))
                             .filter(jobs::Column::State.eq(JobState::Running.as_str()))
                             .filter(jobs::Column::Attempts.eq(job_attempt))
                             .exec(tx)
                             .await?;
 
-                        if final_state != JobState::Queued
+                        if res.rows_affected > 0
+                            && final_state != JobState::Queued
                             && let Some(sk) = schedule_key
                             && let Some(sched) = job_schedules::Entity::find_by_id(&sk).one(tx).await?
                         {
@@ -798,14 +888,14 @@ impl JobEngine {
                             active.update(tx).await?;
                         }
 
-                        Ok::<(), CoreError>(())
+                        Ok::<bool, CoreError>(res.rows_affected > 0)
                     })
                 })
                 .await;
 
             match db_res {
-                Ok(()) => {
-                    commit_ok = true;
+                Ok(applied) => {
+                    commit_applied = applied;
                     break;
                 }
                 Err(err) => {
@@ -823,7 +913,7 @@ impl JobEngine {
             }
         }
 
-        if !commit_ok {
+        if !commit_applied {
             return;
         }
 

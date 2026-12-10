@@ -62,13 +62,14 @@ pub fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
     {
         return true;
     }
-    let msg = err.to_string();
-    msg.contains("UNIQUE constraint failed")
-        || msg.contains("PRIMARY KEY constraint failed")
-        || msg.contains("duplicate key value violates unique constraint")
-        || msg.contains("2067")
-        || msg.contains("1555")
-        || msg.contains("23505")
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("unique constraint failed")
+        || lower.contains("primary key constraint failed")
+        || lower.contains("duplicate key value violates unique constraint")
+        || lower.contains("(code: 2067)")
+        || lower.contains("(code: 1555)")
+        || lower.contains("sqlstate(23505)")
+        || lower.contains("code: \"23505\"")
 }
 
 /// Returns `true` when a `sea_orm::DbErr` represents a SQLite or PostgreSQL foreign-key violation.
@@ -78,9 +79,10 @@ pub fn is_foreign_key_violation(err: &sea_orm::DbErr) -> bool {
     {
         return true;
     }
-    let msg = err.to_string();
-    msg.contains("FOREIGN KEY constraint failed")
-        || msg.contains("violates foreign key constraint")
-        || msg.contains("787")
-        || msg.contains("23503")
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("foreign key constraint failed")
+        || lower.contains("violates foreign key constraint")
+        || lower.contains("(code: 787)")
+        || lower.contains("sqlstate(23503)")
+        || lower.contains("code: \"23503\"")
 }

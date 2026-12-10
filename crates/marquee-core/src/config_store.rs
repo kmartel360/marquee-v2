@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -26,6 +27,7 @@ pub struct ConfigStore {
     db: DbPools,
     secret_key: Arc<SecretKey>,
     cache: Cache<String, Option<CachedSetting>>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl ConfigStore {
@@ -38,25 +40,27 @@ impl ConfigStore {
             db,
             secret_key,
             cache,
+            epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
     async fn load_entry(&self, key: &str) -> Result<Option<CachedSetting>, CoreError> {
-        let key_owned = key.to_string();
-        let db = self.db.clone();
-        self.cache
-            .try_get_with(key_owned.clone(), async move {
-                let row = settings::Entity::find_by_id(&key_owned)
-                    .one(db.read().conn())
-                    .await?;
-                Ok::<Option<CachedSetting>, CoreError>(row.map(|r| CachedSetting {
-                    schema_version: r.schema_version,
-                    value_text: r.value_text,
-                    encrypted: r.encrypted,
-                }))
-            })
-            .await
-            .map_err(|arc_err| CoreError::Internal(anyhow::anyhow!("{arc_err}")))
+        if let Some(cached) = self.cache.get(key).await {
+            return Ok(cached);
+        }
+        let before_epoch = self.epoch.load(Ordering::Acquire);
+        let row = settings::Entity::find_by_id(key)
+            .one(self.db.read().conn())
+            .await?;
+        let entry = row.map(|r| CachedSetting {
+            schema_version: r.schema_version,
+            value_text: r.value_text,
+            encrypted: r.encrypted,
+        });
+        if self.epoch.load(Ordering::Acquire) == before_epoch {
+            self.cache.insert(key.to_string(), entry.clone()).await;
+        }
+        Ok(entry)
     }
 
     fn setting_aad(key: &str) -> Vec<u8> {
@@ -68,9 +72,15 @@ impl ConfigStore {
         if let Ok(sec) = self.secret_key.decrypt_with_aad(ciphertext, &aad) {
             return Ok(sec);
         }
-        // Backward compatibility for legacy `v1:` settings encrypted without AAD.
+        if ciphertext.starts_with("v1:") {
+            return self
+                .secret_key
+                .decrypt_with_aad(ciphertext, b"")
+                .map_err(CoreError::from);
+        }
+        // Preserve the setting-bound AAD failure for non-legacy ciphertexts.
         self.secret_key
-            .decrypt_with_aad(ciphertext, b"")
+            .decrypt_with_aad(ciphertext, &aad)
             .map_err(CoreError::from)
     }
 
@@ -187,6 +197,7 @@ impl ConfigStore {
                 })
             })
             .await?;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate(key).await;
         Ok(())
     }
@@ -206,6 +217,18 @@ impl ConfigStore {
                 let k = key_owned.clone();
                 let v = value_text.clone();
                 Box::pin(async move {
+                    if !encrypted
+                        && let Some(existing) = settings::Entity::find_by_id(&k).one(tx).await?
+                        && existing.encrypted
+                    {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Setting '{k}' is encrypted; plaintext overwrites are disallowed"
+                            ),
+                            Some("key"),
+                        ));
+                    }
+
                     let model = settings::ActiveModel {
                         key: Set(k),
                         schema_version: Set(schema_version),
@@ -231,6 +254,7 @@ impl ConfigStore {
             })
             .await?;
 
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate(key).await;
         Ok(())
     }

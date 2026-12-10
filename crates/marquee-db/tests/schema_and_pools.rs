@@ -139,6 +139,21 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
         .await;
     assert!(fk_err.is_err(), "FK constraint must reject orphan library_id");
 
+    // 4b. ReadDb pool must enforce read-only access on both file-backed SQLite and PostgreSQL.
+    let ro_write_sql = format!(
+        "INSERT INTO tags (name, created_at) VALUES ('readonly-guard-check', '{now}')"
+    );
+    let ro_err = pools
+        .read()
+        .conn()
+        .execute_raw(Statement::from_string(backend, ro_write_sql))
+        .await;
+    assert!(
+        ro_err.is_err(),
+        "ReadDb pool must reject accidental writes on {:?}",
+        pools.engine()
+    );
+
     // 5. Partial unique index idx_jobs_active_dedup enforces single active job per dedup_key,
     //    and allows a new job once the first job finishes.
     let now_fixed = Utc::now().fixed_offset();

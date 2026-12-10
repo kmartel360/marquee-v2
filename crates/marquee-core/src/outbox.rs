@@ -1,17 +1,18 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use futures::FutureExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
+    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, LockBehavior, LockType},
 };
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use marquee_db::{DbPools, entities::outbox_events};
 use marquee_domain::{OutboxEventId, OutboxState};
@@ -103,33 +104,65 @@ impl OutboxDispatcher {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let expired = outbox_events::Entity::find()
+                    let mut q = outbox_events::Entity::find()
                         .filter(outbox_events::Column::State.eq(OutboxState::Processing.as_str()))
                         .filter(
                             Condition::any()
                                 .add(outbox_events::Column::LeasedUntil.is_null())
                                 .add(outbox_events::Column::LeasedUntil.lte(now_fixed)),
-                        )
-                        .all(tx)
-                        .await?;
+                        );
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
+                    }
+                    let expired = q.all(tx).await?;
 
                     let mut count = 0u64;
                     for row in expired {
                         let next_attempts = row.attempts + 1;
                         let is_dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
-                        let mut active: outbox_events::ActiveModel = row.into();
-                        active.attempts = Set(next_attempts);
-                        active.leased_until = Set(None);
-                        active.last_error =
-                            Set(Some("Recovered after stale processing lease".to_string()));
+                        let mut upd = outbox_events::Entity::update_many()
+                            .col_expr(outbox_events::Column::Attempts, Expr::value(next_attempts))
+                            .col_expr(
+                                outbox_events::Column::LeasedUntil,
+                                Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                            )
+                            .col_expr(
+                                outbox_events::Column::LastError,
+                                Expr::value(Some(
+                                    "Recovered after stale processing lease".to_string(),
+                                )),
+                            );
                         if is_dead {
-                            active.state = Set(OutboxState::Dead.as_str().to_string());
+                            upd = upd.col_expr(
+                                outbox_events::Column::State,
+                                Expr::value(OutboxState::Dead.as_str()),
+                            );
                         } else {
-                            active.state = Set(OutboxState::Pending.as_str().to_string());
-                            active.next_attempt_at = Set(now_fixed);
+                            upd = upd
+                                .col_expr(
+                                    outbox_events::Column::State,
+                                    Expr::value(OutboxState::Pending.as_str()),
+                                )
+                                .col_expr(
+                                    outbox_events::Column::NextAttemptAt,
+                                    Expr::value(now_fixed),
+                                );
                         }
-                        active.update(tx).await?;
-                        count += 1;
+
+                        let mut q_upd = upd
+                            .filter(outbox_events::Column::Id.eq(row.id))
+                            .filter(
+                                outbox_events::Column::State.eq(OutboxState::Processing.as_str()),
+                            )
+                            .filter(outbox_events::Column::Attempts.eq(row.attempts));
+                        q_upd = match row.leased_until {
+                            Some(lu) => q_upd.filter(outbox_events::Column::LeasedUntil.eq(lu)),
+                            None => q_upd.filter(outbox_events::Column::LeasedUntil.is_null()),
+                        };
+                        let res = q_upd.exec(tx).await?;
+                        if res.rows_affected > 0 {
+                            count += 1;
+                        }
                     }
                     Ok::<u64, CoreError>(count)
                 })
@@ -145,6 +178,14 @@ impl OutboxDispatcher {
     pub async fn process_batch(
         &self,
         handler: &dyn OutboxHandler,
+    ) -> Result<OutboxBatchSummary, CoreError> {
+        self.process_batch_with_shutdown(handler, None).await
+    }
+
+    pub async fn process_batch_with_shutdown(
+        &self,
+        handler: &dyn OutboxHandler,
+        shutdown: Option<&CancellationToken>,
     ) -> Result<OutboxBatchSummary, CoreError> {
         let now = Utc::now();
         let now_fixed = now.fixed_offset();
@@ -241,7 +282,73 @@ impl OutboxDispatcher {
             ..Default::default()
         };
 
-        for row in to_dispatch {
+        let mut current_lease_until = lease_until;
+        let mut lease_started = Instant::now();
+
+        for (idx, row) in to_dispatch.iter().enumerate() {
+            if shutdown.is_some_and(CancellationToken::is_cancelled) {
+                let remaining_ids: Vec<i64> = to_dispatch[idx..].iter().map(|r| r.id).collect();
+                let lease_filter = current_lease_until;
+                let _ = self
+                    .db
+                    .write_tx(|tx| {
+                        Box::pin(async move {
+                            outbox_events::Entity::update_many()
+                                .col_expr(
+                                    outbox_events::Column::State,
+                                    Expr::value(OutboxState::Pending.as_str()),
+                                )
+                                .col_expr(
+                                    outbox_events::Column::LeasedUntil,
+                                    Expr::value(
+                                        Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                                    ),
+                                )
+                                .filter(outbox_events::Column::Id.is_in(remaining_ids))
+                                .filter(
+                                    outbox_events::Column::State.eq(OutboxState::Processing.as_str()),
+                                )
+                                .filter(outbox_events::Column::LeasedUntil.eq(lease_filter))
+                                .exec(tx)
+                                .await?;
+                            Ok::<(), CoreError>(())
+                        })
+                    })
+                    .await;
+                break;
+            }
+
+            if lease_started.elapsed() >= StdDuration::from_secs((OUTBOX_LEASE_SECS as u64) / 2) {
+                let remaining_ids: Vec<i64> = to_dispatch[idx..].iter().map(|r| r.id).collect();
+                let old_lease = current_lease_until;
+                let extended_lease = (Utc::now() + Duration::seconds(OUTBOX_LEASE_SECS)).fixed_offset();
+                if self
+                    .db
+                    .write_tx(|tx| {
+                        Box::pin(async move {
+                            outbox_events::Entity::update_many()
+                                .col_expr(
+                                    outbox_events::Column::LeasedUntil,
+                                    Expr::value(Some(extended_lease)),
+                                )
+                                .filter(outbox_events::Column::Id.is_in(remaining_ids))
+                                .filter(
+                                    outbox_events::Column::State.eq(OutboxState::Processing.as_str()),
+                                )
+                                .filter(outbox_events::Column::LeasedUntil.eq(old_lease))
+                                .exec(tx)
+                                .await?;
+                            Ok::<(), CoreError>(())
+                        })
+                    })
+                    .await
+                    .is_ok()
+                {
+                    current_lease_until = extended_lease;
+                    lease_started = Instant::now();
+                }
+            }
+
             let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
             let res = match AssertUnwindSafe(handler.dispatch(&row.topic, &payload))
                 .catch_unwind()
@@ -251,6 +358,8 @@ impl OutboxDispatcher {
                 Err(_) => Err(anyhow::anyhow!("outbox handler panicked")),
             };
             let row_id = row.id;
+            let expected_attempts = row.attempts;
+            let expected_lease = current_lease_until;
             let next_attempts = row.attempts + 1;
 
             match res {
@@ -259,7 +368,7 @@ impl OutboxDispatcher {
                         .db
                         .write_tx(|tx| {
                             Box::pin(async move {
-                                outbox_events::Entity::update_many()
+                                let res = outbox_events::Entity::update_many()
                                     .col_expr(
                                         outbox_events::Column::State,
                                         Expr::value(OutboxState::Sent.as_str()),
@@ -283,22 +392,29 @@ impl OutboxDispatcher {
                                         outbox_events::Column::State
                                             .eq(OutboxState::Processing.as_str()),
                                     )
+                                    .filter(outbox_events::Column::Attempts.eq(expected_attempts))
+                                    .filter(outbox_events::Column::LeasedUntil.eq(expected_lease))
                                     .exec(tx)
                                     .await?;
-                                Ok::<(), CoreError>(())
+                                Ok::<u64, CoreError>(res.rows_affected)
                             })
                         })
                         .await;
-                    if let Err(db_err) = update_res {
-                        tracing::error!(outbox_id = row_id, error = ?db_err, "failed to mark outbox event sent");
-                    } else {
-                        summary.sent += 1;
+                    match update_res {
+                        Ok(n) if n > 0 => summary.sent += 1,
+                        Ok(_) => {
+                            tracing::warn!(outbox_id = row_id, "outbox lease lost before marking sent");
+                        }
+                        Err(db_err) => {
+                            tracing::error!(outbox_id = row_id, error = ?db_err, "failed to mark outbox event sent");
+                        }
                     }
                 }
                 Err(err) => {
                     let is_dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
                     let err_str = err.to_string();
-                    let backoff_secs = 5i64 * (1i64 << (next_attempts - 1).min(6));
+                    let exp = (next_attempts - 1).clamp(0, 6) as u32;
+                    let backoff_secs = 5i64 * (1i64 << exp);
                     let next_attempt_at = (Utc::now() + Duration::seconds(backoff_secs)).fixed_offset();
 
                     let update_res = self
@@ -333,23 +449,34 @@ impl OutboxDispatcher {
                                         Expr::value(next_attempt_at),
                                     );
                                 }
-                                q.filter(outbox_events::Column::Id.eq(row_id))
+                                let res = q
+                                    .filter(outbox_events::Column::Id.eq(row_id))
                                     .filter(
                                         outbox_events::Column::State
                                             .eq(OutboxState::Processing.as_str()),
                                     )
+                                    .filter(outbox_events::Column::Attempts.eq(expected_attempts))
+                                    .filter(outbox_events::Column::LeasedUntil.eq(expected_lease))
                                     .exec(tx)
                                     .await?;
-                                Ok::<(), CoreError>(())
+                                Ok::<u64, CoreError>(res.rows_affected)
                             })
                         })
                         .await;
-                    if let Err(db_err) = update_res {
-                        tracing::error!(outbox_id = row_id, error = ?db_err, "failed to update failed outbox event");
-                    } else if is_dead {
-                        summary.dead_lettered += 1;
-                    } else {
-                        summary.retried += 1;
+                    match update_res {
+                        Ok(n) if n > 0 => {
+                            if is_dead {
+                                summary.dead_lettered += 1;
+                            } else {
+                                summary.retried += 1;
+                            }
+                        }
+                        Ok(_) => {
+                            tracing::warn!(outbox_id = row_id, "outbox lease lost before updating retry state");
+                        }
+                        Err(db_err) => {
+                            tracing::error!(outbox_id = row_id, error = ?db_err, "failed to update failed outbox event");
+                        }
                     }
                 }
             }
@@ -381,8 +508,15 @@ impl OutboxDispatcher {
                             if rt.shutdown.is_cancelled() {
                                 break;
                             }
-                            match rt.outbox.process_batch(handler.as_ref()).await {
-                                Ok(summary) if summary.claimed >= OUTBOX_BATCH_SIZE as usize => {
+                            match rt
+                                .outbox
+                                .process_batch_with_shutdown(handler.as_ref(), Some(&rt.shutdown))
+                                .await
+                            {
+                                Ok(summary)
+                                    if summary.claimed + summary.coalesced
+                                        >= OUTBOX_BATCH_SIZE as usize =>
+                                {
                                     tokio::task::yield_now().await;
                                 }
                                 Ok(_) => break,

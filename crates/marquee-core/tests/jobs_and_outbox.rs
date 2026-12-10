@@ -573,3 +573,293 @@ async fn library_service_validates_paths_and_tags_list() {
     assert_eq!(renamed.libraries, 1);
     rt.libraries.delete(lib.id).await.unwrap();
 }
+
+#[tokio::test]
+async fn phase_2h3a_hardening_regression_tests() {
+    use marquee_core::{
+        CoreError, CreateLibraryInput, JobContext, JobHandler, SetupRequest, UpdateLibraryInput,
+        error::{is_foreign_key_violation, is_unique_violation},
+    };
+    use marquee_db::entities::settings;
+    use marquee_domain::{MediaType, MinimumAvailability, MonitorPreset, ScanProfileMode};
+    use tokio_util::sync::CancellationToken;
+
+    let (dir, rt) = test_runtime().await;
+
+    // 1. ConfigStore must reject v2 empty-AAD secret transplant and set_raw downgrade.
+    let transplanted = rt.secret_key.encrypt("other-table-secret").unwrap();
+    rt.db
+        .write_tx(|tx| {
+            let val = transplanted.clone();
+            Box::pin(async move {
+                settings::ActiveModel {
+                    key: Set("transplanted.secret".to_string()),
+                    schema_version: Set(1),
+                    value_text: Set(val),
+                    encrypted: Set(true),
+                    updated_at: Set(Utc::now().fixed_offset()),
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        rt.config_store.get_secret("transplanted.secret").await.is_err(),
+        "empty-AAD v2 ciphertext must not decrypt via ConfigStore"
+    );
+
+    rt.config_store
+        .set_secret("protected.key", &secrecy::SecretString::from("v1"), 1)
+        .await
+        .unwrap();
+    let downgrade = rt.config_store.set_raw("protected.key", "plain", 2).await;
+    assert!(
+        matches!(downgrade, Err(CoreError::Validation { .. })),
+        "set_raw must not downgrade an encrypted setting"
+    );
+
+    // 2. is_unique_violation / is_foreign_key_violation avoid bare-number false positives.
+    assert!(!is_foreign_key_violation(&sea_orm::DbErr::Custom(
+        "connection refused on port 787".to_string()
+    )));
+    assert!(!is_unique_violation(&sea_orm::DbErr::Custom(
+        "timeout after 2067ms".to_string()
+    )));
+    assert!(is_unique_violation(&sea_orm::DbErr::Custom(
+        "error returned from database: (code: 2067)".to_string()
+    )));
+    assert!(is_foreign_key_violation(&sea_orm::DbErr::Custom(
+        "SQLSTATE(23503)".to_string()
+    )));
+
+    // 3. Length bounds on email, job kind, and dedup_key return Validation.
+    let long_email = format!("{}@example.com", "a".repeat(250));
+    assert!(matches!(
+        rt.auth
+            .initial_setup(
+                SetupRequest {
+                    username: "admin2h3".to_string(),
+                    email: Some(long_email),
+                    password: "super-strong-password".to_string(),
+                },
+                None,
+                None,
+            )
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        rt.jobs
+            .enqueue(EnqueueJobRequest {
+                kind: "k".repeat(65),
+                queue_class: QueueClass::Fast,
+                dedup_key: None,
+                priority: 0,
+                payload: json!({}),
+                max_attempts: 1,
+                created_by_user_id: None,
+            })
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        rt.jobs
+            .enqueue(EnqueueJobRequest {
+                kind: "session_cleanup".to_string(),
+                queue_class: QueueClass::Fast,
+                dedup_key: Some("d".repeat(129)),
+                priority: 0,
+                payload: json!({}),
+                max_attempts: 1,
+                created_by_user_id: None,
+            })
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // 4. LibraryService update Explicit invariant + 65th root folder cap.
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Lib2H3".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/root0".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let bad_upd = rt
+        .libraries
+        .update(
+            lib.id,
+            UpdateLibraryInput {
+                scan_quality_profile_mode: Some(ScanProfileMode::Explicit),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(bad_upd, Err(CoreError::Validation { .. })));
+
+    for idx in 1..64 {
+        rt.libraries
+            .add_root_folder(lib.id, &format!("/media/root{idx}"), false)
+            .await
+            .unwrap();
+    }
+    let folder_65 = rt
+        .libraries
+        .add_root_folder(lib.id, "/media/root64", false)
+        .await;
+    assert!(matches!(folder_65, Err(CoreError::Validation { .. })));
+
+    // 5. Outbox mid-batch cancellation immediately releases remaining rows to pending.
+    let token = CancellationToken::new();
+    struct CancelAfterFirst {
+        token: CancellationToken,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl OutboxHandler for CancelAfterFirst {
+        async fn dispatch(&self, _topic: &str, _payload: &Value) -> Result<(), anyhow::Error> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.token.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    let (ev1, ev2) = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let a = OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "t.1".to_string(),
+                        dedup_key: None,
+                        payload: json!({}),
+                    },
+                )
+                .await?;
+                let b = OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: "t.2".to_string(),
+                        dedup_key: None,
+                        payload: json!({}),
+                    },
+                )
+                .await?;
+                Ok::<_, sea_orm::DbErr>((a, b))
+            })
+        })
+        .await
+        .unwrap();
+    let cancel_handler = CancelAfterFirst {
+        token: token.clone(),
+        calls: AtomicUsize::new(0),
+    };
+    let s = rt
+        .outbox
+        .process_batch_with_shutdown(&cancel_handler, Some(&token))
+        .await
+        .unwrap();
+    assert_eq!(s.sent, 1);
+    assert_eq!(cancel_handler.calls.load(Ordering::SeqCst), 1);
+    let r1 = outbox_events::Entity::find_by_id(ev1.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let r2 = outbox_events::Entity::find_by_id(ev2.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.state, OutboxState::Sent.as_str());
+    assert_eq!(r2.state, OutboxState::Pending.as_str());
+    assert!(r2.leased_until.is_none());
+
+    // 6. Zombie job completion fencing: externally recovered/succeeded job is not overwritten.
+    struct FenceStealingHandler;
+    #[async_trait]
+    impl JobHandler for FenceStealingHandler {
+        async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+            use sea_orm::{ColumnTrait, QueryFilter, sea_query::Expr};
+            ctx.runtime
+                .db
+                .write_tx(|tx| {
+                    let jid = ctx.job_id.as_i64();
+                    Box::pin(async move {
+                        jobs::Entity::update_many()
+                            .col_expr(jobs::Column::State, Expr::value(JobState::Succeeded.as_str()))
+                            .col_expr(
+                                jobs::Column::LeasedUntil,
+                                Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                            )
+                            .filter(jobs::Column::Id.eq(jid))
+                            .exec(tx)
+                            .await
+                    })
+                })
+                .await?;
+            anyhow::bail!("zombie failure after lease lost")
+        }
+    }
+    rt.jobs
+        .register_handler("fence_test", Arc::new(FenceStealingHandler))
+        .await;
+    let fenced_job = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: "fence_test".to_string(),
+            queue_class: QueueClass::Fast,
+            dedup_key: None,
+            priority: 0,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = rt.events.subscribe();
+    rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
+    let view = rt.jobs.get(fenced_job.job_id).await.unwrap();
+    assert_eq!(view.state, JobState::Succeeded);
+    while let Ok(ev) = rx.try_recv() {
+        assert_ne!(ev.event_name(), "job.failed");
+    }
+
+    // 7. Concurrent SecretKey::load_or_create yields identical 32-byte key across threads.
+    let key_dir = dir.path().join("concurrent_keys");
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let p = key_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let k = SecretKey::load_or_create(None, &p).unwrap();
+            k.encrypt_with_aad("x", b"aad")
+        }));
+    }
+    let first_ct = handles.remove(0).join().unwrap().unwrap();
+    let k0 = SecretKey::load_or_create(None, &key_dir).unwrap();
+    assert_eq!(
+        k0.decrypt_with_aad(&first_ct, b"aad").unwrap().expose_secret(),
+        "x"
+    );
+    for h in handles {
+        let ct = h.join().unwrap().unwrap();
+        assert_eq!(k0.decrypt_with_aad(&ct, b"aad").unwrap().expose_secret(), "x");
+    }
+}

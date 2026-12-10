@@ -50,6 +50,7 @@ pub struct DbPools {
     reader: DatabaseConnection,
     writer: DatabaseConnection,
     engine: DbEngine,
+    is_in_memory_sqlite: bool,
 }
 
 impl DbPools {
@@ -137,6 +138,7 @@ impl DbPools {
                 reader,
                 writer,
                 engine: DbEngine::Sqlite,
+                is_in_memory_sqlite: is_memory,
             };
             seed::seed_defaults(&pools)
                 .await
@@ -145,8 +147,9 @@ impl DbPools {
             tracing::info!(engine = ?pools.engine, "database connected, migrated, and seeded");
             Ok(pools)
         } else {
-            let mut opts = ConnectOptions::new(trimmed.to_string());
-            opts.connect_timeout(Duration::from_secs(10))
+            let mut writer_opts = ConnectOptions::new(trimmed.to_string());
+            writer_opts
+                .connect_timeout(Duration::from_secs(10))
                 .acquire_timeout(Duration::from_secs(10))
                 .idle_timeout(Duration::from_secs(300))
                 .max_lifetime(Duration::from_secs(1800))
@@ -154,18 +157,34 @@ impl DbPools {
                 .max_connections(20)
                 .min_connections(1);
 
-            let conn = Database::connect(opts)
+            let writer = Database::connect(writer_opts)
                 .await
                 .context("Failed to connect to PostgreSQL database")?;
 
-            Migrator::up(&conn, None)
+            Migrator::up(&writer, None)
                 .await
                 .context("Failed to run PostgreSQL migrations")?;
 
+            let reader_url = build_postgres_reader_url(trimmed)?;
+            let mut reader_opts = ConnectOptions::new(reader_url);
+            reader_opts
+                .connect_timeout(Duration::from_secs(10))
+                .acquire_timeout(Duration::from_secs(10))
+                .idle_timeout(Duration::from_secs(300))
+                .max_lifetime(Duration::from_secs(1800))
+                .sqlx_logging(false)
+                .max_connections(20)
+                .min_connections(1);
+
+            let reader = Database::connect(reader_opts)
+                .await
+                .context("Failed to connect to PostgreSQL read-only pool")?;
+
             let pools = Self {
-                reader: conn.clone(),
-                writer: conn,
+                reader,
+                writer,
                 engine: DbEngine::Postgres,
+                is_in_memory_sqlite: false,
             };
             seed::seed_defaults(&pools)
                 .await
@@ -259,12 +278,46 @@ impl DbPools {
 
     /// Perform best-effort maintenance/checkpointing and close pools on final process exit.
     pub async fn close_gracefully(&self) {
-        self.checkpoint().await;
-        let _ = self.reader.clone().close().await;
-        if self.engine == DbEngine::Sqlite {
+        if self.engine == DbEngine::Sqlite && !self.is_in_memory_sqlite {
+            // Close reader snapshots first so WAL checkpoint can truncate cleanly.
+            let _ = self.reader.clone().close().await;
+            self.checkpoint().await;
             let _ = self.writer.clone().close().await;
+        } else {
+            self.checkpoint().await;
+            let _ = self.reader.clone().close().await;
+            if self.engine == DbEngine::Postgres {
+                let _ = self.writer.clone().close().await;
+            }
         }
     }
+}
+
+fn build_postgres_reader_url(raw: &str) -> Result<String> {
+    let mut parsed = url::Url::parse(raw).context("Invalid PostgreSQL database URL")?;
+    let mut existing_options: Option<String> = None;
+    let mut preserved = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        if k == "options" {
+            existing_options = Some(v.into_owned());
+        } else {
+            preserved.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    let ro_flag = "-c default_transaction_read_only=on";
+    let merged_options = match existing_options {
+        Some(prev) if !prev.trim().is_empty() => format!("{prev} {ro_flag}"),
+        _ => ro_flag.to_string(),
+    };
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in preserved {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("options", &merged_options);
+    }
+    Ok(parsed.to_string())
 }
 
 fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
