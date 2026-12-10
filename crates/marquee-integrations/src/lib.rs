@@ -1,5 +1,6 @@
 pub mod downloads;
 pub mod http;
+pub mod indexers;
 pub mod media_servers;
 pub mod mediainfo;
 pub mod notifications;
@@ -7,10 +8,9 @@ pub mod resilience;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use marquee_domain::{DownloadProtocol, MediaType};
+use marquee_domain::MediaType;
 
 pub use downloads::{
     AddDownloadRequest, AddDownloadResult, ClientConnection, ClientTestResult, DownloadClient,
@@ -21,6 +21,14 @@ pub use downloads::{
 pub use http::{
     HttpClientFactory, is_blocked_metadata_ip, redact_additional_params, redact_url_secrets,
     reject_cloud_metadata_url, same_url_origin,
+};
+pub use indexers::{
+    HttpIndexerClient, IndexerCapabilities, IndexerCategory, IndexerClient, IndexerConfig,
+    IndexerError, ProwlarrClient, ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag, RawRelease,
+    SearchQueryParams, SyncedProwlarrDownloadClient, SyncedProwlarrIndexer,
+    build_api_url_with_path, build_client_url, fetch_rss_feed, indexer_matches_tags,
+    is_masked_secret, is_prowlarr_proxy_url, normalize_torznab_flag, parse_caps_xml,
+    parse_rss_xml, probe_capabilities, resolve_search_categories, search_indexer,
 };
 pub use media_servers::{
     HttpMediaServerClient, MediaServerClient, MediaServerEvent, MediaServerTestResult, PathMapping,
@@ -34,49 +42,8 @@ pub use notifications::{
 pub use resilience::{HttpResilience, TransientError, is_transient_status};
 
 // ============================================================================
-// Phase 2B-2 Forward-Compatible Contracts (Indexers & Metadata Providers)
+// Phase 2B-2b Forward-Compatible Contracts (Metadata Providers)
 // ============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexerCapabilities {
-    pub supports_movies: bool,
-    pub supports_tv: bool,
-    pub supports_anime: bool,
-    pub categories: Vec<i32>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SearchQueryParams {
-    pub query: Option<String>,
-    pub media_type: Option<MediaType>,
-    pub tmdb_id: Option<i32>,
-    pub tvdb_id: Option<i32>,
-    pub imdb_id: Option<String>,
-    pub season: Option<i32>,
-    pub episode: Option<i32>,
-    pub categories: Vec<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RawRelease {
-    pub guid: String,
-    pub title: String,
-    pub download_url: String,
-    pub info_url: Option<String>,
-    pub protocol: DownloadProtocol,
-    pub size_bytes: Option<i64>,
-    pub seeders: Option<i32>,
-    pub peers: Option<i32>,
-    pub published_at: Option<DateTime<Utc>>,
-    pub flags: Vec<String>,
-}
-
-#[async_trait]
-pub trait IndexerClient: Send + Sync {
-    async fn capabilities(&self) -> Result<IndexerCapabilities>;
-    async fn search(&self, query: &SearchQueryParams) -> Result<Vec<RawRelease>>;
-    async fn rss(&self, categories: &[i32]) -> Result<Vec<RawRelease>>;
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSearchResult {

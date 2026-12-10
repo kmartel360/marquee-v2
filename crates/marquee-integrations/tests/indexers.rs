@@ -1,0 +1,357 @@
+use chrono::{Duration as ChronoDuration, Utc};
+use marquee_domain::{DownloadClientType, DownloadProtocol, IndexerProtocol, MediaType};
+use marquee_integrations::http::HttpClientFactory;
+use marquee_integrations::indexers::{
+    HttpIndexerClient, IndexerClient, IndexerConfig, ProwlarrClient, SearchQueryParams,
+    build_api_url_with_path, build_client_url, is_prowlarr_proxy_url, normalize_torznab_flag,
+    parse_rss_xml,
+};
+use marquee_integrations::resilience::HttpResilience;
+use secrecy::SecretString;
+use serde_json::json;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn torznab_caps_and_three_stage_tv_fallback_and_xml_parsing() {
+    let srv = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "caps"))
+        .and(query_param("apikey", "idx-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server title="AnimeTracker" />
+  <searching>
+    <search available="yes" />
+    <movie-search available="yes" />
+    <tv-search available="yes" />
+  </searching>
+  <categories>
+    <category id="5000" name="TV">
+      <subcat id="5070" name="Anime" />
+    </category>
+  </categories>
+</caps>"#,
+        ))
+        .mount(&srv)
+        .await;
+
+    // Stage 1: t=tvsearch&tvdbid=81189&season=1&ep=2 (no q!) -> error 202 (unsupported param)
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "81189"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="202" description="No such param" />"#),
+        )
+        .mount(&srv)
+        .await;
+
+    // Stage 2: t=tvsearch&q=Frieren -> also returns 201 to test Stage 2 -> Stage 3 fallthrough
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("q", "Frieren"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="201" description="Incorrect parameter" />"#),
+        )
+        .mount(&srv)
+        .await;
+
+    // Stage 3: t=search&q=Frieren S01E02 (keeps extra params, ignores reserved t/apikey override)
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title><![CDATA[[SubsPlease] Frieren - 02 (1080p) & Extended]]></title>
+      <guid>urn:guid:1</guid>
+      <link>https://tracker.local/dl/1.torrent</link>
+      <comments>https://tracker.local/details/1</comments>
+      <pubDate>Mon, 01 Dec 2025 12:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&amp;dn=test" length="1500000000" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="5070" />
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="peers" value="50" />
+      <torznab:attr name="grabs" value="120" />
+      <torznab:attr name="downloadvolumefactor" value="0" />
+      <torznab:attr name="uploadvolumefactor" value="2" />
+      <torznab:attr name="flags" value="fl,internal,golden_popcorn" />
+      <torznab:attr name="imdb" value="tt1234567" />
+      <torznab:attr name="language" value="Japanese" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Frieren S01E02"))
+        .and(query_param("apikey", "idx-secret"))
+        .and(query_param("custom", "ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_xml))
+        .mount(&srv)
+        .await;
+
+    let client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "idx-1".to_string(),
+            name: "AnimeTracker".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: srv.uri(),
+            api_path: None,
+            api_key: Some(SecretString::new("idx-secret".into())),
+            categories: vec![2000, 5070],
+            rate_limit_per_min: Some(10),
+            additional_params: Some("?t=evil&apikey=evil&custom=ok".to_string()),
+            retention_days: None,
+            allow_insecure_tls: false,
+        },
+    );
+
+    let caps = client.capabilities().await.expect("caps");
+    assert_eq!(caps.server_title.as_deref(), Some("AnimeTracker"));
+    assert!(caps.supports_anime);
+    assert_eq!(caps.categories.len(), 2);
+
+    let results = client
+        .search(&SearchQueryParams {
+            query: Some("Frieren".to_string()),
+            media_type: Some(MediaType::Anime),
+            tvdb_id: Some(81189),
+            season: Some(1),
+            episode: Some(2),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback search succeeded");
+
+    assert_eq!(results.len(), 1);
+    let rel = &results[0];
+    assert_eq!(rel.title, "[SubsPlease] Frieren - 02 (1080p) & Extended");
+    assert_eq!(rel.protocol, DownloadProtocol::Torrent);
+    assert_eq!(rel.seeders, Some(42));
+    assert_eq!(rel.grabs, Some(120));
+    assert_eq!(
+        rel.info_hash.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    assert!(rel.is_freeleech);
+    assert!(rel.flags.contains(&"G_Freeleech".to_string()));
+    assert!(rel.flags.contains(&"G_DoubleUpload".to_string()));
+    assert!(rel.flags.contains(&"G_Internal".to_string()));
+    assert!(rel.flags.contains(&"PTP_Golden".to_string()));
+    assert_eq!(rel.imdb_id.as_deref(), Some("tt1234567"));
+    assert_eq!(rel.language.as_deref(), Some("Japanese"));
+}
+
+#[tokio::test]
+async fn newznab_retention_torrent_rss_and_rate_limit_work() {
+    let srv = MockServer::start().await;
+    let now = Utc::now();
+    let fresh_date = (now - ChronoDuration::hours(12)).to_rfc2822();
+    let old_date = (now - ChronoDuration::days(30)).to_rfc2822();
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<rss><channel>
+  <item>
+    <title>Dune.2024.1080p.WEB-DL</title>
+    <link>https://nzb.local/1.nzb</link>
+    <pubDate>{fresh_date}</pubDate>
+  </item>
+  <item>
+    <title>Old.Dune.2024.1080p.WEB-DL</title>
+    <link>https://nzb.local/2.nzb</link>
+    <pubDate>{old_date}</pubDate>
+  </item>
+</channel></rss>"#
+        )))
+        .mount(&srv)
+        .await;
+
+    let resilience = HttpResilience::new();
+    let nzb = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        resilience.clone(),
+        IndexerConfig {
+            id: "nzb-rl".to_string(),
+            name: "NZB".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: Some(1),
+            additional_params: None,
+            retention_days: Some(7),
+            allow_insecure_tls: false,
+        },
+    );
+
+    let items = nzb
+        .search(&SearchQueryParams {
+            query: Some("Dune".to_string()),
+            media_type: Some(MediaType::Movie),
+            ..Default::default()
+        })
+        .await
+        .expect("newznab search");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Dune.2024.1080p.WEB-DL");
+
+    // 2nd immediate search hits instance-scoped rate limiter
+    assert!(
+        nzb.search(&SearchQueryParams::default())
+            .await
+            .expect_err("rate limit should block 2nd call")
+            .to_string()
+            .contains("Rate limit")
+    );
+
+    // TorrentRSS filters in memory and does not falsely trigger on nested <error> text
+    let rss_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item><title>Alpha.Movie.2024</title><link>https://ex/1.torrent</link><description><error>ignored</error></description></item>
+  <item><title>Beta.Show.2024</title><link>https://ex/2.torrent</link></item>
+</channel></rss>"#,
+        ))
+        .mount(&rss_srv)
+        .await;
+
+    let rss_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        resilience,
+        IndexerConfig {
+            id: "rss-1".to_string(),
+            name: "RSS".to_string(),
+            protocol: IndexerProtocol::TorrentRss,
+            base_url: format!("{}/feed.xml", rss_srv.uri()),
+            api_path: None,
+            api_key: None,
+            categories: vec![],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+        },
+    );
+    let rss_hits = rss_client
+        .search(&SearchQueryParams {
+            query: Some("alpha".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("rss filter");
+    assert_eq!(rss_hits.len(), 1);
+    assert_eq!(rss_hits[0].title, "Alpha.Movie.2024");
+}
+
+#[tokio::test]
+async fn prowlarr_snapshot_sync_and_url_helpers() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .and(header("X-Api-Key", "prowlarr-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Prowlarr",
+            "version": "1.30.2"
+        })))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .and(header("X-Api-Key", "prowlarr-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "label": "flaresolverr" }
+        ])))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 12,
+                "name": "Nyaa",
+                "enable": true,
+                "protocol": "torrent",
+                "priority": 10,
+                "tags": [1],
+                "fields": [{ "name": "minimumSeeders", "value": 2 }],
+                "capabilities": { "categories": [{ "id": 5070 }, { "id": 9999 }] }
+            }
+        ])))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "qBit",
+                "enable": true,
+                "implementation": "QBittorrent",
+                "priority": 1,
+                "tags": [],
+                "fields": [
+                    { "name": "host", "value": "::1" },
+                    { "name": "port", "value": 8080 },
+                    { "name": "password", "value": "********" },
+                    { "name": "movieCategory", "value": "movies" }
+                ]
+            }
+        ])))
+        .mount(&srv)
+        .await;
+
+    let prowlarr = ProwlarrClient::new(
+        HttpClientFactory::new_default(),
+        srv.uri(),
+        SecretString::new("prowlarr-key".into()),
+        false,
+    )
+    .expect("valid prowlarr client");
+
+    let snap = prowlarr.fetch_snapshot().await.expect("snapshot");
+    assert_eq!(snap.indexers.len(), 1);
+    assert_eq!(snap.indexers[0].proxy_url, format!("{}/12/api", srv.uri()));
+    assert_eq!(snap.indexers[0].categories, vec![5070]);
+    assert_eq!(snap.indexers[0].minimum_seeders, 2);
+    assert_eq!(snap.indexers[0].prowlarr_remote_labels, vec!["flaresolverr"]);
+
+    assert_eq!(snap.download_clients.len(), 1);
+    assert_eq!(snap.download_clients[0].base_url, "http://[::1]:8080");
+    assert!(snap.download_clients[0].secret.is_none());
+    assert!(snap.download_clients[0].secret_was_masked);
+    assert_eq!(snap.download_clients[0].movie_category, "movies");
+    assert!(!snap.warnings.is_empty());
+
+    assert_eq!(
+        build_api_url_with_path("http://prowlarr:9696/12/api", None),
+        "http://prowlarr:9696/12/api"
+    );
+    assert!(is_prowlarr_proxy_url(
+        "http://prowlarr:9696/12/api",
+        "http://prowlarr:9696"
+    ));
+    assert_eq!(normalize_torznab_flag("fl"), "G_Freeleech");
+    assert_eq!(
+        build_client_url(
+            DownloadClientType::Rtorrent,
+            &[json!({ "name": "host", "value": "seedbox" })]
+        )
+        .unwrap(),
+        "http://seedbox:8080/RPC2"
+    );
+    assert!(parse_rss_xml("<rss/>", IndexerProtocol::Torznab).is_ok());
+}
