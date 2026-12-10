@@ -1,22 +1,19 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::parser::parse_release_name;
+use crate::parser::{ParsedRelease, parse_release_name};
 
 static RE_MULTI_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s{2,}").unwrap());
 static RE_EMPTY_BRACKETS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\s*\]|\(\s*\)|\{\s*\}").unwrap());
-static RE_EMPTY_PREFIX_WRAPPER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{[A-Za-z0-9_-]+-\s*\}|\[[A-Za-z0-9_-]+-\s*\]").unwrap());
 static RE_SEASON_EP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)S\{Season(?::(0+))?\}E\{Episode(?::(0+))?\}").unwrap()
 });
-static RE_GENERIC_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{([A-Za-z0-9 _:-]+)\}").unwrap());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -313,13 +310,23 @@ pub fn render_movie_folder(config: &MediaManagementConfig, ctx: &NamingContext) 
     }
 }
 
+fn sanitize_extension(extension: &str) -> String {
+    extension
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect()
+}
+
 /// Render a movie file name (including `.ext`).
 pub fn render_movie_filename(
     config: &MediaManagementConfig,
     ctx: &NamingContext,
     extension: &str,
 ) -> String {
-    let ext = extension.trim_start_matches('.');
+    let ext = sanitize_extension(extension);
     let stem = if config.rename_movies {
         let rendered = render_template(&config.movie_file_format, config, ctx);
         let sanitized = sanitize_segment(&rendered, config);
@@ -372,7 +379,7 @@ pub fn render_season_folder(config: &MediaManagementConfig, season_number: i32) 
         if season_number == 0 {
             "Specials".to_string()
         } else {
-            format!("Season {:02}", season_number)
+            format!("Season {:02}", season_number.max(0))
         }
     } else {
         sanitized
@@ -393,7 +400,7 @@ pub fn render_episode_filename(
     kind: EpisodeFormatKind,
     extension: &str,
 ) -> String {
-    let ext = extension.trim_start_matches('.');
+    let ext = sanitize_extension(extension);
     let stem = if config.rename_episodes {
         let template = match kind {
             EpisodeFormatKind::Standard => &config.standard_episode_format,
@@ -536,91 +543,69 @@ pub fn generate_previews(config: &MediaManagementConfig) -> NamingPreviewSet {
     }
 }
 
-/// Core template expander.
+/// Core single-pass template expander (nested `{prefix-{Token}}` wrappers are expanded
+/// structurally without re-scanning already substituted user metadata values).
 pub fn render_template(
     template: &str,
     config: &MediaManagementConfig,
     ctx: &NamingContext,
 ) -> String {
-    let mut out = template.to_string();
-
-    // 1. Handle combined S{Season:00}E{Episode:00} for multi-episode formatting.
     let ep_list = normalized_episodes(ctx);
-    if let Some(season) = ctx.season
-        && !ep_list.is_empty()
-    {
-        out = RE_SEASON_EP_TOKEN
-            .replace_all(&out, |caps: &regex::Captures| {
-                let s_width = caps.get(1).map(|m| m.as_str().len()).unwrap_or(1);
-                let e_width = caps.get(2).map(|m| m.as_str().len()).unwrap_or(1);
-                format_season_episodes(
-                    season,
-                    &ep_list,
-                    s_width,
-                    e_width,
-                    config.multi_episode_style,
-                )
-            })
-            .into_owned();
-    }
 
-    // 2. Build token map (case-insensitive lookup).
-    let tokens = build_token_map(ctx);
-
-    // 3. Expand inner tokens (run up to 2 passes to handle nested wrappers like `{edition-{Edition}}`).
-    for _ in 0..2 {
-        let next = RE_GENERIC_TOKEN
-            .replace_all(&out, |caps: &regex::Captures| {
-                let raw = caps[1].trim();
-                let key = raw.to_ascii_lowercase();
-                if let Some(val) = tokens.get(&key) {
-                    return val.clone();
-                }
-
-                // Handle padded numeric tokens like `Season:00`, `Episode:00`, `Absolute:000`
-                if let Some((name, pad)) = key.split_once(':') {
-                    let width = pad.len();
-                    let num = match name.trim() {
-                        "season" => ctx.season,
-                        "episode" => ctx.episode.or_else(|| ep_list.first().copied()),
-                        "absolute" => ctx.absolute_episode,
-                        _ => None,
-                    };
-                    if let Some(n) = num {
-                        return format!("{n:0>width$}");
-                    }
-                    return String::new();
-                }
-
-                // Preserve Plex/Jellyfin literal tag wrappers like `{tmdb-693134}` or `{edition-IMAX}`
-                if raw.contains('-') {
-                    return format!("{{{raw}}}");
-                }
-
-                String::new()
-            })
-            .into_owned();
-        if next == out {
-            break;
+    // 1. Handle combined S{Season:00}E{Episode:00} for multi-episode formatting (or omit if no episode).
+    let stage1: Cow<'_, str> = if RE_SEASON_EP_TOKEN.is_match(template) {
+        if let Some(season) = ctx.season {
+            if ep_list.is_empty() {
+                RE_SEASON_EP_TOKEN.replace_all(template, "")
+            } else {
+                RE_SEASON_EP_TOKEN.replace_all(template, |caps: &regex::Captures| {
+                    let s_width = caps.get(1).map(|m| m.as_str().len()).unwrap_or(1).min(8);
+                    let e_width = caps.get(2).map(|m| m.as_str().len()).unwrap_or(1).min(8);
+                    format_season_episodes(
+                        season.max(0),
+                        &ep_list,
+                        s_width,
+                        e_width,
+                        config.multi_episode_style,
+                    )
+                })
+            }
+        } else {
+            RE_SEASON_EP_TOKEN.replace_all(template, "")
         }
-        out = next;
-    }
+    } else {
+        Cow::Borrowed(template)
+    };
 
-    // 4. Clean up empty wrappers: `{edition-}`, `{tmdb-}`, `[tmdbid-]`, `[]`, `()`, `{}`.
-    out = RE_EMPTY_PREFIX_WRAPPER.replace_all(&out, "").into_owned();
+    // 2. Single-pass structural `{...}` token expansion (lazy lookup, no regex injection).
+    let parsed_orig: OnceCell<ParsedRelease> = OnceCell::new();
+    let mut out = expand_braced_tokens(&stage1, ctx, &ep_list, &parsed_orig);
+
+    // 3. Remove empty bracketed tags `[ ]`, `( )`, `{ }` and interior padding inside brackets.
     for _ in 0..3 {
-        let cleaned = RE_EMPTY_BRACKETS.replace_all(&out, "").into_owned();
+        let cleaned = RE_EMPTY_BRACKETS.replace_all(&out, "");
         if cleaned == out {
             break;
         }
-        out = cleaned;
+        out = cleaned.into_owned();
+    }
+    while out.contains("[ ") {
+        out = out.replace("[ ", "[");
+    }
+    while out.contains(" ]") {
+        out = out.replace(" ]", "]");
+    }
+    while out.contains("( ") {
+        out = out.replace("( ", "(");
+    }
+    while out.contains(" )") {
+        out = out.replace(" )", ")");
     }
 
-    // 5. Collapse whitespace & trim dangling separators like trailing `-` when Release Group is empty.
+    // 4. Collapse whitespace & trim dangling separators like trailing `-` when Release Group is empty.
     out = RE_MULTI_SPACE.replace_all(&out, " ").into_owned();
     out = out.trim().to_string();
     while out.ends_with('-') || out.ends_with('.') {
-        // Keep trailing dot only if it's part of something meaningful; filenames shouldn't end with `-` or `.`
         out = out.trim_end_matches(['-', '.', ' ']).to_string();
     }
     while out.starts_with('-') {
@@ -634,9 +619,76 @@ pub fn render_template(
     out
 }
 
+fn expand_braced_tokens(
+    input: &str,
+    ctx: &NamingContext,
+    ep_list: &[i32],
+    parsed_orig: &OnceCell<ParsedRelease>,
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            let mut has_nested = false;
+            while j < bytes.len() && depth > 0 {
+                if bytes[j] == b'{' {
+                    depth += 1;
+                    has_nested = true;
+                } else if bytes[j] == b'}' {
+                    depth -= 1;
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                let inner = &input[i + 1..j];
+                if has_nested {
+                    let expanded_inner = expand_braced_tokens(inner, ctx, ep_list, parsed_orig);
+                    let trimmed = expanded_inner.trim();
+                    if let Some((_, val)) = trimmed.split_once('-') {
+                        if !val.trim().is_empty() {
+                            out.push('{');
+                            out.push_str(trimmed);
+                            out.push('}');
+                        }
+                    } else if !trimmed.is_empty() {
+                        out.push('{');
+                        out.push_str(trimmed);
+                        out.push('}');
+                    }
+                } else {
+                    let raw = inner.trim();
+                    if let Some(val) = resolve_token(raw, ctx, ep_list, parsed_orig) {
+                        out.push_str(&val);
+                    } else if let Some((prefix, val)) = raw.split_once('-')
+                        && !prefix.trim().is_empty()
+                        && !val.trim().is_empty()
+                    {
+                        out.push('{');
+                        out.push_str(raw);
+                        out.push('}');
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn normalized_episodes(ctx: &NamingContext) -> Vec<i32> {
-    let mut eps = ctx.episodes.clone();
-    if let Some(ep) = ctx.episode
+    let mut eps: Vec<i32> = ctx.episodes.iter().copied().filter(|&e| e >= 0).collect();
+    if let Some(ep) = ctx.episode.filter(|&e| e >= 0)
         && !eps.contains(&ep)
     {
         eps.push(ep);
@@ -694,142 +746,131 @@ fn format_season_episodes(
     }
 }
 
-fn build_token_map(ctx: &NamingContext) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-
-    let clean_title = make_clean_title(&ctx.title);
-    let title_the = make_title_the(&ctx.title);
-    let year_str = ctx.year.map(|y| y.to_string()).unwrap_or_default();
-    let quality_full =
-        format_quality_full(ctx.quality_source.as_deref(), ctx.resolution.as_deref());
-    let hdr_type = ctx.hdr_format.clone().unwrap_or_default();
-    let hdr_basic = if hdr_type.is_empty() {
-        String::new()
-    } else {
-        "HDR".to_string()
+fn resolve_token(
+    raw: &str,
+    ctx: &NamingContext,
+    ep_list: &[i32],
+    parsed_orig: &OnceCell<ParsedRelease>,
+) -> Option<String> {
+    let key = raw.to_ascii_lowercase();
+    let val = match key.as_str() {
+        "movie title" | "series title" => ctx.title.clone(),
+        "movie cleantitle" | "series cleantitle" => make_clean_title(&ctx.title),
+        "movie titlethe" | "series titlethe" => make_title_the(&ctx.title),
+        "release year" | "series year" => ctx.year.map(|y| y.to_string()).unwrap_or_default(),
+        "edition" => ctx.edition.clone().unwrap_or_default(),
+        "episode title" => ctx.episode_title.clone().unwrap_or_default(),
+        "episode cleantitle" => {
+            make_clean_title(ctx.episode_title.as_deref().unwrap_or_default())
+        }
+        "air-date" => ctx.air_date.clone().unwrap_or_default(),
+        "season" => ctx.season.map(|s| s.max(0).to_string()).unwrap_or_default(),
+        "episode" => ctx
+            .episode
+            .or_else(|| ep_list.first().copied())
+            .map(|e| e.max(0).to_string())
+            .unwrap_or_default(),
+        "absolute" => ctx
+            .absolute_episode
+            .map(|a| a.max(0).to_string())
+            .unwrap_or_default(),
+        "tmdbid" => ctx.tmdb_id.map(|id| id.to_string()).unwrap_or_default(),
+        "tvdbid" => ctx.tvdb_id.map(|id| id.to_string()).unwrap_or_default(),
+        "imdbid" => ctx.imdb_id.clone().unwrap_or_default(),
+        "quality full" | "quality title" => {
+            format_quality_full(ctx.quality_source.as_deref(), ctx.resolution.as_deref())
+        }
+        "quality proper" => {
+            let orig = ctx.original_filename.as_deref().unwrap_or("");
+            if orig.is_empty() {
+                String::new()
+            } else {
+                parsed_orig
+                    .get_or_init(|| parse_release_name(orig))
+                    .revision
+                    .label()
+                    .unwrap_or("")
+                    .to_string()
+            }
+        }
+        "mediainfo videocodec" => ctx.video_codec.clone().unwrap_or_default(),
+        "mediainfo videobitdepth" => ctx
+            .video_bit_depth
+            .map(|b| b.to_string())
+            .unwrap_or_default(),
+        "mediainfo videodynamicrange" => {
+            if ctx.hdr_format.as_deref().is_some_and(|h| !h.is_empty()) {
+                "HDR".to_string()
+            } else {
+                String::new()
+            }
+        }
+        "mediainfo videodynamicrangetype" => ctx.hdr_format.clone().unwrap_or_default(),
+        "mediainfo audiocodec" => ctx.audio_codec.clone().unwrap_or_default(),
+        "mediainfo audiochannels" => ctx.audio_channels.clone().unwrap_or_default(),
+        "mediainfo audiolanguages" => ctx
+            .audio_languages
+            .iter()
+            .map(|l| l.trim().to_ascii_uppercase())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("+"),
+        "mediainfo simple" => [
+            ctx.video_codec.as_deref().unwrap_or(""),
+            ctx.audio_codec.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" "),
+        "mediainfo full" => [
+            ctx.video_codec.as_deref().unwrap_or(""),
+            &ctx.video_bit_depth
+                .map(|b| format!("{b}bit"))
+                .unwrap_or_default(),
+            ctx.hdr_format.as_deref().unwrap_or(""),
+            ctx.audio_codec.as_deref().unwrap_or(""),
+            ctx.audio_channels.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" "),
+        "release group" => ctx.release_group.clone().unwrap_or_default(),
+        "custom formats" => ctx.custom_formats.join(" "),
+        "original title" => {
+            let orig_name = ctx.original_filename.as_deref().unwrap_or("");
+            std::path::Path::new(orig_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(orig_name)
+                .to_string()
+        }
+        "original filename" => ctx.original_filename.clone().unwrap_or_default(),
+        _ => {
+            if let Some((name, pad)) = key.split_once(':') {
+                let pad_clean = pad.trim();
+                if !pad_clean.is_empty() && pad_clean.bytes().all(|b| b == b'0') {
+                    let width = pad_clean.len().min(8);
+                    let num = match name.trim() {
+                        "season" => ctx.season.map(|v| v.max(0)),
+                        "episode" => ctx
+                            .episode
+                            .or_else(|| ep_list.first().copied())
+                            .map(|v| v.max(0)),
+                        "absolute" => ctx.absolute_episode.map(|v| v.max(0)),
+                        _ => return None,
+                    };
+                    return Some(match num {
+                        Some(n) => format!("{n:0>width$}"),
+                        None => String::new(),
+                    });
+                }
+            }
+            return None;
+        }
     };
-    let ep_title = ctx.episode_title.clone().unwrap_or_default();
-    let ep_clean = make_clean_title(&ep_title);
-    let orig_name = ctx.original_filename.clone().unwrap_or_default();
-    let orig_stem = std::path::Path::new(&orig_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&orig_name)
-        .to_string();
-
-    let entries: &[(&str, String)] = &[
-        // Movie
-        ("movie title", ctx.title.clone()),
-        ("movie cleantitle", clean_title.clone()),
-        ("movie titlethe", title_the.clone()),
-        ("release year", year_str.clone()),
-        ("edition", ctx.edition.clone().unwrap_or_default()),
-        // Series / TV
-        ("series title", ctx.title.clone()),
-        ("series cleantitle", clean_title),
-        ("series titlethe", title_the),
-        ("series year", year_str),
-        ("episode title", ep_title),
-        ("episode cleantitle", ep_clean),
-        ("air-date", ctx.air_date.clone().unwrap_or_default()),
-        ("season", ctx.season.map(|s| s.to_string()).unwrap_or_default()),
-        (
-            "episode",
-            ctx.episode.map(|e| e.to_string()).unwrap_or_default(),
-        ),
-        (
-            "absolute",
-            ctx.absolute_episode
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-        ),
-        // External IDs
-        (
-            "tmdbid",
-            ctx.tmdb_id.map(|id| id.to_string()).unwrap_or_default(),
-        ),
-        (
-            "tvdbid",
-            ctx.tvdb_id.map(|id| id.to_string()).unwrap_or_default(),
-        ),
-        ("imdbid", ctx.imdb_id.clone().unwrap_or_default()),
-        // Quality & MediaInfo
-        ("quality full", quality_full.clone()),
-        ("quality title", quality_full),
-        (
-            "quality proper",
-            parse_release_name(&orig_name)
-                .revision
-                .label()
-                .unwrap_or("")
-                .to_string(),
-        ),
-        (
-            "mediainfo videocodec",
-            ctx.video_codec.clone().unwrap_or_default(),
-        ),
-        (
-            "mediainfo videobitdepth",
-            ctx.video_bit_depth
-                .map(|b| b.to_string())
-                .unwrap_or_default(),
-        ),
-        ("mediainfo videodynamicrange", hdr_basic),
-        ("mediainfo videodynamicrangetype", hdr_type),
-        (
-            "mediainfo audiocodec",
-            ctx.audio_codec.clone().unwrap_or_default(),
-        ),
-        (
-            "mediainfo audiochannels",
-            ctx.audio_channels.clone().unwrap_or_default(),
-        ),
-        (
-            "mediainfo audiolanguages",
-            ctx.audio_languages
-                .iter()
-                .map(|l| l.trim().to_ascii_uppercase())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("+"),
-        ),
-        (
-            "mediainfo simple",
-            [
-                ctx.video_codec.as_deref().unwrap_or(""),
-                ctx.audio_codec.as_deref().unwrap_or(""),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
-        ),
-        (
-            "mediainfo full",
-            [
-                ctx.video_codec.as_deref().unwrap_or("").to_string(),
-                ctx.video_bit_depth
-                    .map(|b| format!("{b}bit"))
-                    .unwrap_or_default(),
-                ctx.hdr_format.as_deref().unwrap_or("").to_string(),
-                ctx.audio_codec.as_deref().unwrap_or("").to_string(),
-                ctx.audio_channels.as_deref().unwrap_or("").to_string(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
-        ),
-        ("release group", ctx.release_group.clone().unwrap_or_default()),
-        ("custom formats", ctx.custom_formats.join(" ")),
-        ("original title", orig_stem),
-        ("original filename", orig_name),
-    ];
-
-    for (k, v) in entries {
-        map.insert((*k).to_string(), v.clone());
-    }
-    map
+    Some(val)
 }
 
 fn format_quality_full(source: Option<&str>, resolution: Option<&str>) -> String {
@@ -862,9 +903,13 @@ fn make_clean_title(title: &str) -> String {
 
 fn make_title_the(title: &str) -> String {
     let trimmed = title.trim();
-    for article in ["The ", "An ", "A "] {
-        if let Some(rest) = trimmed.strip_prefix(article) {
-            return format!("{}, {}", rest.trim(), article.trim());
+    for (prefix, canonical) in [("the ", "The"), ("an ", "An"), ("a ", "A")] {
+        let len = prefix.len();
+        if trimmed.len() > len
+            && trimmed.is_char_boundary(len)
+            && trimmed[..len].eq_ignore_ascii_case(prefix)
+        {
+            return format!("{}, {}", trimmed[len..].trim(), canonical);
         }
     }
     trimmed.to_string()
@@ -906,15 +951,23 @@ pub fn sanitize_segment(raw: &str, config: &MediaManagementConfig) -> String {
         s = s.trim_end_matches(['.', ' ']).to_string();
     }
 
-    // Guard against `.` / `..` and Windows reserved device names.
+    // Guard against `.` / `..` and Windows reserved device names (including `CON.2024`).
     if s == "." || s == ".." {
         return String::new();
     }
-    if is_windows_reserved_name(&s) {
-        s.push('_');
-    }
+    neutralize_windows_reserved_name(s)
+}
 
-    s
+fn neutralize_windows_reserved_name(s: String) -> String {
+    if is_windows_reserved_name(&s) {
+        if let Some(dot_idx) = s.find('.') {
+            format!("{}_{}", &s[..dot_idx], &s[dot_idx..])
+        } else {
+            format!("{s}_")
+        }
+    } else {
+        s
+    }
 }
 
 fn replace_colons(input: &str, mode: ColonReplacement) -> String {
@@ -984,7 +1037,7 @@ fn fallback_title_year(title: &str, year: Option<i32>, config: &MediaManagementC
 
 fn fallback_episode_name(ctx: &NamingContext, config: &MediaManagementConfig) -> String {
     let raw = match (ctx.season, ctx.episode) {
-        (Some(s), Some(e)) => format!("{} - S{s:02}E{e:02}", ctx.title),
+        (Some(s), Some(e)) => format!("{} - S{:02}E{:02}", ctx.title, s.max(0), e.max(0)),
         _ => ctx.title.clone(),
     };
     let clean = sanitize_segment(&raw, config);
@@ -1096,7 +1149,25 @@ mod tests {
         assert_eq!(sanitize_segment("12:30", &cfg), "12-30");
 
         assert_eq!(sanitize_segment("CON", &cfg), "CON_");
+        assert_eq!(sanitize_segment("CON.2024", &cfg), "CON_.2024");
         assert_eq!(sanitize_segment("..", &cfg), "");
+        assert_eq!(make_title_the("the matrix"), "matrix, The");
+
+        // Extension path traversal & colon inside edition must be sanitized/preserved safely
+        let ext_ctx = NamingContext {
+            title: "Movie {Raw}".into(),
+            edition: Some("Part 1: Cut".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_template("{Movie Title} {edition-{Edition}}", &cfg, &ext_ctx),
+            "Movie {Raw} {edition-Part 1: Cut}"
+        );
+        cfg.colon_replacement = ColonReplacement::Smart;
+        assert_eq!(
+            render_movie_filename(&cfg, &ext_ctx, "mkv/../../evil"),
+            "Movie {Raw} {edition-Part 1 - Cut}.mkvevil"
+        );
     }
 
     #[test]

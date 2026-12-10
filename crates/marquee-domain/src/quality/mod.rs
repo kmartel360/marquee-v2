@@ -287,9 +287,17 @@ impl QualityProfile {
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
             {
-                return 2000;
+                return 2000.max(self.cutoff_format_score);
             }
-            return 0;
+            if simple_cfg.prefer_seadex
+                || simple_cfg
+                    .anime_preset
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"))
+            {
+                return 3000.max(self.cutoff_format_score);
+            }
+            return self.cutoff_format_score.max(0);
         }
         if self.cutoff_format_score > 0
             && !self.format_scores.values().any(|&score| score > 0)
@@ -333,6 +341,26 @@ pub struct CustomFormat {
     pub external_id: Option<String>,
 }
 
+fn text_has_token(text: &str, token: &str) -> bool {
+    let tb = token.as_bytes();
+    let hb = text.as_bytes();
+    if tb.is_empty() || hb.len() < tb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tb.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Map a custom format into a plain-English UI category.
 pub fn categorize_custom_format(
     name: &str,
@@ -345,14 +373,14 @@ pub fn categorize_custom_format(
         description.unwrap_or("").to_ascii_lowercase()
     );
 
-    if text.contains("lq")
-        || text.contains("cam")
+    if text_has_token(&text, "lq")
+        || text_has_token(&text, "cam")
         || text.contains("telesync")
         || text.contains("br-disk")
-        || text.contains("3d")
+        || text_has_token(&text, "3d")
         || text.contains("bad dual")
         || text.contains("notorious")
-        || text.contains("extras")
+        || text_has_token(&text, "extras")
         || text.contains("upscaled")
         || text.contains("hardsub")
         || text.contains("obfuscated")
@@ -363,8 +391,8 @@ pub fn categorize_custom_format(
     if text.contains("tier")
         || text.contains("repack")
         || text.contains("proper")
-        || text.contains("scene")
-        || text.contains("p2p")
+        || text_has_token(&text, "scene")
+        || text_has_token(&text, "p2p")
         || conditions
             .iter()
             .any(|c| c.condition_type.eq_ignore_ascii_case("release_group"))
@@ -374,12 +402,13 @@ pub fn categorize_custom_format(
 
     if text.contains("atmos")
         || text.contains("truehd")
-        || text.contains("dts")
+        || text_has_token(&text, "dts")
+        || text.contains("dts-hd")
         || text.contains("dd+")
-        || text.contains("ddp")
-        || text.contains("flac")
-        || text.contains("aac")
-        || text.contains("pcm")
+        || text_has_token(&text, "ddp")
+        || text_has_token(&text, "flac")
+        || text_has_token(&text, "aac")
+        || text_has_token(&text, "pcm")
         || text.contains("surround")
         || text.contains("audio")
         || conditions
@@ -389,13 +418,14 @@ pub fn categorize_custom_format(
         return "audio";
     }
 
-    if text.contains("dv")
+    if text_has_token(&text, "dv")
         || text.contains("dolby vision")
-        || text.contains("hdr")
+        || text_has_token(&text, "hdr")
+        || text.contains("hdr10")
         || text.contains("x265")
         || text.contains("hevc")
         || text.contains("x264")
-        || text.contains("av1")
+        || text_has_token(&text, "av1")
         || text.contains("10bit")
         || text.contains("mpeg2")
         || text.contains("vc-1")
@@ -422,20 +452,20 @@ pub fn categorize_custom_format(
         return "editions";
     }
 
-    if text.contains("amzn")
+    if text_has_token(&text, "amzn")
         || text.contains("amazon")
-        || text.contains("atvp")
+        || text_has_token(&text, "atvp")
         || text.contains("apple")
-        || text.contains("nf")
+        || text_has_token(&text, "nf")
         || text.contains("netflix")
-        || text.contains("dsnp")
+        || text_has_token(&text, "dsnp")
         || text.contains("disney")
-        || text.contains("hmax")
-        || text.contains("max")
-        || text.contains("hulu")
-        || text.contains("ma ")
+        || text_has_token(&text, "hmax")
+        || text_has_token(&text, "max")
+        || text_has_token(&text, "hulu")
+        || text_has_token(&text, "ma")
         || text.contains("movies anywhere")
-        || text.contains("pcok")
+        || text_has_token(&text, "pcok")
         || text.contains("peacock")
     {
         return "streaming";
@@ -570,8 +600,32 @@ pub fn build_profile_summary(
                 format!("{} custom avoided group(s)", simple_cfg.avoid_groups.len()),
             ));
         }
-        if simple_cfg.language == "english_only" {
+        if simple_cfg.language.eq_ignore_ascii_case("english_only") {
             hard_blocked.push((-10000, "Foreign-only releases".to_string()));
+        } else if simple_cfg.language.eq_ignore_ascii_case("original") {
+            preferred.push((150, "Original Language / Dual Audio".to_string()));
+        }
+        if !simple_cfg.prefer_groups.is_empty() {
+            preferred.push((
+                300,
+                format!("{} favorite group(s)", simple_cfg.prefer_groups.len()),
+            ));
+        }
+        if simple_cfg.prefer_seadex {
+            preferred.push((3000, "SeaDex Best".to_string()));
+        }
+        if let Some(preset) = simple_cfg
+            .anime_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match preset.to_ascii_lowercase().as_str() {
+                "dual_audio" => preferred.push((2000, "Anime Dual Audio".to_string())),
+                "archival_bd" => preferred.push((250, "10-bit & Archival BD".to_string())),
+                "subbed_fast" => preferred.push((100, "10-bit Subbed".to_string())),
+                _ => {}
+            }
         }
     } else {
         for cf in formats {
@@ -633,8 +687,21 @@ pub fn build_profile_summary(
         let entry = quality_display_label(&allowed[allowed.len() - 1].name);
         let target = allowed
             .iter()
-            .find(|q| q.name.eq_ignore_ascii_case(&profile.cutoff_quality))
-            .map(|q| quality_display_label(&q.name))
+            .find(|q| {
+                q.name.eq_ignore_ascii_case(&profile.cutoff_quality)
+                    || q.group
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|g| g.eq_ignore_ascii_case(&profile.cutoff_quality))
+            })
+            .map(|q| {
+                q.group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty() && g.eq_ignore_ascii_case(&profile.cutoff_quality))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| quality_display_label(&q.name))
+            })
             .unwrap_or_else(|| highest.clone());
         if entry == target && allowed.len() > 1 && profile.effective_cutoff_format_score() > 0 {
             format!(
@@ -692,6 +759,7 @@ pub fn simulate_profile_with_bad_groups(
     let ruleset = CompiledRuleset::from_custom_formats(formats);
 
     let is_tv = profile.media_type.eq_ignore_ascii_case("tv")
+        || profile.media_type.eq_ignore_ascii_case("series")
         || profile.media_type.eq_ignore_ascii_case("anime");
     let effective_runtime = if is_tv && runtime_mins == 120 {
         50
@@ -822,10 +890,11 @@ pub fn simulate_profile_with_bad_groups(
     let mut evaluated: Vec<(Option<usize>, SimulatedReleaseVerdict)> = samples
         .into_iter()
         .map(|(label, title, size_gb)| {
-            let size_bytes = (size_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            let size_bytes = (size_gb.is_finite() && size_gb > 0.0)
+                .then_some((size_gb * 1024.0 * 1024.0 * 1024.0) as u64);
             let eval = score_release_with_bad_groups(
                 &title,
-                Some(size_bytes),
+                size_bytes,
                 Some(effective_runtime),
                 &effective,
                 &ruleset,
@@ -897,8 +966,18 @@ pub fn default_all_tiers(allowed: bool) -> Vec<QualityTierConfig> {
 
 /// Map a parsed release into its canonical quality tier name (e.g. `Remux-2160p`, `WEBDL-1080p`, `SD`).
 pub fn resolve_quality_name(parsed: &ParsedRelease) -> String {
-    let res = parsed.resolution.as_deref().unwrap_or("");
+    let raw_res = parsed.resolution.as_deref().unwrap_or("");
+    let res = match raw_res {
+        "1080i" => "1080p",
+        "720i" => "720p",
+        other => other,
+    };
     let src = parsed.quality_source.as_deref().unwrap_or("");
+    let is_remux = parsed
+        .quality_modifier
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("REMUX"))
+        || src.eq_ignore_ascii_case("REMUX");
 
     if src.eq_ignore_ascii_case("CAM") {
         return "CAM".to_string();
@@ -909,15 +988,19 @@ pub fn resolve_quality_name(parsed: &ParsedRelease) -> String {
     if src.eq_ignore_ascii_case("DVD") {
         return "SD".to_string();
     }
+    if is_remux {
+        return match res {
+            "2160p" => "Remux-2160p".to_string(),
+            _ => "Remux-1080p".to_string(),
+        };
+    }
 
     match (res, src) {
-        ("2160p", "REMUX") => "Remux-2160p".to_string(),
         ("2160p", "BluRay") => "Bluray-2160p".to_string(),
         ("2160p", "WEB-DL") => "WEBDL-2160p".to_string(),
         ("2160p", "WEBRip") => "WEBRip-2160p".to_string(),
         ("2160p", _) => "WEBDL-2160p".to_string(),
 
-        ("1080p", "REMUX") => "Remux-1080p".to_string(),
         ("1080p", "BluRay") => "Bluray-1080p".to_string(),
         ("1080p", "WEB-DL") => "WEBDL-1080p".to_string(),
         ("1080p", "WEBRip") => "WEBRip-1080p".to_string(),
@@ -931,7 +1014,6 @@ pub fn resolve_quality_name(parsed: &ParsedRelease) -> String {
         ("720p", _) => "WEBDL-720p".to_string(),
 
         ("480p", _) => "SD".to_string(),
-        (_, "REMUX") => "Remux-1080p".to_string(),
         (_, "BluRay") => "Bluray-1080p".to_string(),
         (_, "WEB-DL") => "WEBDL-1080p".to_string(),
         _ => "SD".to_string(),

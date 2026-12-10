@@ -1,10 +1,28 @@
-use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{IndexerId, ReleaseProfileId, TagId};
 
-use super::compiled::{CompiledRuleset, CompiledTerm};
+use super::compiled::{CompiledPattern, CompiledRuleset, CompiledTerm};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegexFlags {
+    pub case_insensitive: bool,
+    pub multi_line: bool,
+    pub dot_matches_new_line: bool,
+    pub unicode: bool,
+}
+
+impl RegexFlags {
+    pub const fn case_insensitive_default() -> Self {
+        Self {
+            case_insensitive: true,
+            multi_line: false,
+            dot_matches_new_line: false,
+            unicode: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ReleaseProfileRule {
@@ -38,21 +56,16 @@ pub fn validate_term(raw: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    if let Some((pattern, case_sensitive)) = parse_regex_literal(trimmed) {
-        let full = if case_sensitive {
-            pattern.to_string()
-        } else {
-            format!("(?i){pattern}")
-        };
-        RegexBuilder::new(&full)
-            .size_limit(1 << 20)
-            .build()
-            .map_err(|e| format!("Invalid regex term `{trimmed}`: {e}"))?;
+    if let Some((pattern, flags)) = parse_regex_literal(trimmed) {
+        let compiled = CompiledPattern::compile_with_flags(pattern, flags);
+        if let Some(err) = compiled.error() {
+            return Err(format!("Invalid regex term `{trimmed}`: {err}"));
+        }
     }
     Ok(())
 }
 
-pub fn parse_regex_literal(term: &str) -> Option<(&str, bool)> {
+pub fn parse_regex_literal(term: &str) -> Option<(&str, RegexFlags)> {
     if !term.starts_with('/') || term.len() < 3 {
         return None;
     }
@@ -72,13 +85,21 @@ pub fn parse_regex_literal(term: &str) -> Option<(&str, bool)> {
     {
         return None;
     }
-    let case_sensitive = flags.contains('c') && !flags.contains('i');
-    Some((pattern, case_sensitive))
+    let case_insensitive = !(flags.contains('c') && !flags.contains('i'));
+    Some((
+        pattern,
+        RegexFlags {
+            case_insensitive,
+            multi_line: flags.contains('m'),
+            dot_matches_new_line: flags.contains('s'),
+            unicode: true,
+        },
+    ))
 }
 
 /// Match a release title against a single Release Profile term.
-/// Supports `/regex/` or `/regex/i` (case-insensitive by default, `/regex/c` for case-sensitive)
-/// as well as plain case-insensitive substring terms.
+/// Supports `/regex/` or `/regex/i` (case-insensitive by default, `/regex/c` for case-sensitive,
+/// plus `/m` and `/s` flags and PCRE lookarounds) as well as plain case-insensitive substring terms.
 ///
 /// For batch evaluations over stored profiles, prefer [`evaluate_release_profiles`] with a
 /// pre-compiled [`CompiledRuleset`].
@@ -87,7 +108,8 @@ pub fn term_matches(title: &str, raw_term: &str) -> bool {
     if compiled.is_empty() {
         return false;
     }
-    compiled.is_match(title, &title.to_lowercase())
+    let low = compiled.is_plain_lower().then(|| title.to_lowercase());
+    compiled.is_match(title, low.as_deref())
 }
 
 /// Evaluate all applicable enabled Release Profiles in `ruleset` against a release title.
@@ -99,7 +121,7 @@ pub fn evaluate_release_profiles(
     ruleset: &CompiledRuleset,
 ) -> Vec<String> {
     let mut rejections = Vec::new();
-    let title_lower = title.to_lowercase();
+    let mut title_lower: Option<String> = None;
 
     for compiled in &ruleset.release_profiles {
         let profile = &compiled.rule;
@@ -118,17 +140,26 @@ pub fn evaluate_release_profiles(
             }
         }
 
+        let lower_ref = if compiled.has_plain_terms {
+            Some(
+                title_lower
+                    .get_or_insert_with(|| title.to_lowercase())
+                    .as_str(),
+            )
+        } else {
+            None
+        };
+
         if !compiled.required.is_empty()
             && !compiled
                 .required
                 .iter()
-                .any(|term| term.is_match(title, &title_lower))
+                .any(|(_, term)| term.is_match(title, lower_ref))
         {
-            let required_labels: Vec<&str> = profile
+            let required_labels: Vec<&str> = compiled
                 .required
                 .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .map(|(raw, _)| raw.as_str())
                 .collect();
             rejections.push(format!(
                 "Release profile \"{}\" requires one of: {}",
@@ -137,14 +168,8 @@ pub fn evaluate_release_profiles(
             ));
         }
 
-        for (raw_term, term_matcher) in profile
-            .ignored
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .zip(&compiled.ignored)
-        {
-            if term_matcher.is_match(title, &title_lower) {
+        for (raw_term, term_matcher) in &compiled.ignored {
+            if term_matcher.is_match(title, lower_ref) {
                 rejections.push(format!(
                     "Release profile \"{}\" ignores term: {}",
                     profile.name, raw_term

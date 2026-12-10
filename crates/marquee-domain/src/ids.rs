@@ -29,6 +29,31 @@ pub mod arr_int_serde {
     }
 }
 
+/// Serde helper for optional typed `i64` IDs in `/api/v3/*` DTOs.
+pub mod arr_opt_int_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<T, S>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: Copy + Into<i64>,
+        S: Serializer,
+    {
+        match value {
+            Some(v) => serializer.serialize_i64((*v).into()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        T: From<i64>,
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<i64>::deserialize(deserializer)?;
+        Ok(raw.map(T::from))
+    }
+}
+
 fn deserialize_i64_or_string<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
@@ -113,7 +138,7 @@ macro_rules! define_id {
             where
                 S: Serializer,
             {
-                serializer.serialize_str(&self.0.to_string())
+                serializer.collect_str(&self.0)
             }
         }
 
@@ -185,8 +210,28 @@ define_id!(OutboxEventId);
 pub struct UserId(pub Uuid);
 
 impl UserId {
+    pub const fn new(id: Uuid) -> Self {
+        Self(id)
+    }
+
     pub fn new_v7() -> Self {
         Self(Uuid::now_v7())
+    }
+
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl From<Uuid> for UserId {
+    fn from(value: Uuid) -> Self {
+        Self(value)
+    }
+}
+
+impl From<UserId> for Uuid {
+    fn from(value: UserId) -> Self {
+        value.0
     }
 }
 
@@ -210,8 +255,28 @@ impl FromStr for UserId {
 pub struct SessionId(pub Uuid);
 
 impl SessionId {
+    pub const fn new(id: Uuid) -> Self {
+        Self(id)
+    }
+
     pub fn new_v4() -> Self {
         Self(Uuid::new_v4())
+    }
+
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl From<Uuid> for SessionId {
+    fn from(value: Uuid) -> Self {
+        Self(value)
+    }
+}
+
+impl From<SessionId> for Uuid {
+    fn from(value: SessionId) -> Self {
+        value.0
     }
 }
 

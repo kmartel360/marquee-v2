@@ -39,11 +39,13 @@ macro_rules! define_str_enum {
             type Err = ParseEnumError;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                let normalized = s.trim().to_ascii_lowercase();
-                match normalized.as_str() {
-                    $( $str_val => Ok(Self::$variant), )+
-                    _ => Err(ParseEnumError::new($kind, s)),
-                }
+                let trimmed = s.trim();
+                $(
+                    if trimmed.eq_ignore_ascii_case($str_val) {
+                        return Ok(Self::$variant);
+                    }
+                )+
+                Err(ParseEnumError::new($kind, s))
             }
         }
     };

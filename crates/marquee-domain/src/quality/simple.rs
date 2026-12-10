@@ -245,8 +245,8 @@ pub fn evaluate_simple_rules(
 
     match cfg.codec.to_ascii_lowercase().as_str() {
         "h264_only" => {
-            if is_h265 {
-                rejections.push("Blocked: H.264 only (release is H.265/HEVC)".to_string());
+            if is_h265 || is_av1 {
+                rejections.push("Blocked: H.264 only (release is H.265/HEVC or AV1)".to_string());
             } else if is_h264 {
                 score += 150;
                 matched.push(MatchedFormat {
@@ -325,13 +325,37 @@ pub fn evaluate_simple_rules(
         }
     }
 
-    // 5. Junk / hardcoded subs / 3D / raw disc images
+    // 5. Junk / hardcoded subs / 3D / raw disc images (token-boundary aware to avoid
+    // blocking titles like "The.Isolation.2024...").
     if cfg.block_junk {
-        let junk_tokens = [
-            ".HC.", " KORSUB", ".KORSUB.", ".3D.", " 3D ", "HSBS", "H-SBS", "BR-DISK", "BRDISK",
-            ".BDMV", " BDMV", ".BD25", ".BD50", ".ISO", " DVD-R", ".DVDR.",
-        ];
-        if junk_tokens.iter().any(|tok| upper.contains(tok)) {
+        let has_junk_tok = upper
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "HC" | "KORSUB"
+                        | "3D"
+                        | "HSBS"
+                        | "H-SBS"
+                        | "HOU"
+                        | "BR-DISK"
+                        | "BRDISK"
+                        | "BDMV"
+                        | "BD25"
+                        | "BD50"
+                        | "DVD-R"
+                        | "DVDR"
+                        | "ISO"
+                )
+            });
+        let has_iso_ext = upper.ends_with(".ISO");
+        if has_junk_tok
+            || has_iso_ext
+            || parsed
+                .quality_modifier
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("BRDISK"))
+        {
             rejections.push(
                 "Blocked: Hardcoded subtitles, 3D, or raw disc image (BR-DISK/ISO)".to_string(),
             );
@@ -339,19 +363,16 @@ pub fn evaluate_simple_rules(
     }
 
     // 6. Language preference
-    let has_english = parsed.languages.iter().any(|l| {
+    let is_dual_token = |l: &str| {
         matches!(
             l.to_ascii_lowercase().as_str(),
-            "english" | "multi" | "dual" | "dual-audio"
+            "english" | "multi" | "dual" | "dual-audio" | "dual audio"
         )
-    });
-    let has_foreign = parsed.languages.iter().any(|l| {
-        !matches!(
-            l.to_ascii_lowercase().as_str(),
-            "english" | "multi" | "dual" | "dual-audio"
-        )
-    });
-    let has_dual_or_multi = upper.contains("DUAL") || upper.contains("MULTI");
+    };
+    let has_english = parsed.dual_audio || parsed.languages.iter().any(|l| is_dual_token(l));
+    let has_foreign = parsed.languages.iter().any(|l| !is_dual_token(l));
+    let has_dual_or_multi =
+        parsed.dual_audio || parsed.languages.iter().any(|l| l.eq_ignore_ascii_case("Multi"));
 
     match cfg.language.to_ascii_lowercase().as_str() {
         "english_only" => {
@@ -365,6 +386,11 @@ pub fn evaluate_simple_rules(
         "english_prefer" => {
             if has_english || !has_foreign {
                 score += 100;
+                matched.push(MatchedFormat {
+                    id: "simple:english_prefer".to_string(),
+                    name: "Prefer English".to_string(),
+                    score: 100,
+                });
             }
         }
         "original" => {
@@ -441,11 +467,10 @@ pub fn evaluate_simple_rules(
     {
         let has_raw_token = upper
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == "RAW" || tok == "NOSUB");
+            .any(|tok| matches!(tok, "RAW" | "RAWS" | "NOSUB"));
         let is_raw_only = (has_raw_token || upper.contains("NO SUB"))
             && !upper.contains("ERAI-RAWS")
-            && !upper.contains("TSUNDERE-RAWS")
-            && !upper.contains("OHYS-RAWS");
+            && !upper.contains("TSUNDERE-RAWS");
         if is_raw_only {
             rejections.push("Blocked: Raw anime release without subtitles".to_string());
         }

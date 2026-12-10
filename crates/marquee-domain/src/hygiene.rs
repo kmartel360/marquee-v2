@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +8,8 @@ use crate::parser::is_video_file;
 pub fn default_blocked_extensions() -> Vec<String> {
     [
         ".lnk", ".exe", ".scr", ".bat", ".cmd", ".com", ".pif", ".vbs", ".vbe", ".js", ".jse",
-        ".msi", ".msp", ".ps1", ".hta", ".arj", ".zipx",
+        ".msi", ".msp", ".ps1", ".hta", ".arj", ".zipx", ".url", ".wsf", ".wsh", ".reg", ".dll",
+        ".jar", ".cpl", ".inf", ".dmg", ".pkg",
     ]
     .into_iter()
     .map(str::to_string)
@@ -43,92 +43,132 @@ pub enum HygieneVerdict {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct CompiledHygienePolicy {
+    blocked_exts_no_dot: Vec<String>,
+    block_no_video_torrents: bool,
+}
+
+impl CompiledHygienePolicy {
+    pub fn compile(policy: &HygienePolicy) -> Self {
+        let mut blocked_exts_no_dot = Vec::with_capacity(policy.blocked_extensions.len());
+        for raw in &policy.blocked_extensions {
+            let clean = raw
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches(['.', ' ', '\t'])
+                .to_ascii_lowercase();
+            if !clean.is_empty() && !blocked_exts_no_dot.contains(&clean) {
+                blocked_exts_no_dot.push(clean);
+            }
+        }
+        Self {
+            blocked_exts_no_dot,
+            block_no_video_torrents: policy.block_no_video_torrents,
+        }
+    }
+
+    pub fn inspect(&self, paths: &[&str]) -> HygieneVerdict {
+        if paths.is_empty() {
+            // Magnet metadata not loaded yet — treat as clean and let caller retry next tick.
+            return HygieneVerdict::Clean;
+        }
+
+        let mut video_count = 0usize;
+        let mut archive_count = 0usize;
+
+        for raw in paths {
+            let filename_raw = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+            let filename_trimmed = filename_raw.trim_end_matches(['.', ' ', '\t']);
+            if let Some(ext) = extract_filename_extension(filename_trimmed) {
+                if self
+                    .blocked_exts_no_dot
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(ext))
+                {
+                    return HygieneVerdict::Blocked {
+                        reason: format!("blocked_file_extension:.{}", ext.to_ascii_lowercase()),
+                        offending_file: (*raw).to_string(),
+                    };
+                }
+                if is_archive_extension(ext) {
+                    archive_count += 1;
+                }
+            }
+
+            if is_video_file(Path::new(filename_trimmed)) && !is_in_extra_subdir(raw) {
+                video_count += 1;
+            }
+        }
+
+        if video_count == 0 && archive_count > 0 {
+            return HygieneVerdict::PackedArchiveOnly;
+        }
+
+        if video_count == 0 && archive_count == 0 && self.block_no_video_torrents {
+            return HygieneVerdict::Blocked {
+                reason: "no_video_files".to_string(),
+                offending_file: paths[0].to_string(),
+            };
+        }
+
+        HygieneVerdict::Clean
+    }
+}
+
 /// Inspect a list of relative or absolute file paths (from a torrent client's file-list API
 /// or discovered on disk before import) against malware/blocked-extension and archive rules.
 pub fn inspect_file_paths(paths: &[&str], policy: &HygienePolicy) -> HygieneVerdict {
     if paths.is_empty() {
-        // Magnet metadata not loaded yet — treat as clean and let caller retry next tick.
         return HygieneVerdict::Clean;
     }
-
-    let blocked_exts: HashSet<String> = policy
-        .blocked_extensions
-        .iter()
-        .map(|e| {
-            let clean = e.trim().to_ascii_lowercase();
-            if clean.starts_with('.') {
-                clean
-            } else {
-                format!(".{clean}")
-            }
-        })
-        .filter(|e| e.len() > 1)
-        .collect();
-
-    let mut video_count = 0usize;
-    let mut archive_count = 0usize;
-
-    for raw in paths {
-        let p = Path::new(raw);
-        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            let dot_ext = format!(".{}", ext.to_ascii_lowercase());
-            if blocked_exts.contains(&dot_ext) {
-                return HygieneVerdict::Blocked {
-                    reason: format!("blocked_file_extension:{dot_ext}"),
-                    offending_file: (*raw).to_string(),
-                };
-            }
-            if is_archive_extension(&dot_ext) {
-                archive_count += 1;
-            }
-        }
-
-        if is_video_file(p) && !is_in_extra_subdir(p) {
-            video_count += 1;
-        }
-    }
-
-    if video_count == 0 && archive_count > 0 {
-        return HygieneVerdict::PackedArchiveOnly;
-    }
-
-    if video_count == 0 && archive_count == 0 && policy.block_no_video_torrents {
-        return HygieneVerdict::Blocked {
-            reason: "no_video_files".to_string(),
-            offending_file: paths[0].to_string(),
-        };
-    }
-
-    HygieneVerdict::Clean
+    CompiledHygienePolicy::compile(policy).inspect(paths)
 }
 
-fn is_in_extra_subdir(p: &Path) -> bool {
-    p.parent().is_some_and(|parent| {
-        parent.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .map(|s| s.to_ascii_lowercase())
-                .is_some_and(|s| {
-                    matches!(s.as_str(), "sample" | "samples" | "extras" | "featurettes")
-                })
-        })
-    })
+fn extract_filename_extension(filename: &str) -> Option<&str> {
+    let dot_idx = filename.rfind('.')?;
+    if dot_idx == 0 {
+        return None;
+    }
+    let ext = &filename[dot_idx + 1..];
+    (!ext.is_empty()).then_some(ext)
 }
 
-pub fn is_archive_extension(dot_ext: &str) -> bool {
-    if matches!(dot_ext, ".rar" | ".zip" | ".7z" | ".tar" | ".iso" | ".001") {
-        return true;
+fn is_in_extra_subdir(raw: &str) -> bool {
+    let mut parts = raw.split(['/', '\\']).filter(|s| !s.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            // Skip final filename component.
+            break;
+        }
+        if part.eq_ignore_ascii_case("sample")
+            || part.eq_ignore_ascii_case("samples")
+            || part.eq_ignore_ascii_case("extras")
+            || part.eq_ignore_ascii_case("featurettes")
+        {
+            return true;
+        }
     }
-    // Split RAR volumes: .r00 .. .r99 and .s00 .. .s99
-    if let Some(rest) = dot_ext
-        .strip_prefix(".r")
-        .or_else(|| dot_ext.strip_prefix(".s"))
-        && rest.len() == 2
-        && rest.chars().all(|c| c.is_ascii_digit())
+    false
+}
+
+pub fn is_archive_extension(ext: &str) -> bool {
+    let clean = ext.trim().trim_start_matches('.');
+    if clean.eq_ignore_ascii_case("rar")
+        || clean.eq_ignore_ascii_case("zip")
+        || clean.eq_ignore_ascii_case("7z")
+        || clean.eq_ignore_ascii_case("tar")
+        || clean.eq_ignore_ascii_case("iso")
+        || clean.eq_ignore_ascii_case("001")
     {
         return true;
     }
-    false
+    // Split RAR volumes: .r00 .. .r99 and .s00 .. .s99
+    let b = clean.as_bytes();
+    b.len() == 3
+        && matches!(b[0], b'r' | b'R' | b's' | b'S')
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
 }
 
 #[cfg(test)]
@@ -155,6 +195,20 @@ mod tests {
                 offending_file: "Movie.2026/Codec.EXE".to_string(),
             }
         );
+
+        // Trailing dot/space bypass attempts and new defaults (.url) are blocked cleanly.
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Codec.exe."], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.exe"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Codec.exe "], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.exe"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/link.url"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.url"
+        ));
     }
 
     #[test]
@@ -201,6 +255,17 @@ mod tests {
                 offending_file: "Movie.2026/Sample/preview.mkv".to_string(),
             }
         );
+        // Backslash Windows paths from torrent clients must also match Sample subdirs on Linux.
+        let win_verdict = inspect_file_paths(&[r"Movie.2026\Sample\preview.mkv"], &policy);
+        assert_eq!(
+            win_verdict,
+            HygieneVerdict::Blocked {
+                reason: "no_video_files".to_string(),
+                offending_file: r"Movie.2026\Sample\preview.mkv".to_string(),
+            }
+        );
+        assert!(is_archive_extension("RAR"));
+        assert!(is_archive_extension(".R05"));
     }
 
     #[test]

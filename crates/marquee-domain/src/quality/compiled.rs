@@ -1,33 +1,94 @@
-use regex::{Regex, RegexBuilder};
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
-use super::release_profiles::{ReleaseProfileRule, parse_regex_literal};
+use super::release_profiles::{RegexFlags, ReleaseProfileRule, parse_regex_literal};
 use super::{CustomFormat, FormatCondition};
+
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const FANCY_BACKTRACK_LIMIT: usize = 25_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompileWarning {
+    pub source: String,
+    pub pattern: String,
+    pub error: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum CompiledPattern {
-    Regex(Regex),
-    LiteralLower(String),
+    Regex(regex::Regex),
+    Fancy(fancy_regex::Regex),
+    Invalid(String),
 }
 
 impl CompiledPattern {
-    /// Compile a case-insensitive regex (with a 1 MiB compiled-size limit), falling back
-    /// to lowercase literal substring matching when the regex is invalid or oversized.
     pub fn compile_case_insensitive(pattern: &str) -> Self {
+        Self::compile_with_flags(pattern, RegexFlags::case_insensitive_default())
+    }
+
+    /// Compile with linear-time `regex` DFA first, falling back to bounded-backtrack
+    /// `fancy-regex` for PCRE lookarounds/backreferences. Invalid patterns become
+    /// [`Self::Invalid`] rather than silently falling back to literal substring matching.
+    pub fn compile_with_flags(pattern: &str, flags: RegexFlags) -> Self {
         match RegexBuilder::new(pattern)
-            .case_insensitive(true)
-            .size_limit(1 << 20)
+            .case_insensitive(flags.case_insensitive)
+            .multi_line(flags.multi_line)
+            .dot_matches_new_line(flags.dot_matches_new_line)
+            .unicode(flags.unicode)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_SIZE_LIMIT)
             .build()
         {
             Ok(re) => Self::Regex(re),
-            Err(_) => Self::LiteralLower(pattern.to_ascii_lowercase()),
+            Err(dfa_err) => {
+                let fancy_src = if flags.case_insensitive || flags.multi_line || flags.dot_matches_new_line {
+                    format!(
+                        "(?{}{}{}:{pattern})",
+                        if flags.case_insensitive { "i" } else { "-i" },
+                        if flags.multi_line { "m" } else { "" },
+                        if flags.dot_matches_new_line { "s" } else { "" },
+                    )
+                } else {
+                    pattern.to_string()
+                };
+                match fancy_regex::RegexBuilder::new(&fancy_src)
+                    .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+                    .delegate_size_limit(REGEX_SIZE_LIMIT)
+                    .build()
+                {
+                    Ok(re) => Self::Fancy(re),
+                    Err(fancy_err) => {
+                        Self::Invalid(format!("{dfa_err}; pcre fallback: {fancy_err}"))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !matches!(self, Self::Invalid(_))
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Invalid(err) => Some(err.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Evaluate pattern match safely. Returns `None` when the pattern is invalid or
+    /// exceeds the runtime backtrack limit (callers must fail closed even when negated).
+    pub fn is_match_checked(&self, text: &str) -> Option<bool> {
+        match self {
+            Self::Regex(re) => Some(re.is_match(text)),
+            Self::Fancy(re) => re.is_match(text).ok(),
+            Self::Invalid(_) => None,
         }
     }
 
     pub fn is_match(&self, text: &str) -> bool {
-        match self {
-            Self::Regex(re) => re.is_match(text),
-            Self::LiteralLower(lower) => text.to_ascii_lowercase().contains(lower),
-        }
+        self.is_match_checked(text).unwrap_or(false)
     }
 }
 
@@ -87,6 +148,24 @@ impl ConditionKind {
         }
     }
 
+    pub fn group_index(&self) -> Option<usize> {
+        match self {
+            Self::ReleaseTitle => Some(0),
+            Self::ReleaseGroup => Some(1),
+            Self::Resolution => Some(2),
+            Self::Source => Some(3),
+            Self::QualityModifier => Some(4),
+            Self::Hdr => Some(5),
+            Self::AudioCodec => Some(6),
+            Self::VideoCodec => Some(7),
+            Self::Edition => Some(8),
+            Self::Language => Some(9),
+            Self::Size => Some(10),
+            Self::IndexerFlag => Some(11),
+            Self::Other(_) => None,
+        }
+    }
+
     pub fn is_source_like(&self) -> bool {
         matches!(self, Self::Source | Self::QualityModifier)
     }
@@ -133,7 +212,7 @@ impl CompiledCustomFormat {
 pub enum CompiledTerm {
     Empty,
     PlainLower(String),
-    Regex(Option<Regex>),
+    Pattern(CompiledPattern),
 }
 
 impl CompiledTerm {
@@ -142,14 +221,8 @@ impl CompiledTerm {
         if trimmed.is_empty() {
             return Self::Empty;
         }
-        if let Some((pattern, case_sensitive)) = parse_regex_literal(trimmed) {
-            let full = if case_sensitive {
-                pattern.to_string()
-            } else {
-                format!("(?i){pattern}")
-            };
-            let compiled = RegexBuilder::new(&full).size_limit(1 << 20).build().ok();
-            return Self::Regex(compiled);
+        if let Some((pattern, flags)) = parse_regex_literal(trimmed) {
+            return Self::Pattern(CompiledPattern::compile_with_flags(pattern, flags));
         }
         Self::PlainLower(trimmed.to_lowercase())
     }
@@ -158,11 +231,34 @@ impl CompiledTerm {
         matches!(self, Self::Empty)
     }
 
-    pub fn is_match(&self, title: &str, title_lower: &str) -> bool {
+    pub fn is_plain_lower(&self) -> bool {
+        matches!(self, Self::PlainLower(_))
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Pattern(p) => p.error(),
+            _ => None,
+        }
+    }
+
+    pub fn is_match(&self, title: &str, title_lower: Option<&str>) -> bool {
         match self {
             Self::Empty => false,
-            Self::PlainLower(needle) => title_lower.contains(needle),
-            Self::Regex(re) => re.as_ref().is_some_and(|r| r.is_match(title)),
+            Self::PlainLower(needle) => match title_lower {
+                Some(low) => low.contains(needle),
+                None => {
+                    if needle.is_ascii() && title.is_ascii() {
+                        let nb = needle.as_bytes();
+                        let tb = title.as_bytes();
+                        tb.windows(nb.len())
+                            .any(|w| w.eq_ignore_ascii_case(nb))
+                    } else {
+                        title.to_lowercase().contains(needle)
+                    }
+                }
+            },
+            Self::Pattern(pat) => pat.is_match(title),
         }
     }
 }
@@ -170,28 +266,38 @@ impl CompiledTerm {
 #[derive(Debug, Clone)]
 pub struct CompiledReleaseProfile {
     pub rule: ReleaseProfileRule,
-    pub required: Vec<CompiledTerm>,
-    pub ignored: Vec<CompiledTerm>,
+    pub required: Vec<(String, CompiledTerm)>,
+    pub ignored: Vec<(String, CompiledTerm)>,
+    pub has_plain_terms: bool,
 }
 
 impl CompiledReleaseProfile {
     pub fn compile(rule: ReleaseProfileRule) -> Self {
-        let required = rule
+        let required: Vec<(String, CompiledTerm)> = rule
             .required
             .iter()
-            .map(|t| CompiledTerm::compile(t))
-            .filter(|t| !t.is_empty())
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                let term = CompiledTerm::compile(trimmed);
+                (!term.is_empty()).then(|| (trimmed.to_string(), term))
+            })
             .collect();
-        let ignored = rule
+        let ignored: Vec<(String, CompiledTerm)> = rule
             .ignored
             .iter()
-            .map(|t| CompiledTerm::compile(t))
-            .filter(|t| !t.is_empty())
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                let term = CompiledTerm::compile(trimmed);
+                (!term.is_empty()).then(|| (trimmed.to_string(), term))
+            })
             .collect();
+        let has_plain_terms = required.iter().any(|(_, t)| t.is_plain_lower())
+            || ignored.iter().any(|(_, t)| t.is_plain_lower());
         Self {
             rule,
             required,
             ignored,
+            has_plain_terms,
         }
     }
 }
@@ -204,6 +310,7 @@ impl CompiledReleaseProfile {
 pub struct CompiledRuleset {
     pub custom_formats: Vec<CompiledCustomFormat>,
     pub release_profiles: Vec<CompiledReleaseProfile>,
+    pub warnings: Vec<CompileWarning>,
 }
 
 impl CompiledRuleset {
@@ -211,17 +318,45 @@ impl CompiledRuleset {
         custom_formats: &[CustomFormat],
         release_profiles: &[ReleaseProfileRule],
     ) -> Self {
+        let compiled_cfs: Vec<CompiledCustomFormat> = custom_formats
+            .iter()
+            .cloned()
+            .map(CompiledCustomFormat::compile)
+            .collect();
+        let compiled_rps: Vec<CompiledReleaseProfile> = release_profiles
+            .iter()
+            .cloned()
+            .map(CompiledReleaseProfile::compile)
+            .collect();
+
+        let mut warnings = Vec::new();
+        for ccf in &compiled_cfs {
+            for cond in &ccf.conditions {
+                if let Some(err) = cond.compiled_pattern.error() {
+                    warnings.push(CompileWarning {
+                        source: format!("custom_format:{}", ccf.format.name),
+                        pattern: cond.condition.pattern.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+        for crp in &compiled_rps {
+            for (raw, term) in crp.required.iter().chain(crp.ignored.iter()) {
+                if let Some(err) = term.error() {
+                    warnings.push(CompileWarning {
+                        source: format!("release_profile:{}", crp.rule.name),
+                        pattern: raw.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+
         Self {
-            custom_formats: custom_formats
-                .iter()
-                .cloned()
-                .map(CompiledCustomFormat::compile)
-                .collect(),
-            release_profiles: release_profiles
-                .iter()
-                .cloned()
-                .map(CompiledReleaseProfile::compile)
-                .collect(),
+            custom_formats: compiled_cfs,
+            release_profiles: compiled_rps,
+            warnings,
         }
     }
 

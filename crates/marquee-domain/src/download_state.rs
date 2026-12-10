@@ -73,6 +73,7 @@ impl DownloadState {
 
             (S::NeedsManualImport, E::ManualImportStarted) => S::Importing,
             (S::ImportedSeeding, E::SeedingCompleted) => S::Imported,
+            (S::ImportedSeeding, E::RemovedFromClient) => S::Imported,
 
             (
                 S::Queued | S::Downloading | S::Relocating | S::Importing | S::NeedsManualImport,
@@ -103,18 +104,29 @@ impl FromStr for DownloadState {
     type Err = ParseEnumError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "submitting" => Ok(Self::Submitting),
-            "queued" => Ok(Self::Queued),
-            "downloading" => Ok(Self::Downloading),
-            "relocating" => Ok(Self::Relocating),
-            "importing" => Ok(Self::Importing),
-            "imported_seeding" => Ok(Self::ImportedSeeding),
-            "imported" => Ok(Self::Imported),
-            "needs_manual_import" => Ok(Self::NeedsManualImport),
-            "failed" => Ok(Self::Failed),
-            "removed" => Ok(Self::Removed),
-            _ => Err(ParseEnumError::new("download_state", s)),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("submitting") {
+            Ok(Self::Submitting)
+        } else if trimmed.eq_ignore_ascii_case("queued") {
+            Ok(Self::Queued)
+        } else if trimmed.eq_ignore_ascii_case("downloading") {
+            Ok(Self::Downloading)
+        } else if trimmed.eq_ignore_ascii_case("relocating") {
+            Ok(Self::Relocating)
+        } else if trimmed.eq_ignore_ascii_case("importing") {
+            Ok(Self::Importing)
+        } else if trimmed.eq_ignore_ascii_case("imported_seeding") {
+            Ok(Self::ImportedSeeding)
+        } else if trimmed.eq_ignore_ascii_case("imported") {
+            Ok(Self::Imported)
+        } else if trimmed.eq_ignore_ascii_case("needs_manual_import") {
+            Ok(Self::NeedsManualImport)
+        } else if trimmed.eq_ignore_ascii_case("failed") {
+            Ok(Self::Failed)
+        } else if trimmed.eq_ignore_ascii_case("removed") {
+            Ok(Self::Removed)
+        } else {
+            Err(ParseEnumError::new("download_state", s))
         }
     }
 }
@@ -151,6 +163,12 @@ impl DownloadEvent {
             Self::DownloadFailed => "download_failed",
             Self::RemovedFromClient => "removed_from_client",
         }
+    }
+}
+
+impl fmt::Display for DownloadEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -207,6 +225,14 @@ mod tests {
             DownloadState::Submitting
                 .transition(DownloadEvent::DownloadStarted)
                 .is_err()
+        );
+
+        // Removing a seeded torrent after import finalizes it as Imported, never Removed.
+        assert_eq!(
+            DownloadState::ImportedSeeding
+                .transition(DownloadEvent::RemovedFromClient)
+                .unwrap(),
+            DownloadState::Imported
         );
     }
 }

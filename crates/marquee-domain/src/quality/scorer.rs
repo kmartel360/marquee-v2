@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -161,7 +159,7 @@ pub fn score_release_with_context(
             if matches_custom_format_with_context(raw_title, &parsed, compiled_cf, ctx) {
                 let cf = &compiled_cf.format;
                 let score = profile.format_scores.get(&cf.id).copied().unwrap_or(0);
-                custom_format_score += score;
+                custom_format_score = custom_format_score.saturating_add(score);
                 matched_formats.push(MatchedFormat {
                     id: cf.id.to_string(),
                     name: cf.name.clone(),
@@ -257,18 +255,21 @@ pub fn is_upgrade(
             };
         }
 
-        if current.custom_format_score >= profile.cutoff_format_score {
+        let effective_cf_cutoff = profile.effective_cutoff_format_score();
+        if current.custom_format_score >= effective_cf_cutoff {
             return UpgradeDecision {
                 should_upgrade: false,
                 reason: format!(
-                    "Current CF score ({}) already meets cutoff ({})",
-                    current.custom_format_score, profile.cutoff_format_score
+                    "Current CF score ({}) already meets cutoff ({effective_cf_cutoff})",
+                    current.custom_format_score
                 ),
             };
         }
 
         let min_inc = profile.min_upgrade_increment.max(1);
-        let delta = candidate.custom_format_score - current.custom_format_score;
+        let delta = candidate
+            .custom_format_score
+            .saturating_sub(current.custom_format_score);
         if delta >= min_inc {
             return UpgradeDecision {
                 should_upgrade: true,
@@ -318,24 +319,35 @@ pub fn matches_custom_format_with_context(
         return false;
     }
 
-    let mut optional_groups: HashMap<&str, bool> = HashMap::new();
+    for cond in &cf.conditions {
+        if cond.condition.required && !evaluate_condition(raw_title, parsed, cond, ctx) {
+            return false;
+        }
+    }
+
+    let mut builtin_groups: [Option<bool>; 12] = [None; 12];
+    let mut other_groups: Vec<(&str, bool)> = Vec::new();
 
     for cond in &cf.conditions {
-        let passed = evaluate_condition(raw_title, parsed, cond, ctx);
         if cond.condition.required {
-            if !passed {
-                return false;
-            }
+            continue;
+        }
+        let passed = evaluate_condition(raw_title, parsed, cond, ctx);
+        if let Some(idx) = cond.kind.group_index() {
+            let slot = &mut builtin_groups[idx];
+            *slot = Some(slot.unwrap_or(false) || passed);
         } else {
-            let group_key = cond.kind.group_key();
-            let entry = optional_groups.entry(group_key).or_insert(false);
-            if passed {
-                *entry = true;
+            let key = cond.kind.group_key();
+            if let Some((_, val)) = other_groups.iter_mut().find(|(k, _)| *k == key) {
+                *val |= passed;
+            } else {
+                other_groups.push((key, passed));
             }
         }
     }
 
-    optional_groups.values().all(|&passed| passed)
+    builtin_groups.into_iter().flatten().all(|passed| passed)
+        && other_groups.into_iter().all(|(_, passed)| passed)
 }
 
 /// Normalize ISO 639-1 / ISO 639-2 language codes or names to canonical language names
@@ -372,28 +384,68 @@ pub fn normalize_language_code_or_name(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_finite_f64(raw: &str) -> Option<f64> {
+    let val = raw.trim().parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
 fn evaluate_size_condition(pattern: &str, size_bytes: Option<u64>) -> bool {
     let Some(bytes) = size_bytes else {
         return false;
     };
     let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
     if let Some((min_s, max_s)) = trimmed.split_once("..") {
-        let min_gb = min_s.trim().parse::<f64>().unwrap_or(0.0);
-        let max_gb = max_s.trim().parse::<f64>().unwrap_or(0.0);
-        return gb >= min_gb && (max_gb <= 0.0 || gb <= max_gb);
+        let min_clean = min_s.trim();
+        let max_clean = max_s.trim();
+        if min_clean.is_empty() && max_clean.is_empty() {
+            return false;
+        }
+        let min_gb = if min_clean.is_empty() {
+            0.0
+        } else {
+            let Some(v) = parse_finite_f64(min_clean) else {
+                return false;
+            };
+            v
+        };
+        let max_gb = if max_clean.is_empty() {
+            f64::INFINITY
+        } else {
+            let Some(v) = parse_finite_f64(max_clean) else {
+                return false;
+            };
+            if v < 0.0 {
+                return false;
+            }
+            v
+        };
+        return gb >= min_gb && gb <= max_gb;
     }
     if let Some(rest) = trimmed.strip_prefix(">=")
-        && let Ok(min_gb) = rest.trim().parse::<f64>()
+        && let Some(min_gb) = parse_finite_f64(rest)
     {
         return gb >= min_gb;
     }
     if let Some(rest) = trimmed.strip_prefix("<=")
-        && let Ok(max_gb) = rest.trim().parse::<f64>()
+        && let Some(max_gb) = parse_finite_f64(rest)
     {
         return gb <= max_gb;
     }
-    if let Ok(min_gb) = trimmed.parse::<f64>() {
+    if let Some(rest) = trimmed.strip_prefix('>')
+        && let Some(min_gb) = parse_finite_f64(rest)
+    {
+        return gb > min_gb;
+    }
+    if let Some(rest) = trimmed.strip_prefix('<')
+        && let Some(max_gb) = parse_finite_f64(rest)
+    {
+        return gb < max_gb;
+    }
+    if let Some(min_gb) = parse_finite_f64(trimmed) {
         return gb >= min_gb;
     }
     false
@@ -454,29 +506,38 @@ fn evaluate_condition(
                     .original_language
                     .and_then(normalize_language_code_or_name)
                     .unwrap_or("English");
-                parsed.languages.iter().any(|l| {
-                    l.eq_ignore_ascii_case(expected_lang)
-                        || l.eq_ignore_ascii_case("multi")
-                        || l.eq_ignore_ascii_case("dual")
-                        || l.eq_ignore_ascii_case("dual-audio")
-                })
+                parsed.dual_audio
+                    || parsed.languages.iter().any(|l| {
+                        l.eq_ignore_ascii_case(expected_lang)
+                            || l.eq_ignore_ascii_case("multi")
+                            || l.eq_ignore_ascii_case("dual")
+                            || l.eq_ignore_ascii_case("dual-audio")
+                            || l.eq_ignore_ascii_case("dual audio")
+                    })
+            } else if !cond.compiled_pattern.is_valid() {
+                return false;
             } else if parsed.languages.is_empty() {
                 false
             } else {
                 let joined = parsed.languages.join(" ");
-                cond.compiled_pattern.is_match(&joined)
+                let Some(hit) = cond.compiled_pattern.is_match_checked(&joined) else {
+                    return false;
+                };
+                hit
             };
             if cond.condition.negate { !matched } else { matched }
         }
         kind => {
+            if !cond.compiled_pattern.is_valid() {
+                return false;
+            }
             let is_source = kind.is_source_like();
             let target = match kind {
                 ConditionKind::ReleaseTitle => Some(raw_title),
                 ConditionKind::ReleaseGroup => parsed.release_group.as_deref(),
                 ConditionKind::Resolution => parsed.resolution.as_deref(),
-                ConditionKind::Source | ConditionKind::QualityModifier => {
-                    parsed.quality_source.as_deref().or(Some(raw_title))
-                }
+                ConditionKind::Source => parsed.quality_source.as_deref().or(Some(raw_title)),
+                ConditionKind::QualityModifier => parsed.quality_modifier.as_deref(),
                 ConditionKind::Hdr => parsed.hdr_format.as_deref(),
                 ConditionKind::AudioCodec => parsed.audio_codec.as_deref(),
                 ConditionKind::VideoCodec => parsed.video_codec.as_deref(),
@@ -489,10 +550,18 @@ fn evaluate_condition(
 
             let matched = match target {
                 Some(text) => {
-                    let direct = cond.compiled_pattern.is_match(text);
+                    let Some(direct) = cond.compiled_pattern.is_match_checked(text) else {
+                        return false;
+                    };
                     if !direct && is_source && text.contains('-') {
                         // Allow patterns like "WEBDL" (from TRaSH guides) to match normalized "WEB-DL".
-                        cond.compiled_pattern.is_match(&text.replace('-', ""))
+                        let Some(alt) = cond
+                            .compiled_pattern
+                            .is_match_checked(&text.replace('-', ""))
+                        else {
+                            return false;
+                        };
+                        alt
                     } else {
                         direct
                     }
@@ -512,7 +581,6 @@ mod tests {
     use crate::{CustomFormatId, QualityProfileId};
 
     use super::*;
-    use crate::quality::compiled::CompiledPattern;
     use crate::quality::simple::SimpleProfileConfig;
     use crate::quality::{CustomFormat, FormatCondition, default_all_tiers};
 
@@ -915,10 +983,135 @@ mod tests {
     }
 
     #[test]
-    fn compiled_ruleset_handles_invalid_regex_via_literal_fallback() {
-        let pat = CompiledPattern::compile_case_insensitive("[unclosed");
-        assert!(matches!(pat, CompiledPattern::LiteralLower(_)));
-        assert!(pat.is_match("Movie.[UNCLOSED.Tag"));
-        assert!(!pat.is_match("Movie.Normal.Tag"));
+    fn invalid_regex_fails_closed_even_when_negated_and_pcre_lookarounds_work() {
+        let bad_cf = CustomFormat {
+            id: CustomFormatId::new(90),
+            name: "Broken CF".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Bad".to_string(),
+                condition_type: "release_title".to_string(),
+                pattern: "[unclosed".to_string(),
+                negate: true,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        };
+        let pcre_cf = CustomFormat {
+            id: CustomFormatId::new(91),
+            name: "DV Without HDR10".to_string(),
+            description: None,
+            category: "video_hdr".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "DV no HDR".to_string(),
+                condition_type: "release_title".to_string(),
+                pattern: r"\bDV\b(?!.*\bHDR10)".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        };
+        let ruleset = CompiledRuleset::from_custom_formats(&[bad_cf, pcre_cf]);
+        assert_eq!(ruleset.warnings.len(), 1);
+        assert!(!ruleset.custom_formats[0].conditions[0].compiled_pattern.is_valid());
+
+        let dv_only = parse_release_name("Movie.2024.2160p.WEB-DL.DV.H.265-GRP");
+        assert!(!matches_custom_format(
+            "Movie.2024.2160p.WEB-DL.DV.H.265-GRP",
+            &dv_only,
+            &ruleset.custom_formats[0]
+        ));
+        assert!(matches_custom_format(
+            "Movie.2024.2160p.WEB-DL.DV.H.265-GRP",
+            &dv_only,
+            &ruleset.custom_formats[1]
+        ));
+        let dv_hdr = parse_release_name("Movie.2024.2160p.WEB-DL.DV.HDR10.H.265-GRP");
+        assert!(!matches_custom_format(
+            "Movie.2024.2160p.WEB-DL.DV.HDR10.H.265-GRP",
+            &dv_hdr,
+            &ruleset.custom_formats[1]
+        ));
+    }
+
+    #[test]
+    fn remux_matches_both_bluray_source_and_remux_modifier_and_dual_audio_upgrades() {
+        let remux_cf = CompiledCustomFormat::compile(CustomFormat {
+            id: CustomFormatId::new(92),
+            name: "Bluray Remux".to_string(),
+            description: None,
+            category: "video_hdr".to_string(),
+            include_when_renaming: false,
+            conditions: vec![
+                FormatCondition {
+                    name: "Source".to_string(),
+                    condition_type: "source".to_string(),
+                    pattern: "^BluRay$".to_string(),
+                    negate: false,
+                    required: true,
+                },
+                FormatCondition {
+                    name: "Remux".to_string(),
+                    condition_type: "quality_modifier".to_string(),
+                    pattern: "^REMUX$".to_string(),
+                    negate: false,
+                    required: true,
+                },
+            ],
+            source: "trash".to_string(),
+            external_id: None,
+        });
+        let remux = parse_release_name(
+            "Dune.2021.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-FraMeSToR",
+        );
+        assert!(matches_custom_format(
+            "Dune.2021.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-FraMeSToR",
+            &remux,
+            &remux_cf
+        ));
+        assert_eq!(resolve_quality_name(&remux), "Remux-2160p");
+
+        // Simple Dual Audio anime preset must upgrade subbed -> Dual Audio even when stored cutoff == 0
+        let dual_cfg = SimpleProfileConfig::for_anime_preset("dual_audio").unwrap();
+        let profile = QualityProfile {
+            id: QualityProfileId::new(93),
+            name: "Anime Dual".to_string(),
+            media_type: "anime".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig {
+                language: "english_only".to_string(),
+                ..dual_cfg
+            }),
+        };
+        let ruleset = CompiledRuleset::default();
+        let subbed = score_release(
+            "[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv",
+            None,
+            None,
+            &profile,
+            &ruleset,
+        );
+        let dual = score_release(
+            "[Judas] Frieren - 01 (1080p) [Dual Audio][HEVC].mkv",
+            None,
+            None,
+            &profile,
+            &ruleset,
+        );
+        assert!(dual.accepted, "Dual Audio must not be rejected by english_only");
+        assert!(is_upgrade(&subbed, &dual, &profile).should_upgrade);
     }
 }

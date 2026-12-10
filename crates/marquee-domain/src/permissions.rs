@@ -59,6 +59,26 @@ pub struct UserPolicyOverrides {
     pub deny_permissions: Vec<String>,
 }
 
+impl UserPolicyOverrides {
+    pub fn to_overrides(&self) -> Vec<PermissionOverride> {
+        let mut out =
+            Vec::with_capacity(self.grant_permissions.len() + self.deny_permissions.len());
+        for permission in &self.grant_permissions {
+            out.push(PermissionOverride {
+                permission: permission.clone(),
+                effect: PermissionEffect::Grant,
+            });
+        }
+        for permission in &self.deny_permissions {
+            out.push(PermissionOverride {
+                permission: permission.clone(),
+                effect: PermissionEffect::Deny,
+            });
+        }
+        out
+    }
+}
+
 /// Expands a single role's permissions into a canonical set of permission
 /// strings (expanding `"*"` and system `Admin` to [`ALL_PERMISSIONS`]).
 pub fn expand_role_permissions(role: &RolePolicy) -> BTreeSet<String> {
@@ -71,12 +91,13 @@ pub fn expand_role_permissions(role: &RolePolicy) -> BTreeSet<String> {
     }
 
     for entry in &role.permissions {
-        if entry == "*" {
+        let trimmed = entry.trim();
+        if trimmed == "*" {
             for p in ALL_PERMISSIONS {
                 perms.insert((*p).to_string());
             }
-        } else {
-            perms.insert(entry.clone());
+        } else if is_valid_permission(trimmed) {
+            perms.insert(trimmed.to_string());
         }
     }
     perms
@@ -100,14 +121,26 @@ pub fn compute_effective_permissions(
 
     for ov in overrides {
         if ov.effect == PermissionEffect::Grant {
-            perms.insert(ov.permission.clone());
+            let trimmed = ov.permission.trim();
+            if trimmed == "*" {
+                for p in ALL_PERMISSIONS {
+                    perms.insert((*p).to_string());
+                }
+            } else if is_valid_permission(trimmed) {
+                perms.insert(trimmed.to_string());
+            }
         }
     }
     // Admin system permissions cannot be stripped via overrides.
     if !is_system_admin {
         for ov in overrides {
             if ov.effect == PermissionEffect::Deny {
-                perms.remove(&ov.permission);
+                let trimmed = ov.permission.trim();
+                if trimmed == "*" {
+                    perms.clear();
+                } else {
+                    perms.remove(trimmed);
+                }
             }
         }
     }
@@ -181,7 +214,7 @@ mod tests {
             permissions: vec![],
         };
         let admin_effective = compute_effective_permissions(
-            &[viewer, admin],
+            &[viewer.clone(), admin],
             &[PermissionOverride {
                 permission: "system.users".to_string(),
                 effect: PermissionEffect::Deny,
@@ -189,5 +222,28 @@ mod tests {
         );
         assert!(admin_effective.contains("system.users"));
         assert_eq!(admin_effective.len(), ALL_PERMISSIONS.len());
+
+        // Wildcard overrides and invalid permission filtering
+        let user_overrides = UserPolicyOverrides {
+            grant_permissions: vec!["*".to_string(), "invalid.perm".to_string()],
+            deny_permissions: vec!["system.settings".to_string()],
+        };
+        let eff = compute_effective_permissions(&[viewer], &user_overrides.to_overrides());
+        assert_eq!(eff.len(), ALL_PERMISSIONS.len() - 1);
+        assert!(!eff.contains("invalid.perm"));
+        assert!(!eff.contains("system.settings"));
+
+        let deny_all = compute_effective_permissions(
+            &[RolePolicy {
+                name: "All".to_string(),
+                is_system: false,
+                permissions: vec!["*".to_string()],
+            }],
+            &[PermissionOverride {
+                permission: "*".to_string(),
+                effect: PermissionEffect::Deny,
+            }],
+        );
+        assert!(deny_all.is_empty());
     }
 }
