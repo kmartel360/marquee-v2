@@ -651,6 +651,27 @@ impl HttpClientFactory {
     }
 }
 
+/// Returns the first configured outbound proxy URL from `ALL_PROXY`, `HTTPS_PROXY`, or `HTTP_PROXY`
+/// (upper or lower case) when non-empty.
+pub fn configured_env_proxy_url() -> Option<String> {
+    for key in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn load_custom_certs(certs_dir: &Path) -> (Vec<Certificate>, Vec<String>) {
     let mut certs = Vec::new();
     let mut names = Vec::new();

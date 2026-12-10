@@ -8,18 +8,23 @@ use marquee_core::{
     CreateVersionTargetInput, GrabOutcome, GrabReleaseRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
     JOB_RSS_SYNC, PreferredProtocol, SaveDelayProfileInput, SaveDownloadClientInput,
     SaveIndexerInput, SaveQualityProfileInput, SaveReleaseProfileInput, SaveRemotePathMappingInput,
-    SecretKey, UpsertMovieInput,
+    SecretKey, UpsertEpisodeInput, UpsertMediaFileInput, UpsertMovieInput, UpsertSeasonInput,
+    UpsertSeriesInput,
 };
-use marquee_db::entities::{active_download_claims, download_clients, indexers, outbox_events};
+use marquee_db::entities::{
+    active_download_claims, download_clients, indexers, outbox_events, pending_delayed_grabs,
+    tracked_downloads, version_targets,
+};
 use marquee_db::{DbPools, PageRequest};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::{FormatCondition, QualityTierConfig};
 use marquee_domain::{
     ActivityEventType, DelayedGrabState, DownloadClientType, DownloadProtocol, DownloadState,
-    ExternalIdProvider, FreeleechMode, IndexerProtocol, JobState, MediaType, MinimumAvailability,
-    MonitorPreset, ProfileMode, QueueClass, ScanProfileMode, SourceKind, VirtualMediaType,
+    EpisodeOrdering, ExternalIdProvider, FreeleechMode, IndexerProtocol, JobState, MediaType,
+    MinimumAvailability, MonitorPreset, ProfileMode, QueueClass, ScanProfileMode, SeriesType,
+    SourceKind, VirtualMediaType,
 };
-use sea_orm::{EntityTrait, PaginatorTrait};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -1327,4 +1332,1226 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
         .unwrap();
     assert_eq!(claims_end, 0);
     let _ = td1;
+}
+
+#[tokio::test]
+async fn phase_3h_acquisition_security_recovery_and_pipeline_hardening() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, item, prof, target) = setup_movie_target(&rt, dir.path()).await;
+
+    // 1. Fail-closed origin-change check on download_clients and indexers
+    let dc_a = MockServer::start().await;
+    let dc_b = MockServer::start().await;
+    let saved_dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit Guard".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dc_a.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("topsecret".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+        })
+        .await
+        .unwrap();
+
+    // Changing origin without re-supplying secret must fail closed
+    let origin_err = rt
+        .acquisition
+        .update_download_client(
+            saved_dc.id,
+            SaveDownloadClientInput {
+                name: "qBit Guard".to_string(),
+                client_type: DownloadClientType::Qbittorrent,
+                base_url: dc_b.uri(),
+                username: Some("admin".to_string()),
+                secret: None,
+                category_movies: Some("movies".to_string()),
+                category_tv: Some("tv".to_string()),
+                category_anime: None,
+                priority: 1,
+                enabled: true,
+                remove_completed: false,
+                remove_failed: true,
+                add_paused: false,
+                ignore_tls_errors: false,
+                seed_relocate_path: None,
+            },
+        )
+        .await;
+    assert!(matches!(origin_err, Err(CoreError::Validation { .. })));
+
+    // Same for indexer origin change without re-supplying api_key
+    let idx_a = MockServer::start().await;
+    let idx_b = MockServer::start().await;
+    let saved_idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Torznab Guard".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: idx_a.uri(),
+            api_key: Some("idx-key-123".to_string()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: Some("token=secret999&cat=2000".to_string()),
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        saved_idx
+            .additional_params
+            .as_deref()
+            .is_some_and(|p| p.contains("token=REDACTED") && !p.contains("secret999"))
+    );
+
+    let idx_origin_err = rt
+        .acquisition
+        .update_indexer(
+            saved_idx.id,
+            SaveIndexerInput {
+                name: "Torznab Guard".to_string(),
+                protocol: IndexerProtocol::Torznab,
+                base_url: idx_b.uri(),
+                api_key: None,
+                categories: vec![2000],
+                enabled: true,
+                enable_rss: true,
+                enable_interactive_search: true,
+                enable_automatic_search: true,
+                priority: 1,
+                rate_limit_per_min: 60,
+                minimum_seeders: 1,
+                use_proxy: false,
+                download_client_id: None,
+                api_path: Some("/api".to_string()),
+                additional_params: None,
+                retention_days: None,
+                allow_insecure_tls: false,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::None,
+                skip_stalled_strikes: false,
+            },
+        )
+        .await;
+    assert!(matches!(idx_origin_err, Err(CoreError::Validation { .. })));
+    rt.acquisition
+        .delete_download_client(saved_dc.id)
+        .await
+        .unwrap();
+    rt.acquisition.delete_indexer(saved_idx.id).await.unwrap();
+
+    // 2. redact_urls_in_text strips embedded creds in prose & EvaluatedReleaseView omits download_url
+    let redacted_err = marquee_integrations::http::redact_urls_in_text(
+        "Request failed on https://alice:hunter2@tracker.test/dl?apikey=XYZ123&passkey=PASS due to timeout",
+    );
+    assert!(!redacted_err.contains("hunter2"));
+    assert!(!redacted_err.contains("XYZ123"));
+    assert!(!redacted_err.contains("PASS"));
+
+    // 3. Delayed grab hardening: per-row AAD, info_hash, supersede on direct grab, conflict on stale upgrade, cancel on permanent error
+    let dl_server = MockServer::start().await;
+    mount_qbit_auth_and_version(&dl_server, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+
+    let seed_relocate_root = dir.path().join("seeding_root");
+    let mapped_dl_root = dir.path().join("completed_dl");
+    std::fs::create_dir_all(&seed_relocate_root).unwrap();
+    std::fs::create_dir_all(&mapped_dl_root).unwrap();
+
+    let live_dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit Pipeline".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dl_server.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 0,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: Some(seed_relocate_root.to_string_lossy().to_string()),
+        })
+        .await
+        .unwrap();
+
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 60,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 60,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: false,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let held = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.1080p.BluRay.x264".to_string(),
+            download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(live_dc.id),
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: Some(500),
+            published_at: Some(Utc::now()),
+            info_hash: Some("1111111111111111111111111111111111111111".to_string()),
+            is_season_pack: false,
+            bypass_delay: false,
+        })
+        .await
+        .unwrap();
+    let held_id = match held {
+        GrabOutcome::Delayed(v) => v.id,
+        GrabOutcome::Grabbed(_) => panic!("Expected delayed hold"),
+    };
+    let held_db = pending_delayed_grabs::Entity::find_by_id(held_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held_db.info_hash.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    // Per-row AAD prevents decrypting a delayed URL under another row's ID
+    let wrong_aad = format!("pending_delayed_grabs:download_url_enc:{}", held_id.as_i64() + 999);
+    assert!(
+        rt.secret_key
+            .decrypt_with_aad(&held_db.download_url_enc, wrong_aad.as_bytes())
+            .is_err()
+    );
+
+    // Put a better 2160p Remux file directly on the target -> grab_delayed_now must detect non-upgrade and mark Superseded
+    let better_rel = "Inception (2010) [Remux-2160p].mkv";
+    let target_dir = dir.path().join(&target.summary.folder_path);
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(target_dir.join(better_rel), b"remux").unwrap();
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: target.summary.id,
+            relative_path: better_rel.to_string(),
+            size_bytes: 5,
+            part_number: None,
+            resolution: Some("2160p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: Some("Bluray".to_string()),
+            quality_tier: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: Some("Inception.2010.2160p.UHD.BluRay.REMUX.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let stale_grab_err = rt.acquisition.grab_delayed_now(held_id).await;
+    assert!(matches!(stale_grab_err, Err(CoreError::Conflict(_))));
+    let held_after = pending_delayed_grabs::Entity::find_by_id(held_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held_after.state, DelayedGrabState::Superseded.as_str());
+
+    // Due delayed grab with blocked metadata URL fails validation permanently -> marked Cancelled
+    let bad_past = (Utc::now() - ChronoDuration::minutes(5)).fixed_offset();
+    let bad_url_hold = rt
+        .db
+        .write_tx(|tx| {
+            let key = Arc::clone(&rt.secret_key);
+            Box::pin(async move {
+                let inserted = pending_delayed_grabs::ActiveModel {
+                    delay_profile_id: Set(Some(default_dp.id.as_i64())),
+                    media_item_id: Set(item.id.as_i64()),
+                    version_target_id: Set(target.summary.id.as_i64()),
+                    indexer_id: Set(None),
+                    indexer_name: Set(None),
+                    protocol: Set(DownloadProtocol::Usenet.as_str().to_string()),
+                    release_title: Set("Inception.2010.2160p.UHD.BluRay.REMUX.DV.BADURL".to_string()),
+                    download_url_enc: Set(String::new()),
+                    info_hash: Set(None),
+                    quality: Set(Some("Remux-2160p".to_string())),
+                    custom_format_score: Set(Some(500)),
+                    size_bytes: Set(Some(10)),
+                    reason: Set("bad url".to_string()),
+                    published_at: Set(bad_past),
+                    grab_after_at: Set(bad_past),
+                    state: Set(DelayedGrabState::Pending.as_str().to_string()),
+                    created_at: Set(bad_past),
+                    updated_at: Set(bad_past),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let aad = format!("pending_delayed_grabs:download_url_enc:{}", inserted.id);
+                let enc = key.encrypt_with_aad("http://169.254.169.254/latest", aad.as_bytes())?;
+                let mut active: pending_delayed_grabs::ActiveModel = inserted.into();
+                active.download_url_enc = Set(enc);
+                active.update(tx).await.map_err(CoreError::from)
+            })
+        })
+        .await
+        .unwrap();
+    let proc_bad = rt.acquisition.process_due_delayed_grabs().await.unwrap();
+    assert!(proc_bad.failed >= 1);
+    let bad_url_after = pending_delayed_grabs::Entity::find_by_id(bad_url_hold.id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad_url_after.state, DelayedGrabState::Cancelled.as_str());
+
+    // Direct grab_release supersedes another overlapping pending delayed hold
+    let held2 = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.1080p.BluRay.ALT".to_string(),
+            download_url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(live_dc.id),
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: Some(500),
+            published_at: Some(Utc::now()),
+            info_hash: Some("2222222222222222222222222222222222222222".to_string()),
+            is_season_pack: false,
+            bypass_delay: false,
+        })
+        .await
+        .unwrap();
+    let held2_id = match held2 {
+        GrabOutcome::Delayed(v) => v.id,
+        GrabOutcome::Grabbed(_) => panic!("Expected held2 delayed"),
+    };
+
+    // Mount queue mock for Sample/ hygiene, Torrent non-Move, manual_import confinement, recover_stuck_downloads, backfill
+    let seeded_dir = mapped_dl_root.join("Inception.Seed");
+    std::fs::create_dir_all(&seeded_dir).unwrap();
+    let seeded_mkv = seeded_dir.join("Inception.2010.2160p.UHD.BluRay.REMUX.DV.mkv");
+    std::fs::write(&seeded_mkv, b"seeded-torrent-data").unwrap();
+    let sample_dir = seeded_dir.join("Sample");
+    std::fs::create_dir_all(&sample_dir).unwrap();
+    std::fs::write(sample_dir.join("trojan.exe"), b"MZ").unwrap();
+
+    let outside_mkv = dir.path().join("outside_escape.mkv");
+    std::fs::write(&outside_mkv, b"escape").unwrap();
+
+    let q_phase = Arc::new(AtomicUsize::new(0));
+    let q_phase_c = Arc::clone(&q_phase);
+    let seeded_dir_str = seeded_dir.to_string_lossy().to_string();
+    let dl_server2 = MockServer::start().await;
+    mount_qbit_auth_and_version(&dl_server2, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server2)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&dl_server2)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(move |_req: &Request| {
+            let phase = q_phase_c.load(Ordering::SeqCst);
+            if phase == 1 {
+                ResponseTemplate::new(200).set_body_json(json!([
+                    {
+                        "hash": "3333333333333333333333333333333333333333",
+                        "name": "Inception.2010.2160p.REMUX.DV",
+                        "size": 19,
+                        "progress": 1.0,
+                        "dlspeed": 0,
+                        "eta": 0,
+                        "state": "uploading",
+                        "category": "movies",
+                        "content_path": seeded_dir_str,
+                        "save_path": seeded_dir_str
+                    }
+                ]))
+            } else if phase == 2 {
+                ResponseTemplate::new(200).set_body_json(json!([
+                    {
+                        "hash": "4444444444444444444444444444444444444444",
+                        "name": "Inception.2010.2160p.REMUX.SEEDTEST",
+                        "size": 19,
+                        "progress": 1.0,
+                        "dlspeed": 0,
+                        "eta": 0,
+                        "state": "uploading",
+                        "category": "movies",
+                        "content_path": seeded_dir_str,
+                        "save_path": seeded_dir_str
+                    }
+                ]))
+            } else if phase == 3 {
+                ResponseTemplate::new(200).set_body_json(json!([
+                    {
+                        "hash": "backfilledhash444",
+                        "name": "Stuck Match Title",
+                        "size": 19,
+                        "progress": 0.5,
+                        "dlspeed": 10,
+                        "eta": 60,
+                        "state": "downloading",
+                        "category": "movies",
+                        "content_path": seeded_dir_str,
+                        "save_path": seeded_dir_str
+                    },
+                    {
+                        "hash": "queuedbackfill555",
+                        "name": "Queued Backfill Title",
+                        "size": 19,
+                        "progress": 0.5,
+                        "dlspeed": 10,
+                        "eta": 60,
+                        "state": "downloading",
+                        "category": "movies",
+                        "content_path": seeded_dir_str,
+                        "save_path": seeded_dir_str
+                    }
+                ]))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!([]))
+            }
+        })
+        .mount(&dl_server2)
+        .await;
+
+    let live_dc2 = rt
+        .acquisition
+        .update_download_client(
+            live_dc.id,
+            SaveDownloadClientInput {
+                name: "qBit Pipeline".to_string(),
+                client_type: DownloadClientType::Qbittorrent,
+                base_url: dl_server2.uri(),
+                username: Some("admin".to_string()),
+                secret: Some("pass".to_string()),
+                category_movies: Some("movies".to_string()),
+                category_tv: Some("tv".to_string()),
+                category_anime: None,
+                priority: 0,
+                enabled: true,
+                remove_completed: false,
+                remove_failed: true,
+                add_paused: false,
+                ignore_tls_errors: false,
+                seed_relocate_path: Some(seed_relocate_root.to_string_lossy().to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Direct grab supersedes held2!
+    let td_sample = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.2160p.REMUX.DV".to_string(),
+            download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(live_dc2.id),
+            quality: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(500),
+            size_bytes: Some(19),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+    let held2_after = pending_delayed_grabs::Entity::find_by_id(held2_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held2_after.state, DelayedGrabState::Superseded.as_str());
+
+    // 4. Sample/trojan.exe triggers hygiene failure on CDH!
+    q_phase.store(1, Ordering::SeqCst);
+    let cdh_hygiene = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(cdh_hygiene.failed, 1);
+    let td_sample_after = tracked_downloads::Entity::find_by_id(td_sample.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td_sample_after.state, DownloadState::Failed.as_str());
+
+    // Remove malware, grab SEEDTEST -> Torrent non-Move mode preserves source file!
+    std::fs::remove_file(sample_dir.join("trojan.exe")).unwrap();
+    q_phase.store(2, Ordering::SeqCst);
+    let _td_seed = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.2160p.REMUX.SEEDTEST".to_string(),
+            download_url: "magnet:?xt=urn:btih:4444444444444444444444444444444444444444".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(live_dc2.id),
+            quality: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(500),
+            size_bytes: Some(19),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+    let cdh_seed = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(cdh_seed.imported, 1);
+    assert!(
+        seeded_mkv.exists(),
+        "Torrent non-Move mode must keep source file for seeding"
+    );
+
+    // Test manual_import root confinement & read_only_mode
+    rt.acquisition
+        .create_remote_path_mapping(SaveRemotePathMappingInput {
+            host: live_dc2.id.as_i64().to_string(),
+            remote_path: seeded_dir.to_string_lossy().to_string(),
+            local_path: mapped_dl_root.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap();
+    let now_old = (Utc::now() - ChronoDuration::minutes(20)).fixed_offset();
+    let td_manual = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(live_dc2.id.as_i64()),
+                    external_id: Set(Some("manual-test".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Manual Inception".to_string()),
+                    media_item_id: Set(Some(item.id.as_i64())),
+                    version_target_id: Set(Some(target.summary.id.as_i64())),
+                    state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now_old),
+                    updated_at: Set(now_old),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+                .map_err(CoreError::from)
+            })
+        })
+        .await
+        .unwrap();
+
+    // Escaping client roots must fail validation
+    let escape_res = rt
+        .acquisition
+        .manual_import_tracked_download(
+            marquee_domain::TrackedDownloadId::new(td_manual.id),
+            outside_mkv,
+            target.summary.id,
+            vec![],
+        )
+        .await;
+    assert!(matches!(escape_res, Err(CoreError::Validation { .. })));
+
+    // read_only_mode blocks manual import
+    let mut cfg = MediaManagementConfig::preset_trash();
+    cfg.use_ffprobe = false;
+    cfg.read_only_mode = true;
+    rt.importer
+        .update_media_management_config(cfg.clone())
+        .await
+        .unwrap();
+    let ro_res = rt
+        .acquisition
+        .manual_import_tracked_download(
+            marquee_domain::TrackedDownloadId::new(td_manual.id),
+            seeded_mkv.clone(),
+            target.summary.id,
+            vec![],
+        )
+        .await;
+    assert!(matches!(ro_res, Err(CoreError::Validation { .. })));
+    cfg.read_only_mode = false;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    // 5. recover_stuck_downloads + CDH missing external_id backfill & timeout
+    q_phase.store(3, Ordering::SeqCst);
+    let stuck_rows = rt
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let s_match = tracked_downloads::ActiveModel {
+                    client_id: Set(live_dc2.id.as_i64()),
+                    external_id: Set(None),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Stuck Match Title".to_string()),
+                    media_item_id: Set(Some(item.id.as_i64())),
+                    version_target_id: Set(Some(target.summary.id.as_i64())),
+                    state: Set(DownloadState::Submitting.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now_old),
+                    updated_at: Set(now_old),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let s_orphan = tracked_downloads::ActiveModel {
+                    client_id: Set(live_dc2.id.as_i64()),
+                    external_id: Set(None),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Orphan Submit".to_string()),
+                    media_item_id: Set(Some(item.id.as_i64())),
+                    version_target_id: Set(Some(target.summary.id.as_i64())),
+                    state: Set(DownloadState::Submitting.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now_old),
+                    updated_at: Set(now_old),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                active_download_claims::ActiveModel {
+                    tracked_download_id: Set(s_orphan.id),
+                    claim_key: Set("target:orphan:movie".to_string()),
+                    created_at: Set(now_old),
+                }
+                .insert(tx)
+                .await?;
+                let s_imp = tracked_downloads::ActiveModel {
+                    client_id: Set(live_dc2.id.as_i64()),
+                    external_id: Set(Some("imp-hang".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Stuck Importing".to_string()),
+                    media_item_id: Set(Some(item.id.as_i64())),
+                    version_target_id: Set(Some(target.summary.id.as_i64())),
+                    state: Set(DownloadState::Importing.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now_old),
+                    updated_at: Set(now_old),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let q_backfill = tracked_downloads::ActiveModel {
+                    client_id: Set(live_dc2.id.as_i64()),
+                    external_id: Set(None),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Queued.Backfill.Title".to_string()),
+                    media_item_id: Set(Some(item.id.as_i64())),
+                    version_target_id: Set(Some(target.summary.id.as_i64())),
+                    state: Set(DownloadState::Queued.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now_old),
+                    updated_at: Set(now_old),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let q_timeout = tracked_downloads::ActiveModel {
+                    client_id: Set(live_dc2.id.as_i64()),
+                    external_id: Set(None),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    category: Set(Some("movies".to_string())),
+                    release_title: Set("Missing NoExt Timeout".to_string()),
+                    media_item_id: Set(Some(item.id.as_i64())),
+                    version_target_id: Set(Some(target.summary.id.as_i64())),
+                    state: Set(DownloadState::Queued.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now_old),
+                    updated_at: Set(now_old),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((s_match.id, s_orphan.id, s_imp.id, q_backfill.id, q_timeout.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let rec_count = rt
+        .acquisition
+        .recover_stuck_downloads(ChronoDuration::minutes(5), ChronoDuration::minutes(15))
+        .await
+        .unwrap();
+    assert_eq!(rec_count, 3);
+    assert_eq!(
+        tracked_downloads::Entity::find_by_id(stuck_rows.0)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .external_id
+            .as_deref(),
+        Some("backfilledhash444")
+    );
+    assert_eq!(
+        tracked_downloads::Entity::find_by_id(stuck_rows.1)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        DownloadState::Failed.as_str()
+    );
+    assert_eq!(
+        active_download_claims::Entity::find()
+            .filter(active_download_claims::Column::TrackedDownloadId.eq(stuck_rows.1))
+            .count(rt.db.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        tracked_downloads::Entity::find_by_id(stuck_rows.2)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        DownloadState::NeedsManualImport.as_str()
+    );
+
+    // Run CDH for Queued no-external_id backfill & timeout
+    let _ = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked_downloads::Entity::find_by_id(stuck_rows.3)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .external_id
+            .as_deref(),
+        Some("queuedbackfill555")
+    );
+    assert_eq!(
+        tracked_downloads::Entity::find_by_id(stuck_rows.4)
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        DownloadState::Failed.as_str()
+    );
+
+    // 6. Search serialization redaction, TV-as-movie rejection, season-pack per-episode upgrade, RSS watermark & sweep rotation
+    let tv_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV 1080p".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-720p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-480p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let tv_root = dir.path().join("tv_root");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Library".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let tv_item = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Foundation".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "93740".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            tv_item.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some("2021-09-24".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 2".to_string()),
+                        overview: None,
+                        air_date: Some("2021-10-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                ],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+    let tv_detail = rt.catalog.get_item(tv_item.id).await.unwrap();
+    let ep1_id = tv_detail.seasons[0].episodes[0].id;
+    let tv_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: tv_item.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Foundation (2021)".to_string(),
+            quality_profile_id: Some(tv_prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    // Attach Bluray-720p to Ep 1, leave Ep 2 missing
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: tv_target.summary.id,
+            relative_path: "Season 01/Foundation S01E01 Bluray-720p.mkv".to_string(),
+            size_bytes: 100,
+            part_number: None,
+            resolution: Some("720p".to_string()),
+            video_codec: Some("x264".to_string()),
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: Some("Bluray".to_string()),
+            quality_tier: Some("Bluray-720p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: Some("Foundation.S01E01.720p.BluRay.x264.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![ep1_id],
+        })
+        .await
+        .unwrap();
+
+    // Add a second missing movie target so missing_upgrade_sweep(1) demonstrates rotation
+    let dune_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(155),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "438631".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let dune_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: dune_item.id,
+            library_id: target.summary.library_id,
+            root_folder_id: target.summary.root_folder_id,
+            label: "Default".to_string(),
+            folder_path: "Dune (2021)".to_string(),
+            quality_profile_id: target.summary.quality_profile_id,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Delete old indexers so only our search/RSS mock indexer runs
+    for old_idx in rt.acquisition.list_indexers().await.unwrap() {
+        rt.acquisition.delete_indexer(old_idx.id).await.unwrap();
+    }
+
+    let search_idx = MockServer::start().await;
+    let search_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/database">
+  <channel>
+    <item>
+      <title>Foundation.S01.720p.BluRay.x264-PACK</title>
+      <guid>pack-720</guid>
+      <enclosure url="SITE/dl?apikey=TOP_SECRET&amp;id=720" length="200" type="application/x-bittorrent" />
+      <pubDate>Wed, 01 Dec 2026 10:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="25" />
+    </item>
+    <item>
+      <title>Foundation.S01.480p.BluRay.x264-DOWNGRADE</title>
+      <guid>pack-480</guid>
+      <enclosure url="SITE/dl?apikey=TOP_SECRET&amp;id=480" length="100" type="application/x-bittorrent" />
+      <pubDate>Wed, 02 Dec 2026 12:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="25" />
+    </item>
+  </channel>
+</rss>"#
+        .replace("SITE", &search_idx.uri());
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(search_body))
+        .mount(&search_idx)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"#,
+        ))
+        .mount(&search_idx)
+        .await;
+
+    // RSS feed checks both out-of-order published_at watermark AND TV-as-movie rejection
+    let rss_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/database">
+  <channel>
+    <item>
+      <title>Dune.S01E01.2160p.WEB-DL-TVFAKE</title>
+      <guid>rss-older-first</guid>
+      <enclosure url="SITE/dl?apikey=TOP_SECRET&amp;id=tvfake" length="200" type="application/x-bittorrent" />
+      <pubDate>Tue, 01 Dec 2026 08:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="20" />
+    </item>
+    <item>
+      <title>Foundation.S01E02.1080p.BluRay.x264-NEWEST</title>
+      <guid>rss-newest-second</guid>
+      <enclosure url="magnet:?xt=urn:btih:6666666666666666666666666666666666666666" length="200" type="application/x-bittorrent" />
+      <pubDate>Wed, 02 Dec 2026 18:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="20" />
+    </item>
+  </channel>
+</rss>"#
+        .replace("SITE", &search_idx.uri());
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_body))
+        .mount(&search_idx)
+        .await;
+
+    let idx_3h = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Search/RSS 3H".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: search_idx.uri(),
+            api_key: Some("TOP_SECRET".to_string()),
+            categories: vec![2000, 5000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+        })
+        .await
+        .unwrap();
+
+    // EvaluatedReleaseView JSON omits raw download_url & pack upgrade per-ep check works
+    let search_res = rt
+        .acquisition
+        .search_target(tv_target.summary.id, Some(1), None, false)
+        .await
+        .unwrap();
+    let pack_720 = search_res
+        .releases
+        .iter()
+        .find(|r| r.guid == "pack-720")
+        .unwrap();
+    let pack_480 = search_res
+        .releases
+        .iter()
+        .find(|r| r.guid == "pack-480")
+        .unwrap();
+    assert!(
+        pack_720.accepted,
+        "720p pack covers missing Ep2 without downgrading Ep1"
+    );
+    assert!(
+        !pack_480.accepted,
+        "480p pack must be rejected as downgrade of Ep1"
+    );
+    let serialized = serde_json::to_string(pack_720).unwrap();
+    assert!(!serialized.contains("TOP_SECRET"));
+    assert!(serialized.contains("download_url_redacted"));
+
+    // RSS rejects Dune.S01E01 for movie target and picks max published_at GUID watermark
+    let rss_res = rt
+        .acquisition
+        .rss_sync(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rss_res.releases_fetched, 2);
+    assert_eq!(
+        rss_res.grabs_triggered + rss_res.delayed_grabs,
+        1,
+        "Only Foundation S01E02 should grab; Dune S01E01 must be rejected for movie target (summary={rss_res:?})"
+    );
+    let idx_db_after = indexers::Entity::find_by_id(idx_3h.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        idx_db_after.last_rss_guid.as_deref(),
+        Some("rss-newest-second")
+    );
+
+    // missing_upgrade_sweep(1) updates last_searched_at and rotates across all eligible targets without starvation!
+    let eligible = version_targets::Entity::find()
+        .filter(version_targets::Column::Monitored.eq(true))
+        .filter(
+            sea_orm::Condition::any()
+                .add(version_targets::Column::MissingMonitoredCount.gt(0))
+                .add(version_targets::Column::CutoffMet.eq(false)),
+        )
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(eligible.len() >= 2);
+    for _ in 0..eligible.len() {
+        let sweep = rt
+            .acquisition
+            .missing_upgrade_sweep(1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(sweep.targets_checked, 1);
+    }
+    let tv_t_after = version_targets::Entity::find_by_id(tv_target.summary.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let dune_t_after = version_targets::Entity::find_by_id(dune_target.summary.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tv_t_after.last_searched_at.is_some());
+    assert!(dune_t_after.last_searched_at.is_some());
+    let _ = (prof, dl_server, idx_b);
 }

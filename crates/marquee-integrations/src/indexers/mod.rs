@@ -124,6 +124,9 @@ pub enum IndexerError {
     #[error("Indexer rate limited (HTTP 429)")]
     RateLimited { retry_after_secs: Option<u64> },
 
+    #[error("Indexer local rate limit reached: {0}")]
+    LocalRateLimited(String),
+
     #[error("Indexer transient HTTP error {0}")]
     TransientHttp(u16),
 

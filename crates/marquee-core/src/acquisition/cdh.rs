@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients, episodes,
     media_items, tracked_download_episodes, tracked_downloads,
@@ -17,7 +17,7 @@ use marquee_domain::{
     EpisodeId, MediaItemId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule, apply_remote_path_mappings};
-use marquee_integrations::http::redact_url_secrets;
+use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -28,7 +28,9 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportFileResult, ImportMode};
 use crate::jobs::{JobContext, JobHandler};
-use crate::media_fs::{is_ignored_dir_name, load_hygiene_policy};
+use crate::media_fs::{
+    ensure_within_root, is_ignored_dir_name, load_hygiene_policy, load_media_management_config,
+};
 
 use super::AcquisitionService;
 use super::grab::{TrackedDownloadView, model_to_tracked_view};
@@ -59,7 +61,7 @@ pub struct CdhCycleSummary {
 
 struct DiscoveredDownloadFiles {
     all_paths: Vec<PathBuf>,
-    video_files: Vec<(PathBuf, Option<String>)>,
+    video_files: Vec<(PathBuf, Option<String>, u64)>,
 }
 
 impl AcquisitionService {
@@ -142,7 +144,7 @@ impl AcquisitionService {
                     "Failed removing download '{}' from '{}': {}",
                     external_id,
                     client_row.name,
-                    redact_url_secrets(&e.to_string())
+                    redact_urls_in_text(&e.to_string())
                 ))
             })?;
 
@@ -180,20 +182,35 @@ impl AcquisitionService {
                     .db
                     .write_tx(|tx| {
                         Box::pin(async move {
+                            let res = tracked_downloads::Entity::update_many()
+                                .col_expr(
+                                    tracked_downloads::Column::State,
+                                    sea_orm::sea_query::Expr::value(next_state.as_str()),
+                                )
+                                .col_expr(
+                                    tracked_downloads::Column::StatusMessage,
+                                    sea_orm::sea_query::Expr::value(if blocklist {
+                                        "Removed and blocklisted by user"
+                                    } else {
+                                        "Removed from download client"
+                                    }),
+                                )
+                                .col_expr(
+                                    tracked_downloads::Column::UpdatedAt,
+                                    sea_orm::sea_query::Expr::value(now),
+                                )
+                                .filter(tracked_downloads::Column::Id.eq(td_id))
+                                .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
+                                .exec(tx)
+                                .await?;
+                            if res.rows_affected == 0 {
+                                return Ok::<_, CoreError>(());
+                            }
                             let Some(row) =
                                 tracked_downloads::Entity::find_by_id(td_id).one(tx).await?
                             else {
                                 return Ok::<_, CoreError>(());
                             };
-                            let mut active: tracked_downloads::ActiveModel = row.clone().into();
-                            active.state = Set(next_state.as_str().to_string());
-                            active.status_message = Set(Some(if blocklist {
-                                "Removed and blocklisted by user".to_string()
-                            } else {
-                                "Removed from download client".to_string()
-                            }));
-                            active.updated_at = Set(now);
-                            active.update(tx).await?;
 
                             active_download_claims::Entity::delete_many()
                                 .filter(
@@ -250,10 +267,249 @@ impl AcquisitionService {
         Ok(())
     }
 
+    pub async fn recover_stuck_downloads(
+        &self,
+        submitting_max_age: Duration,
+        importing_max_age: Duration,
+    ) -> Result<usize, CoreError> {
+        let now_utc = Utc::now();
+        let now_fixed = now_utc.fixed_offset();
+        let stuck_rows = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::State.is_in(["submitting", "importing"]))
+            .order_by_asc(tracked_downloads::Column::Id)
+            .all(self.db.read().conn())
+            .await?;
+        if stuck_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let stale_importing: Vec<tracked_downloads::Model> = stuck_rows
+            .iter()
+            .filter(|r| {
+                r.state == DownloadState::Importing.as_str()
+                    && r.updated_at.with_timezone(&Utc) <= now_utc - importing_max_age
+            })
+            .cloned()
+            .collect();
+        let stale_submitting: Vec<tracked_downloads::Model> = stuck_rows
+            .iter()
+            .filter(|r| {
+                r.state == DownloadState::Submitting.as_str()
+                    && r.updated_at.with_timezone(&Utc) <= now_utc - submitting_max_age
+            })
+            .cloned()
+            .collect();
+
+        let mut recovered = 0usize;
+        for td in stale_importing {
+            if self
+                .transition_simple(
+                    td.id,
+                    DownloadState::Importing,
+                    DownloadState::NeedsManualImport,
+                    Some("Recovered stalled importing download after timeout; manual import required"),
+                    None,
+                )
+                .await?
+            {
+                recovered += 1;
+            }
+        }
+
+        if !stale_submitting.is_empty() {
+            let client_ids: Vec<i64> = stale_submitting
+                .iter()
+                .map(|r| r.client_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let clients: HashMap<i64, download_clients::Model> = download_clients::Entity::find()
+                .filter(download_clients::Column::Id.is_in(client_ids))
+                .filter(download_clients::Column::Enabled.eq(true))
+                .all(self.db.read().conn())
+                .await?
+                .into_iter()
+                .map(|c| (c.id, c))
+                .collect();
+
+            let mut queues_by_client: HashMap<i64, Vec<QueueItem>> = HashMap::new();
+            for (cid, client_row) in &clients {
+                if let Ok(adapter) = self.build_client_adapter(client_row)
+                    && let Ok(items) = adapter.list_queue().await
+                {
+                    queues_by_client.insert(*cid, items);
+                }
+            }
+
+            let mut claimed_ext: HashSet<(i64, String)> = tracked_downloads::Entity::find()
+                .filter(
+                    tracked_downloads::Column::State
+                        .is_not_in(["imported", "failed", "removed"]),
+                )
+                .all(self.db.read().conn())
+                .await?
+                .into_iter()
+                .filter_map(|r| {
+                    r.external_id
+                        .filter(|e| !e.trim().is_empty())
+                        .map(|e| (r.client_id, e.trim().to_ascii_lowercase()))
+                })
+                .collect();
+
+            for td in stale_submitting {
+                let matched_ext = queues_by_client.get(&td.client_id).and_then(|items| {
+                    if let Some(ext) = td.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        return items
+                            .iter()
+                            .find(|i| i.external_id.eq_ignore_ascii_case(ext.trim()))
+                            .map(|i| i.external_id.clone());
+                    }
+                    let want_title = normalize_match_title(&td.release_title);
+                    items
+                        .iter()
+                        .find(|i| {
+                            !claimed_ext.contains(&(td.client_id, i.external_id.to_ascii_lowercase()))
+                                && normalize_match_title(&i.title) == want_title
+                                && category_matches(td.category.as_deref(), i.category.as_deref())
+                        })
+                        .map(|i| i.external_id.clone())
+                });
+
+                if let Some(ext_id) = matched_ext {
+                    let td_id = td.id;
+                    let ext_clone = ext_id.clone();
+                    let updated = self
+                        .db
+                        .write_tx(|tx| {
+                            let ext_clone = ext_clone.clone();
+                            Box::pin(async move {
+                                let res = tracked_downloads::Entity::update_many()
+                                    .col_expr(
+                                        tracked_downloads::Column::State,
+                                        sea_orm::sea_query::Expr::value(
+                                            DownloadState::Queued.as_str(),
+                                        ),
+                                    )
+                                    .col_expr(
+                                        tracked_downloads::Column::ExternalId,
+                                        sea_orm::sea_query::Expr::value(Some(ext_clone)),
+                                    )
+                                    .col_expr(
+                                        tracked_downloads::Column::StatusMessage,
+                                        sea_orm::sea_query::Expr::value(
+                                            "Reconciled in download client after interrupted submit",
+                                        ),
+                                    )
+                                    .col_expr(
+                                        tracked_downloads::Column::UpdatedAt,
+                                        sea_orm::sea_query::Expr::value(now_fixed),
+                                    )
+                                    .filter(tracked_downloads::Column::Id.eq(td_id))
+                                    .filter(
+                                        tracked_downloads::Column::State
+                                            .eq(DownloadState::Submitting.as_str()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                                Ok::<_, CoreError>(res.rows_affected == 1)
+                            })
+                        })
+                        .await?;
+                    if updated {
+                        claimed_ext.insert((td.client_id, ext_id.to_ascii_lowercase()));
+                        recovered += 1;
+                    }
+                } else {
+                    let td_id = td.id;
+                    let release_title = td.release_title.clone();
+                    let quality = td.quality.clone();
+                    let protocol = td.protocol.clone();
+                    let indexer_name = td.indexer_name.clone();
+                    let client_name = clients.get(&td.client_id).map(|c| c.name.clone());
+                    let reason = "Download submission stalled before confirmation in client";
+                    let updated = self
+                        .db
+                        .write_tx(|tx| {
+                            let release_title = release_title.clone();
+                            let quality = quality.clone();
+                            let protocol = protocol.clone();
+                            let indexer_name = indexer_name.clone();
+                            let client_name = client_name.clone();
+                            Box::pin(async move {
+                                let res = tracked_downloads::Entity::update_many()
+                                    .col_expr(
+                                        tracked_downloads::Column::State,
+                                        sea_orm::sea_query::Expr::value(
+                                            DownloadState::Failed.as_str(),
+                                        ),
+                                    )
+                                    .col_expr(
+                                        tracked_downloads::Column::StatusMessage,
+                                        sea_orm::sea_query::Expr::value(reason),
+                                    )
+                                    .col_expr(
+                                        tracked_downloads::Column::UpdatedAt,
+                                        sea_orm::sea_query::Expr::value(now_fixed),
+                                    )
+                                    .filter(tracked_downloads::Column::Id.eq(td_id))
+                                    .filter(
+                                        tracked_downloads::Column::State
+                                            .eq(DownloadState::Submitting.as_str()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                                if res.rows_affected == 0 {
+                                    return Ok::<_, CoreError>(false);
+                                }
+                                active_download_claims::Entity::delete_many()
+                                    .filter(
+                                        active_download_claims::Column::TrackedDownloadId.eq(td_id),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                                activity_history::ActiveModel {
+                                    event_type: Set(ActivityEventType::Failed.as_str().to_string()),
+                                    media_item_id: Set(td.media_item_id),
+                                    version_target_id: Set(td.version_target_id),
+                                    episode_id: Set(None),
+                                    tracked_download_id: Set(Some(td_id)),
+                                    source_title: Set(release_title),
+                                    quality: Set(quality),
+                                    custom_format_score: Set(td.custom_format_score),
+                                    protocol: Set(Some(protocol)),
+                                    indexer_name: Set(indexer_name),
+                                    download_client_name: Set(client_name),
+                                    details_json: Set(json!({ "reason": reason }).to_string()),
+                                    created_at: Set(now_fixed),
+                                    ..Default::default()
+                                }
+                                .insert(tx)
+                                .await?;
+                                Ok::<_, CoreError>(true)
+                            })
+                        })
+                        .await?;
+                    if updated {
+                        recovered += 1;
+                    }
+                }
+            }
+        }
+
+        if recovered > 0 {
+            self.events.publish(DomainEvent::QueueUpdated);
+        }
+        Ok(recovered)
+    }
+
     pub async fn process_completed_downloads(
         &self,
         cancel: CancellationToken,
     ) -> Result<CdhCycleSummary, CoreError> {
+        let _ = self
+            .recover_stuck_downloads(Duration::minutes(5), Duration::minutes(15))
+            .await?;
+
         let (clients, active_rows, ep_map) = {
             let conn = self.db.read().conn();
             let clients = download_clients::Entity::find()
@@ -274,12 +530,22 @@ impl AcquisitionService {
         };
 
         let mappings = self.load_remote_path_rules().await?;
+        let media_cfg = load_media_management_config(&self.config_store).await?;
         let hygiene = load_hygiene_policy(&self.config_store).await?;
         let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
 
         let mut summary = CdhCycleSummary::default();
         let clients_by_id: HashMap<i64, download_clients::Model> =
             clients.iter().map(|c| (c.id, c.clone())).collect();
+        let mut claimed_ext_ids: HashSet<(i64, String)> = active_rows
+            .iter()
+            .filter_map(|r| {
+                r.external_id
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty())
+                    .map(|e| (r.client_id, e.trim().to_ascii_lowercase()))
+            })
+            .collect();
         let mut polled_clients: HashMap<i64, bool> = HashMap::new();
         let mut live_items: HashMap<(i64, String), QueueItem> = HashMap::new();
 
@@ -323,7 +589,7 @@ impl AcquisitionService {
                         .await;
                 }
                 Err(err) => {
-                    let msg = redact_url_secrets(&err.to_string());
+                    let msg = redact_urls_in_text(&err.to_string());
                     summary.errors.push(format!("{}: {}", c.name, msg));
                     let cid = c.id;
                     let _ = self
@@ -370,14 +636,88 @@ impl AcquisitionService {
 
             let ext_id = match td.external_id.as_deref() {
                 Some(e) if !e.trim().is_empty() => e.trim().to_string(),
-                _ => continue,
+                _ => {
+                    let want_title = normalize_match_title(&td.release_title);
+                    let candidates: Vec<&QueueItem> = live_items
+                        .values()
+                        .filter(|item| {
+                            !claimed_ext_ids
+                                .contains(&(td.client_id, item.external_id.to_ascii_lowercase()))
+                                && normalize_match_title(&item.title) == want_title
+                                && category_matches(td.category.as_deref(), item.category.as_deref())
+                        })
+                        .collect();
+                    if candidates.len() == 1 {
+                        let matched_ext = candidates[0].external_id.trim().to_string();
+                        let td_id = td.id;
+                        let ext_store = matched_ext.clone();
+                        let now_fix = Utc::now().fixed_offset();
+                        let saved = self
+                            .db
+                            .write_tx(|tx| {
+                                let ext_store = ext_store.clone();
+                                Box::pin(async move {
+                                    let res = tracked_downloads::Entity::update_many()
+                                        .col_expr(
+                                            tracked_downloads::Column::ExternalId,
+                                            sea_orm::sea_query::Expr::value(Some(ext_store)),
+                                        )
+                                        .col_expr(
+                                            tracked_downloads::Column::UpdatedAt,
+                                            sea_orm::sea_query::Expr::value(now_fix),
+                                        )
+                                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                                        .filter(tracked_downloads::Column::ExternalId.is_null())
+                                        .exec(tx)
+                                        .await?;
+                                    Ok::<_, CoreError>(res.rows_affected == 1)
+                                })
+                            })
+                            .await?;
+                        if saved {
+                            claimed_ext_ids
+                                .insert((td.client_id, matched_ext.to_ascii_lowercase()));
+                            any_changed = true;
+                            matched_ext
+                        } else {
+                            continue;
+                        }
+                    } else if td.grabbed_at.with_timezone(&Utc) <= Utc::now() - Duration::minutes(10)
+                    {
+                        if let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadFailed) {
+                            let _ = self
+                                .fail_and_blocklist_tracked(
+                                    &td,
+                                    cur_state,
+                                    client_row,
+                                    next_state,
+                                    "Tracked download has no external_id and could not be matched in client after 10 minutes",
+                                    ActivityEventType::Failed,
+                                )
+                                .await?;
+                            any_changed = true;
+                            summary.failed += 1;
+                        }
+                        continue;
+                    } else {
+                        continue;
+                    }
+                }
             };
             let live_opt = live_items.get(&(td.client_id, ext_id.to_ascii_lowercase()));
 
             let Some(live) = live_opt else {
-                if let Ok(next_state) = cur_state.transition(DownloadEvent::RemovedFromClient) {
-                    self.transition_simple(&td, next_state, Some("Removed from client"), None)
-                        .await?;
+                if let Ok(next_state) = cur_state.transition(DownloadEvent::RemovedFromClient)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            cur_state,
+                            next_state,
+                            Some("Removed from client"),
+                            None,
+                        )
+                        .await?
+                {
                     any_changed = true;
                     if next_state == DownloadState::Imported {
                         summary.seeding_completed += 1;
@@ -401,20 +741,24 @@ impl AcquisitionService {
                         .error_message
                         .clone()
                         .unwrap_or_else(|| "Download failed in client".to_string());
-                    self.fail_and_blocklist_tracked(
-                        &td,
-                        client_row,
-                        next_state,
-                        &msg,
-                        ActivityEventType::Failed,
-                    )
-                    .await?;
-                    any_changed = true;
-                    summary.failed += 1;
-                    if client_row.remove_failed
-                        && let Ok(adapter) = self.build_client_adapter(client_row)
+                    if self
+                        .fail_and_blocklist_tracked(
+                            &td,
+                            cur_state,
+                            client_row,
+                            next_state,
+                            &redact_urls_in_text(&msg),
+                            ActivityEventType::Failed,
+                        )
+                        .await?
                     {
-                        let _ = adapter.remove(&ext_id, true).await;
+                        any_changed = true;
+                        summary.failed += 1;
+                        if client_row.remove_failed
+                            && let Ok(adapter) = self.build_client_adapter(client_row)
+                        {
+                            let _ = adapter.remove(&ext_id, true).await;
+                        }
                     }
                 }
                 continue;
@@ -436,15 +780,15 @@ impl AcquisitionService {
                             .db
                             .write_tx(|tx| {
                                 Box::pin(async move {
-                                    if let Some(row) =
-                                        tracked_downloads::Entity::find_by_id(td_id)
-                                            .one(tx)
-                                            .await?
-                                    {
-                                        let mut active: tracked_downloads::ActiveModel = row.into();
-                                        active.files_checked = Set(true);
-                                        active.update(tx).await?;
-                                    }
+                                    tracked_downloads::Entity::update_many()
+                                        .col_expr(
+                                            tracked_downloads::Column::FilesChecked,
+                                            sea_orm::sea_query::Expr::value(true),
+                                        )
+                                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                                        .filter(tracked_downloads::Column::FilesChecked.eq(false))
+                                        .exec(tx)
+                                        .await?;
                                     Ok::<_, CoreError>(())
                                 })
                             })
@@ -460,20 +804,24 @@ impl AcquisitionService {
                             let msg = format!(
                                 "Blocked by download hygiene policy: {reason} ({offending_file})"
                             );
-                            self.fail_and_blocklist_tracked(
-                                &td,
-                                client_row,
-                                next_state,
-                                &msg,
-                                ActivityEventType::ImportFailed,
-                            )
-                            .await?;
-                            any_changed = true;
-                            summary.failed += 1;
-                            if let Ok(adapter) = self.build_client_adapter(client_row) {
-                                let _ = adapter.remove(&ext_id, true).await;
+                            if self
+                                .fail_and_blocklist_tracked(
+                                    &td,
+                                    cur_state,
+                                    client_row,
+                                    next_state,
+                                    &msg,
+                                    ActivityEventType::ImportFailed,
+                                )
+                                .await?
+                            {
+                                any_changed = true;
+                                summary.failed += 1;
+                                if let Ok(adapter) = self.build_client_adapter(client_row) {
+                                    let _ = adapter.remove(&ext_id, true).await;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
                 }
@@ -483,15 +831,22 @@ impl AcquisitionService {
             if cur_state == DownloadState::ImportedSeeding {
                 if status == "completed"
                     && let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            cur_state,
+                            next_state,
+                            Some("Seeding completed"),
+                            None,
+                        )
+                        .await?
                 {
-                    self.transition_simple(&td, next_state, Some("Seeding completed"), None)
-                        .await?;
                     any_changed = true;
                     summary.seeding_completed += 1;
                     if client_row.remove_completed
                         && let Ok(adapter) = self.build_client_adapter(client_row)
                     {
-                        let _ = adapter.remove(&ext_id, false).await;
+                        let _ = adapter.remove(&ext_id, true).await;
                     }
                 }
                 continue;
@@ -504,17 +859,32 @@ impl AcquisitionService {
             ) {
                 if cur_state == DownloadState::Queued
                     && let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadStarted)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            cur_state,
+                            next_state,
+                            live.status_detail.as_deref(),
+                            None,
+                        )
+                        .await?
                 {
-                    self.transition_simple(&td, next_state, live.status_detail.as_deref(), None)
-                        .await?;
                     any_changed = true;
                 }
                 continue;
             }
             if status == "moving" {
-                if let Ok(next_state) = cur_state.transition(DownloadEvent::RelocationStarted) {
-                    self.transition_simple(&td, next_state, live.status_detail.as_deref(), None)
-                        .await?;
+                if let Ok(next_state) = cur_state.transition(DownloadEvent::RelocationStarted)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            cur_state,
+                            next_state,
+                            live.status_detail.as_deref(),
+                            None,
+                        )
+                        .await?
+                {
                     any_changed = true;
                 }
                 continue;
@@ -527,11 +897,24 @@ impl AcquisitionService {
                     DownloadState::Queued | DownloadState::Downloading | DownloadState::Relocating
                 )
             {
+                if media_cfg.read_only_mode {
+                    continue;
+                }
                 let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
                     continue;
                 };
-                self.transition_simple(&td, importing_state, Some("Importing"), None)
-                    .await?;
+                if !self
+                    .transition_simple(
+                        td.id,
+                        cur_state,
+                        importing_state,
+                        Some("Importing"),
+                        None,
+                    )
+                    .await?
+                {
+                    continue;
+                }
                 any_changed = true;
 
                 let mapped_path = live
@@ -543,13 +926,15 @@ impl AcquisitionService {
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
-                    self.transition_simple(
-                        &td,
-                        manual,
-                        Some("Download completed without an output path"),
-                        None,
-                    )
-                    .await?;
+                    let _ = self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            manual,
+                            Some("Download completed without an output path"),
+                            None,
+                        )
+                        .await?;
                     summary.needs_manual += 1;
                     continue;
                 };
@@ -558,13 +943,15 @@ impl AcquisitionService {
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
-                    self.transition_simple(
-                        &td,
-                        manual,
-                        Some("No version target attached to tracked download"),
-                        None,
-                    )
-                    .await?;
+                    let _ = self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            manual,
+                            Some("No version target attached to tracked download"),
+                            None,
+                        )
+                        .await?;
                     summary.needs_manual += 1;
                     continue;
                 };
@@ -575,13 +962,15 @@ impl AcquisitionService {
                         let manual = importing_state
                             .transition(DownloadEvent::ImportNeedsManual)
                             .unwrap_or(DownloadState::NeedsManualImport);
-                        self.transition_simple(
-                            &td,
-                            manual,
-                            Some(&format!("Output path inaccessible: {e}")),
-                            None,
-                        )
-                        .await?;
+                        let _ = self
+                            .transition_simple(
+                                td.id,
+                                importing_state,
+                                manual,
+                                Some(&format!("Output path inaccessible: {}", redact_urls_in_text(&e.to_string()))),
+                                None,
+                            )
+                            .await?;
                         summary.needs_manual += 1;
                         continue;
                     }
@@ -599,13 +988,15 @@ impl AcquisitionService {
                         let manual = importing_state
                             .transition(DownloadEvent::ImportNeedsManual)
                             .unwrap_or(DownloadState::NeedsManualImport);
-                        self.transition_simple(
-                            &td,
-                            manual,
-                            Some("Download contains packed archives awaiting extraction"),
-                            None,
-                        )
-                        .await?;
+                        let _ = self
+                            .transition_simple(
+                                td.id,
+                                importing_state,
+                                manual,
+                                Some("Download contains packed archives awaiting extraction"),
+                                None,
+                            )
+                            .await?;
                         summary.needs_manual += 1;
                         continue;
                     }
@@ -619,14 +1010,16 @@ impl AcquisitionService {
                         let msg = format!(
                             "Blocked by download hygiene policy: {reason} ({offending_file})"
                         );
-                        self.fail_and_blocklist_tracked(
-                            &td,
-                            client_row,
-                            failed,
-                            &msg,
-                            ActivityEventType::ImportFailed,
-                        )
-                        .await?;
+                        let _ = self
+                            .fail_and_blocklist_tracked(
+                                &td,
+                                importing_state,
+                                client_row,
+                                failed,
+                                &msg,
+                                ActivityEventType::ImportFailed,
+                            )
+                            .await?;
                         summary.failed += 1;
                         if client_row.remove_failed
                             && let Ok(adapter) = self.build_client_adapter(client_row)
@@ -641,13 +1034,15 @@ impl AcquisitionService {
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
-                    self.transition_simple(
-                        &td,
-                        manual,
-                        Some("No video files found in completed download"),
-                        None,
-                    )
-                    .await?;
+                    let _ = self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            manual,
+                            Some("No video files found in completed download"),
+                            None,
+                        )
+                        .await?;
                     summary.needs_manual += 1;
                     continue;
                 }
@@ -662,24 +1057,35 @@ impl AcquisitionService {
                         let manual = importing_state
                             .transition(DownloadEvent::ImportNeedsManual)
                             .unwrap_or(DownloadState::NeedsManualImport);
-                        self.transition_simple(&td, manual, Some(&reason), None)
+                        let _ = self
+                            .transition_simple(
+                                td.id,
+                                importing_state,
+                                manual,
+                                Some(&redact_urls_in_text(&reason)),
+                                None,
+                            )
                             .await?;
                         summary.needs_manual += 1;
                         continue;
                     }
                 };
 
-                let mut import_err = None;
+                let mut import_errors = Vec::new();
                 for (video_path, file_eps) in import_plan {
                     let mode = if protocol == DownloadProtocol::Torrent {
-                        ImportMode::Auto
+                        if media_cfg.use_hardlinks {
+                            ImportMode::HardlinkOrCopy
+                        } else {
+                            ImportMode::Copy
+                        }
                     } else {
                         ImportMode::Move
                     };
                     if let Err(e) = self
                         .importer
                         .import_file(ImportFileRequest {
-                            source_path: video_path,
+                            source_path: video_path.clone(),
                             version_target_id: target_id,
                             episode_ids: file_eps,
                             mode,
@@ -692,22 +1098,30 @@ impl AcquisitionService {
                         })
                         .await
                     {
-                        import_err = Some(e.to_string());
-                        break;
+                        let name = video_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file");
+                        import_errors.push(format!("{name}: {}", redact_urls_in_text(&e.to_string())));
                     }
                 }
 
-                if let Some(err_str) = import_err {
+                if !import_errors.is_empty() {
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
-                    self.transition_simple(
-                        &td,
-                        manual,
-                        Some(&format!("Import requires manual intervention: {err_str}")),
-                        None,
-                    )
-                    .await?;
+                    let _ = self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            manual,
+                            Some(&format!(
+                                "Import requires manual intervention: {}",
+                                import_errors.join("; ")
+                            )),
+                            None,
+                        )
+                        .await?;
                     summary.needs_manual += 1;
                     continue;
                 }
@@ -720,15 +1134,23 @@ impl AcquisitionService {
                 } else {
                     (DownloadEvent::ImportSucceededFinal, "Imported")
                 };
-                if let Ok(final_state) = importing_state.transition(event) {
-                    self.transition_simple(&td, final_state, Some(msg), Some(Utc::now()))
-                        .await?;
+                if let Ok(final_state) = importing_state.transition(event)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            final_state,
+                            Some(msg),
+                            Some(Utc::now()),
+                        )
+                        .await?
+                {
                     summary.imported += 1;
                     if final_state == DownloadState::Imported
                         && client_row.remove_completed
                         && let Ok(adapter) = self.build_client_adapter(client_row)
                     {
-                        let _ = adapter.remove(&ext_id, false).await;
+                        let _ = adapter.remove(&ext_id, true).await;
                     }
                 }
             }
@@ -748,6 +1170,25 @@ impl AcquisitionService {
         target_id: VersionTargetId,
         episode_ids: Vec<EpisodeId>,
     ) -> Result<ImportFileResult, CoreError> {
+        let media_cfg = load_media_management_config(&self.config_store).await?;
+        if media_cfg.read_only_mode {
+            return Err(CoreError::validation(
+                "Cannot manually import downloads while read_only_mode is enabled",
+                Some("read_only_mode"),
+            ));
+        }
+
+        if !file_path.is_absolute()
+            || file_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(CoreError::validation(
+                "Manual import file_path must be a clean absolute path without '..'",
+                Some("file_path"),
+            ));
+        }
+
         let td = tracked_downloads::Entity::find_by_id(tracked_id.as_i64())
             .one(self.db.read().conn())
             .await?
@@ -766,20 +1207,116 @@ impl AcquisitionService {
             .one(self.db.read().conn())
             .await?;
 
-        self.transition_simple(&td, importing_state, Some("Manual import started"), None)
-            .await?;
+        let mut allowed_roots: Vec<PathBuf> = Vec::new();
+        let mappings = self.load_remote_path_rules().await?;
+        if let Some(ref c) = client_row {
+            if let Some(ref seed_path) = c.seed_relocate_path
+                && !seed_path.trim().is_empty()
+            {
+                allowed_roots.push(PathBuf::from(seed_path.trim()));
+            }
+            let cid_str = c.id.to_string();
+            for m in &mappings {
+                if m.host == c.base_url || m.host == cid_str {
+                    allowed_roots.push(PathBuf::from(m.local_path.trim()));
+                }
+            }
+            if let Some(ref ext_id) = td.external_id
+                && !ext_id.trim().is_empty()
+                && let Ok(adapter) = self.build_client_adapter(c)
+                && let Ok(items) = adapter.list_queue().await
+                && let Some(mut item) = items
+                    .into_iter()
+                    .find(|i| i.external_id.eq_ignore_ascii_case(ext_id.trim()))
+            {
+                apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);
+                if let Some(p) = item.mapped_output_path.or(item.remote_output_path) {
+                    allowed_roots.push(PathBuf::from(p));
+                }
+            }
+        }
+
+        if allowed_roots.is_empty() {
+            return Err(CoreError::validation(
+                "No allowed download root could be verified for manual import",
+                Some("file_path"),
+            ));
+        }
+        let mut confined_path: Option<PathBuf> = None;
+        for root in &allowed_roots {
+            if let Ok(resolved) = ensure_within_root(root, &file_path) {
+                confined_path = Some(resolved);
+                break;
+            }
+        }
+        let safe_file_path = confined_path.ok_or_else(|| {
+            CoreError::validation(
+                "Manual import file_path escapes allowed download client roots",
+                Some("file_path"),
+            )
+        })?;
+
+        let check_path = safe_file_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let meta = std::fs::symlink_metadata(&check_path).map_err(|e| {
+                CoreError::validation(
+                    format!("Manual import file_path not readable: {e}"),
+                    Some("file_path"),
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CoreError::validation(
+                    "Manual import file_path must be a non-symlink regular file",
+                    Some("file_path"),
+                ));
+            }
+            if !is_video_file(&check_path) {
+                return Err(CoreError::validation(
+                    "Manual import file_path must be a supported video file",
+                    Some("file_path"),
+                ));
+            }
+            Ok::<_, CoreError>(())
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Manual import path check panicked: {e}")))??;
+
+        if !self
+            .transition_simple(
+                td.id,
+                cur_state,
+                importing_state,
+                Some("Manual import started"),
+                None,
+            )
+            .await?
+        {
+            return Err(CoreError::Conflict(format!(
+                "Tracked download {} state changed concurrently",
+                td.id
+            )));
+        }
 
         let protocol = td
             .protocol
             .parse::<DownloadProtocol>()
             .unwrap_or(DownloadProtocol::Torrent);
+        let mode = if protocol == DownloadProtocol::Torrent {
+            if media_cfg.use_hardlinks {
+                ImportMode::HardlinkOrCopy
+            } else {
+                ImportMode::Copy
+            }
+        } else {
+            ImportMode::Auto
+        };
         let res = self
             .importer
             .import_file(ImportFileRequest {
-                source_path: file_path,
+                source_path: safe_file_path,
                 version_target_id: target_id,
-                episode_ids,
-                mode: ImportMode::Auto,
+                episode_ids: episode_ids.clone(),
+                mode,
                 replace_existing: true,
                 tracked_download_id: Some(tracked_id),
                 source_title: Some(td.release_title.clone()),
@@ -791,16 +1328,70 @@ impl AcquisitionService {
 
         match res {
             Ok(imported) => {
-                let final_state = importing_state
-                    .transition(DownloadEvent::ImportSucceededFinal)
-                    .unwrap_or(DownloadState::Imported);
-                self.transition_simple(
-                    &td,
-                    final_state,
-                    Some("Manually imported"),
-                    Some(Utc::now()),
-                )
-                .await?;
+                let remaining_claims = if !episode_ids.is_empty() {
+                    let td_id_raw = td.id;
+                    let claim_keys: Vec<String> = episode_ids
+                        .iter()
+                        .map(|eid| format!("target:{}:ep:{}", target_id.as_i64(), eid.as_i64()))
+                        .collect();
+                    self.db
+                        .write_tx(|tx| {
+                            let claim_keys = claim_keys.clone();
+                            Box::pin(async move {
+                                active_download_claims::Entity::delete_many()
+                                    .filter(
+                                        active_download_claims::Column::TrackedDownloadId
+                                            .eq(td_id_raw),
+                                    )
+                                    .filter(
+                                        active_download_claims::Column::ClaimKey.is_in(claim_keys),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                                let rem = active_download_claims::Entity::find()
+                                    .filter(
+                                        active_download_claims::Column::TrackedDownloadId
+                                            .eq(td_id_raw),
+                                    )
+                                    .all(tx)
+                                    .await?;
+                                Ok::<_, CoreError>(rem.len())
+                            })
+                        })
+                        .await?
+                } else {
+                    0
+                };
+
+                if remaining_claims > 0 {
+                    let revert = importing_state
+                        .transition(DownloadEvent::ImportNeedsManual)
+                        .unwrap_or(DownloadState::NeedsManualImport);
+                    let _ = self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            revert,
+                            Some(&format!(
+                                "Partially manually imported; {remaining_claims} episode claim(s) remaining"
+                            )),
+                            None,
+                        )
+                        .await?;
+                } else {
+                    let final_state = importing_state
+                        .transition(DownloadEvent::ImportSucceededFinal)
+                        .unwrap_or(DownloadState::Imported);
+                    let _ = self
+                        .transition_simple(
+                            td.id,
+                            importing_state,
+                            final_state,
+                            Some("Manually imported"),
+                            Some(Utc::now()),
+                        )
+                        .await?;
+                }
                 self.events.publish(DomainEvent::QueueUpdated);
                 Ok(imported)
             }
@@ -808,13 +1399,18 @@ impl AcquisitionService {
                 let revert = importing_state
                     .transition(DownloadEvent::ImportNeedsManual)
                     .unwrap_or(DownloadState::NeedsManualImport);
-                self.transition_simple(
-                    &td,
-                    revert,
-                    Some(&format!("Manual import failed: {err}")),
-                    None,
-                )
-                .await?;
+                let _ = self
+                    .transition_simple(
+                        td.id,
+                        importing_state,
+                        revert,
+                        Some(&format!(
+                            "Manual import failed: {}",
+                            redact_urls_in_text(&err.to_string())
+                        )),
+                        None,
+                    )
+                    .await?;
                 self.events.publish(DomainEvent::QueueUpdated);
                 Err(err)
             }
@@ -824,7 +1420,7 @@ impl AcquisitionService {
     async fn plan_import_files(
         &self,
         td: &tracked_downloads::Model,
-        video_files: &[(PathBuf, Option<String>)],
+        video_files: &[(PathBuf, Option<String>, u64)],
         td_ep_ids: &[EpisodeId],
     ) -> Result<Vec<(PathBuf, Vec<EpisodeId>)>, String> {
         let Some(item_id) = td.media_item_id else {
@@ -840,10 +1436,9 @@ impl AcquisitionService {
         if item.media_type == "movie" {
             // Pick largest video file for single-movie release
             let mut best: Option<(u64, PathBuf)> = None;
-            for (path, _) in video_files {
-                let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                if best.as_ref().is_none_or(|(b_len, _)| len > *b_len) {
-                    best = Some((len, path.clone()));
+            for (path, _, len) in video_files {
+                if best.as_ref().is_none_or(|(b_len, _)| *len > *b_len) {
+                    best = Some((*len, path.clone()));
                 }
             }
             let Some((_, path)) = best else {
@@ -865,7 +1460,7 @@ impl AcquisitionService {
             .map_err(|e| e.to_string())?;
 
         let mut plan = Vec::with_capacity(video_files.len());
-        for (path, parent_dir) in video_files {
+        for (path, parent_dir, _) in video_files {
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -905,12 +1500,12 @@ impl AcquisitionService {
 
     async fn transition_simple(
         &self,
-        td: &tracked_downloads::Model,
+        td_id: i64,
+        expected_state: DownloadState,
         next_state: DownloadState,
         status_message: Option<&str>,
         imported_at: Option<chrono::DateTime<Utc>>,
-    ) -> Result<(), CoreError> {
-        let td_id = td.id;
+    ) -> Result<bool, CoreError> {
         let now = Utc::now().fixed_offset();
         let release_claim = !next_state.holds_active_claim();
         let msg = status_message.map(str::to_string);
@@ -918,18 +1513,34 @@ impl AcquisitionService {
             .write_tx(|tx| {
                 let msg = msg.clone();
                 Box::pin(async move {
-                    if let Some(row) = tracked_downloads::Entity::find_by_id(td_id).one(tx).await?
-                    {
-                        let mut active: tracked_downloads::ActiveModel = row.into();
-                        active.state = Set(next_state.as_str().to_string());
-                        if msg.is_some() {
-                            active.status_message = Set(msg);
-                        }
-                        if let Some(imp) = imported_at {
-                            active.imported_at = Set(Some(imp.fixed_offset()));
-                        }
-                        active.updated_at = Set(now);
-                        active.update(tx).await?;
+                    let mut upd = tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::State,
+                            sea_orm::sea_query::Expr::value(next_state.as_str()),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        );
+                    if let Some(m) = msg {
+                        upd = upd.col_expr(
+                            tracked_downloads::Column::StatusMessage,
+                            sea_orm::sea_query::Expr::value(m),
+                        );
+                    }
+                    if let Some(imp) = imported_at {
+                        upd = upd.col_expr(
+                            tracked_downloads::Column::ImportedAt,
+                            sea_orm::sea_query::Expr::value(Some(imp.fixed_offset())),
+                        );
+                    }
+                    let res = upd
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .filter(tracked_downloads::Column::State.eq(expected_state.as_str()))
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Ok::<_, CoreError>(false);
                     }
                     if release_claim {
                         active_download_claims::Entity::delete_many()
@@ -937,7 +1548,7 @@ impl AcquisitionService {
                             .exec(tx)
                             .await?;
                     }
-                    Ok::<_, CoreError>(())
+                    Ok::<_, CoreError>(true)
                 })
             })
             .await
@@ -946,28 +1557,44 @@ impl AcquisitionService {
     async fn fail_and_blocklist_tracked(
         &self,
         td: &tracked_downloads::Model,
+        expected_state: DownloadState,
         client_row: &download_clients::Model,
         next_state: DownloadState,
         reason: &str,
         history_event: ActivityEventType,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let td_id = td.id;
         let now = Utc::now().fixed_offset();
         let reason_owned = reason.to_string();
         let client_name = client_row.name.clone();
-        self.db
+        let updated = self
+            .db
             .write_tx(|tx| {
                 let reason_owned = reason_owned.clone();
                 let client_name = client_name.clone();
                 Box::pin(async move {
+                    let res = tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::State,
+                            sea_orm::sea_query::Expr::value(next_state.as_str()),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::StatusMessage,
+                            sea_orm::sea_query::Expr::value(reason_owned.clone()),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .filter(tracked_downloads::Column::State.eq(expected_state.as_str()))
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Ok::<_, CoreError>(false);
+                    }
                     if let Some(row) = tracked_downloads::Entity::find_by_id(td_id).one(tx).await?
                     {
-                        let mut active: tracked_downloads::ActiveModel = row.clone().into();
-                        active.state = Set(next_state.as_str().to_string());
-                        active.status_message = Set(Some(reason_owned.clone()));
-                        active.updated_at = Set(now);
-                        active.update(tx).await?;
-
                         active_download_claims::Entity::delete_many()
                             .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
                             .exec(tx)
@@ -1005,18 +1632,20 @@ impl AcquisitionService {
                         .insert(tx)
                         .await?;
                     }
-                    Ok::<_, CoreError>(())
+                    Ok::<_, CoreError>(true)
                 })
             })
             .await?;
 
-        self.events.publish(DomainEvent::DownloadFailed {
-            tracked_download_id: TrackedDownloadId::new(td_id),
-            media_item_id: td.media_item_id.map(MediaItemId::new),
-            title: td.release_title.clone(),
-            reason: reason.to_string(),
-        });
-        Ok(())
+        if updated {
+            self.events.publish(DomainEvent::DownloadFailed {
+                tracked_download_id: TrackedDownloadId::new(td_id),
+                media_item_id: td.media_item_id.map(MediaItemId::new),
+                title: td.release_title.clone(),
+                reason: reason.to_string(),
+            });
+        }
+        Ok(updated)
     }
 }
 
@@ -1170,6 +1799,15 @@ async fn load_tracked_episodes_map(
 }
 
 async fn discover_output_files(output_path: PathBuf) -> Result<DiscoveredDownloadFiles, CoreError> {
+    if output_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::validation(
+            "Completed download path cannot contain '..' components",
+            Some("output_path"),
+        ));
+    }
     tokio::task::spawn_blocking(move || {
         let meta = std::fs::symlink_metadata(&output_path).map_err(|e| {
             CoreError::NotFound(format!(
@@ -1198,7 +1836,7 @@ async fn discover_output_files(output_path: PathBuf) -> Result<DiscoveredDownloa
                     .and_then(|p| p.file_name())
                     .and_then(|s| s.to_str())
                     .map(str::to_string);
-                video_files.push((output_path, parent));
+                video_files.push((output_path, parent, meta.len()));
             }
             return Ok(DiscoveredDownloadFiles {
                 all_paths,
@@ -1214,14 +1852,7 @@ async fn discover_output_files(output_path: PathBuf) -> Result<DiscoveredDownloa
                 if e.depth() == 0 {
                     return true;
                 }
-                if e.file_type().is_symlink() {
-                    return false;
-                }
-                if e.file_type().is_dir() {
-                    let name = e.file_name().to_str().unwrap_or("");
-                    return !is_ignored_dir_name(name);
-                }
-                true
+                !e.file_type().is_symlink()
             });
 
         for entry in walker.filter_map(Result::ok) {
@@ -1230,6 +1861,22 @@ async fn discover_output_files(output_path: PathBuf) -> Result<DiscoveredDownloa
             }
             let p = entry.path().to_path_buf();
             all_paths.push(p.clone());
+
+            let in_ignored_dir = p
+                .strip_prefix(&output_path)
+                .ok()
+                .and_then(Path::parent)
+                .is_some_and(|rel| {
+                    rel.components().any(|c| {
+                        c.as_os_str()
+                            .to_str()
+                            .is_some_and(is_ignored_dir_name)
+                    })
+                });
+            if in_ignored_dir {
+                continue;
+            }
+
             if is_video_file(&p)
                 && let Some(name) = p.file_name().and_then(|s| s.to_str())
                 && !is_anime_extra_filename(name)
@@ -1239,7 +1886,8 @@ async fn discover_output_files(output_path: PathBuf) -> Result<DiscoveredDownloa
                     .and_then(|par| par.file_name())
                     .and_then(|s| s.to_str())
                     .map(str::to_string);
-                video_files.push((p, parent));
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                video_files.push((p, parent, size_bytes));
             }
         }
         video_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1251,4 +1899,22 @@ async fn discover_output_files(output_path: PathBuf) -> Result<DiscoveredDownloa
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Discovery task panicked: {e}")))?
+}
+
+fn normalize_match_title(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn category_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
+    match (
+        expected.map(str::trim).filter(|s| !s.is_empty()),
+        actual.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
+    }
 }

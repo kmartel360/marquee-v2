@@ -30,9 +30,12 @@ use marquee_integrations::downloads::{
     ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
     build_download_client, client_protocol, is_blackhole,
 };
-use marquee_integrations::http::{HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url};
+use marquee_integrations::http::{
+    HttpClientFactory, configured_env_proxy_url, redact_additional_params, redact_urls_in_text,
+    reject_cloud_metadata_url, same_url_origin, validate_base_url,
+};
 use marquee_integrations::indexers::{
-    HttpIndexerClient, IndexerCapabilities, IndexerClient, IndexerConfig,
+    HttpIndexerClient, IndexerCapabilities, IndexerClient, IndexerConfig, IndexerError,
 };
 use marquee_integrations::resilience::HttpResilience;
 use sea_orm::{
@@ -50,9 +53,17 @@ use crate::events::EventBus;
 use crate::importer::ImportService;
 use crate::quality::QualityService;
 
-pub(crate) const AAD_DOWNLOAD_CLIENT_SECRET: &[u8] = b"download_clients:secret_enc";
-pub(crate) const AAD_INDEXER_API_KEY: &[u8] = b"indexers:api_key_enc";
-pub(crate) const AAD_PENDING_GRAB_URL: &[u8] = b"pending_delayed_grabs:download_url_enc";
+pub(crate) fn aad_download_client(id: i64) -> Vec<u8> {
+    format!("download_clients:secret_enc:{id}").into_bytes()
+}
+
+pub(crate) fn aad_indexer(id: i64) -> Vec<u8> {
+    format!("indexers:api_key_enc:{id}").into_bytes()
+}
+
+pub(crate) fn aad_pending_grab(id: i64) -> Vec<u8> {
+    format!("pending_delayed_grabs:download_url_enc:{id}").into_bytes()
+}
 
 #[derive(Debug, Clone)]
 pub struct SaveDownloadClientInput {
@@ -293,12 +304,15 @@ impl AcquisitionService {
         let name = validate_required_name(&input.name, 128, "name")?;
         let base_url = validate_client_url(input.client_type, &input.base_url)?;
         let protocol = client_protocol(input.client_type);
-        let secret_enc = match input.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sec) => Some(self.secret_key.encrypt_with_aad(sec, AAD_DOWNLOAD_CLIENT_SECRET)?),
-            None => None,
-        };
+        let raw_secret = input
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let seed_relocate = validate_optional_path(input.seed_relocate_path.as_deref())?;
         let now = Utc::now().fixed_offset();
+        let secret_key = self.secret_key.clone();
 
         let saved = self
             .db
@@ -306,19 +320,20 @@ impl AcquisitionService {
                 let name = name.clone();
                 let base_url = base_url.clone();
                 let username = clean_opt(input.username.clone(), 128);
-                let secret_enc = secret_enc.clone();
+                let raw_secret = raw_secret.clone();
                 let cat_movies = normalize_category(input.category_movies.as_deref(), "movies");
                 let cat_tv = normalize_category(input.category_tv.as_deref(), "tv");
                 let cat_anime = normalize_category(input.category_anime.as_deref(), "anime");
                 let seed_relocate = seed_relocate.clone();
+                let secret_key = secret_key.clone();
                 Box::pin(async move {
-                    download_clients::ActiveModel {
+                    let mut inserted = download_clients::ActiveModel {
                         name: Set(name),
                         client_type: Set(input.client_type.as_str().to_string()),
                         protocol: Set(protocol.as_str().to_string()),
                         base_url: Set(base_url),
                         username: Set(username),
-                        secret_enc: Set(secret_enc),
+                        secret_enc: Set(None),
                         category_movies: Set(cat_movies),
                         category_tv: Set(cat_tv),
                         category_anime: Set(cat_anime),
@@ -343,7 +358,15 @@ impl AcquisitionService {
                         } else {
                             CoreError::from(e)
                         }
-                    })
+                    })?;
+
+                    if let Some(sec) = raw_secret {
+                        let enc = secret_key.encrypt_with_aad(&sec, &aad_download_client(inserted.id))?;
+                        let mut active: download_clients::ActiveModel = inserted.into();
+                        active.secret_enc = Set(Some(enc));
+                        inserted = active.update(tx).await?;
+                    }
+                    Ok::<_, CoreError>(inserted)
                 })
             })
             .await?;
@@ -364,7 +387,7 @@ impl AcquisitionService {
             Some(raw) if raw.trim().is_empty() => Some(None),
             Some(raw) => Some(Some(
                 self.secret_key
-                    .encrypt_with_aad(raw, AAD_DOWNLOAD_CLIENT_SECRET)?,
+                    .encrypt_with_aad(raw.trim(), &aad_download_client(id.as_i64()))?,
             )),
         };
         let seed_relocate = validate_optional_path(input.seed_relocate_path.as_deref())?;
@@ -391,6 +414,16 @@ impl AcquisitionService {
                             id.as_i64()
                         )));
                     };
+                    if !is_blackhole(input.client_type)
+                        && new_secret_op.is_none()
+                        && row.secret_enc.is_some()
+                        && !same_url_origin(&row.base_url, &base_url)
+                    {
+                        return Err(CoreError::validation(
+                            "Changing client base_url origin requires providing a new secret or clearing it explicitly",
+                            Some("secret"),
+                        ));
+                    }
                     let mut active: download_clients::ActiveModel = row.into();
                     active.name = Set(name);
                     active.client_type = Set(input.client_type.as_str().to_string());
@@ -469,12 +502,13 @@ impl AcquisitionService {
         let now = Utc::now().fixed_offset();
 
         let (result, last_err) = match res {
-            Ok(test_res) => {
+            Ok(mut test_res) => {
+                test_res.message = redact_urls_in_text(&test_res.message);
                 let err = (!test_res.ok).then(|| test_res.message.clone());
                 (test_res, err)
             }
             Err(err) => {
-                let msg = redact_url_secrets(&err.to_string());
+                let msg = redact_urls_in_text(&err.to_string());
                 let ctype = row
                     .client_type
                     .parse::<DownloadClientType>()
@@ -527,8 +561,8 @@ impl AcquisitionService {
         input: SaveRemotePathMappingInput,
     ) -> Result<RemotePathMappingView, CoreError> {
         let host = validate_required_name(&input.host, 255, "host")?;
-        let remote_path = validate_required_path_string(&input.remote_path, "remote_path")?;
-        let local_path = validate_required_path_string(&input.local_path, "local_path")?;
+        let remote_path = validate_required_remote_path(&input.remote_path, "remote_path")?;
+        let local_path = validate_required_local_path(&input.local_path, "local_path")?;
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -562,8 +596,8 @@ impl AcquisitionService {
         input: SaveRemotePathMappingInput,
     ) -> Result<RemotePathMappingView, CoreError> {
         let host = validate_required_name(&input.host, 255, "host")?;
-        let remote_path = validate_required_path_string(&input.remote_path, "remote_path")?;
-        let local_path = validate_required_path_string(&input.local_path, "local_path")?;
+        let remote_path = validate_required_remote_path(&input.remote_path, "remote_path")?;
+        let local_path = validate_required_local_path(&input.local_path, "local_path")?;
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -636,32 +670,29 @@ impl AcquisitionService {
 
     pub async fn create_indexer(&self, input: SaveIndexerInput) -> Result<IndexerView, CoreError> {
         let name = validate_required_name(&input.name, 128, "name")?;
-        let base_url = validate_http_url(&input.base_url, "base_url")?;
-        let api_key_enc = match input.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(k) => Some(self.secret_key.encrypt_with_aad(k, AAD_INDEXER_API_KEY)?),
-            None => None,
-        };
-        let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
-        let api_path = input
-            .api_path
+        let base_url = validate_indexer_url(input.protocol, &input.base_url)?;
+        let raw_key = input
+            .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("/api")
-            .chars()
-            .take(128)
-            .collect::<String>();
+            .map(str::to_string);
+        let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
+        let api_path = validate_api_path(input.api_path.as_deref())?;
+        let additional_params = validate_additional_params(input.additional_params.as_deref())?;
         let now = Utc::now().fixed_offset();
+        let secret_key = self.secret_key.clone();
 
         let saved = self
             .db
             .write_tx(|tx| {
                 let name = name.clone();
                 let base_url = base_url.clone();
-                let api_key_enc = api_key_enc.clone();
+                let raw_key = raw_key.clone();
                 let cats_json = cats_json.clone();
                 let api_path = api_path.clone();
-                let additional_params = input.additional_params.clone();
+                let additional_params = additional_params.clone();
+                let secret_key = secret_key.clone();
                 Box::pin(async move {
                     if let Some(dc_id) = input.download_client_id
                         && download_clients::Entity::find_by_id(dc_id.as_i64())
@@ -675,11 +706,11 @@ impl AcquisitionService {
                         ));
                     }
 
-                    indexers::ActiveModel {
+                    let mut inserted = indexers::ActiveModel {
                         name: Set(name),
                         protocol: Set(input.protocol.as_str().to_string()),
                         base_url: Set(base_url),
-                        api_key_enc: Set(api_key_enc),
+                        api_key_enc: Set(None),
                         categories_json: Set(cats_json),
                         enabled: Set(input.enabled),
                         enable_rss: Set(input.enable_rss),
@@ -722,7 +753,15 @@ impl AcquisitionService {
                         } else {
                             CoreError::from(e)
                         }
-                    })
+                    })?;
+
+                    if let Some(key) = raw_key {
+                        let enc = secret_key.encrypt_with_aad(&key, &aad_indexer(inserted.id))?;
+                        let mut active: indexers::ActiveModel = inserted.into();
+                        active.api_key_enc = Set(Some(enc));
+                        inserted = active.update(tx).await?;
+                    }
+                    Ok::<_, CoreError>(inserted)
                 })
             })
             .await?;
@@ -736,25 +775,18 @@ impl AcquisitionService {
         input: SaveIndexerInput,
     ) -> Result<IndexerView, CoreError> {
         let name = validate_required_name(&input.name, 128, "name")?;
-        let base_url = validate_http_url(&input.base_url, "base_url")?;
+        let base_url = validate_indexer_url(input.protocol, &input.base_url)?;
         let new_key_op: Option<Option<String>> = match input.api_key.as_deref() {
             None => None,
             Some(raw) if raw.trim().is_empty() => Some(None),
             Some(raw) => Some(Some(
                 self.secret_key
-                    .encrypt_with_aad(raw.trim(), AAD_INDEXER_API_KEY)?,
+                    .encrypt_with_aad(raw.trim(), &aad_indexer(id.as_i64()))?,
             )),
         };
         let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
-        let api_path = input
-            .api_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/api")
-            .chars()
-            .take(128)
-            .collect::<String>();
+        let api_path = validate_api_path(input.api_path.as_deref())?;
+        let additional_params = validate_additional_params(input.additional_params.as_deref())?;
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -765,7 +797,7 @@ impl AcquisitionService {
                 let new_key_op = new_key_op.clone();
                 let cats_json = cats_json.clone();
                 let api_path = api_path.clone();
-                let additional_params = input.additional_params.clone();
+                let additional_params = additional_params.clone();
                 Box::pin(async move {
                     let Some(row) = indexers::Entity::find_by_id(id.as_i64()).one(tx).await? else {
                         return Err(CoreError::NotFound(format!(
@@ -773,6 +805,15 @@ impl AcquisitionService {
                             id.as_i64()
                         )));
                     };
+                    if new_key_op.is_none()
+                        && row.api_key_enc.is_some()
+                        && !same_url_origin(&row.base_url, &base_url)
+                    {
+                        return Err(CoreError::validation(
+                            "Changing indexer base_url origin requires providing a new api_key or clearing it explicitly",
+                            Some("api_key"),
+                        ));
+                    }
                     if let Some(dc_id) = input.download_client_id
                         && download_clients::Entity::find_by_id(dc_id.as_i64())
                             .one(tx)
@@ -858,14 +899,22 @@ impl AcquisitionService {
 
         match res {
             Ok(caps) => {
-                self.record_indexer_outcome(row.id, true, latency_ms, None)
+                self.record_indexer_outcome(row.id, true, latency_ms, None, None, false)
                     .await;
                 Ok(caps)
             }
             Err(err) => {
-                let redacted = redact_url_secrets(&err.to_string());
-                self.record_indexer_outcome(row.id, false, latency_ms, Some(redacted.clone()))
-                    .await;
+                let redacted = redact_urls_in_text(&err.to_string());
+                let (retry_after, is_local) = classify_indexer_error(&err);
+                self.record_indexer_outcome(
+                    row.id,
+                    false,
+                    latency_ms,
+                    Some(redacted.clone()),
+                    retry_after,
+                    is_local,
+                )
+                .await;
                 Err(CoreError::BadRequest(format!(
                     "Indexer capability test failed: {redacted}"
                 )))
@@ -1025,7 +1074,7 @@ impl AcquisitionService {
         let secret = match row.secret_enc.as_deref() {
             Some(enc) => Some(
                 self.secret_key
-                    .decrypt_with_aad(enc, AAD_DOWNLOAD_CLIENT_SECRET)?
+                    .decrypt_with_aad(enc, &aad_download_client(row.id))?
                     .expose_secret()
                     .to_string(),
             ),
@@ -1051,9 +1100,21 @@ impl AcquisitionService {
         &self,
         row: &indexers::Model,
     ) -> Result<HttpIndexerClient, CoreError> {
+        if row.use_proxy && configured_env_proxy_url().is_none() {
+            return Err(CoreError::validation(
+                format!(
+                    "Indexer '{}' requires proxy (use_proxy = true) but no outbound proxy URL is configured",
+                    row.name
+                ),
+                Some("use_proxy"),
+            ));
+        }
         let protocol = row.protocol.parse::<IndexerProtocol>()?;
         let api_key = match row.api_key_enc.as_deref() {
-            Some(enc) => Some(self.secret_key.decrypt_with_aad(enc, AAD_INDEXER_API_KEY)?),
+            Some(enc) => Some(
+                self.secret_key
+                    .decrypt_with_aad(enc, &aad_indexer(row.id))?,
+            ),
             None => None,
         };
         let categories: Vec<i32> = serde_json::from_str(&row.categories_json).unwrap_or_default();
@@ -1100,9 +1161,12 @@ impl AcquisitionService {
         ok: bool,
         latency_ms: i32,
         err: Option<String>,
+        retry_after_secs: Option<u64>,
+        is_local_throttle: bool,
     ) {
         let now = Utc::now();
         let now_fixed = now.fixed_offset();
+        let err = err.map(|e| redact_urls_in_text(&e));
         let _ = self
             .db
             .write_tx(|tx| {
@@ -1126,12 +1190,18 @@ impl AcquisitionService {
                         active.consecutive_failures = Set(0);
                         active.last_error = Set(None);
                         active.backoff_until = Set(None);
+                    } else if is_local_throttle {
+                        active.last_error = Set(err);
                     } else {
                         let new_cf = row.consecutive_failures.saturating_add(1);
                         active.total_failures = Set(row.total_failures.saturating_add(1));
                         active.consecutive_failures = Set(new_cf);
                         active.last_error = Set(err);
-                        if new_cf >= 2 {
+                        if let Some(ra) = retry_after_secs {
+                            let secs = i64::try_from(ra.clamp(1, 3600)).unwrap_or(60);
+                            active.backoff_until =
+                                Set(Some((now + Duration::seconds(secs)).fixed_offset()));
+                        } else if new_cf >= 2 {
                             let shift = u32::try_from(new_cf - 2).unwrap_or(10).min(6);
                             let backoff_secs = (60i64.saturating_mul(1i64 << shift)).min(3600);
                             active.backoff_until =
@@ -1146,6 +1216,19 @@ impl AcquisitionService {
     }
 }
 
+pub(crate) fn classify_indexer_error(err: &anyhow::Error) -> (Option<u64>, bool) {
+    if let Some(ie) = err.downcast_ref::<IndexerError>() {
+        match ie {
+            IndexerError::LocalRateLimited(_) => return (None, true),
+            IndexerError::RateLimited { retry_after_secs } => {
+                return (Some(retry_after_secs.unwrap_or(60)), false);
+            }
+            _ => {}
+        }
+    }
+    (None, false)
+}
+
 fn validate_required_name(raw: &str, max_len: usize, field: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > max_len {
@@ -1157,54 +1240,161 @@ fn validate_required_name(raw: &str, max_len: usize, field: &str) -> Result<Stri
     Ok(trimmed.to_string())
 }
 
-fn validate_http_url(raw: &str, field: &str) -> Result<String, CoreError> {
-    let clean = raw.trim().trim_end_matches('/').to_string();
-    reject_cloud_metadata_url(&clean)
-        .map_err(|e| CoreError::validation(format!("Invalid {field}: {e}"), Some(field)))?;
+fn validate_indexer_url(protocol: IndexerProtocol, raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if protocol == IndexerProtocol::TorrentRss {
+        reject_cloud_metadata_url(trimmed)
+            .map_err(|e| CoreError::validation(format!("Invalid base_url: {e}"), Some("base_url")))?;
+        let parsed = url::Url::parse(trimmed).map_err(|_| {
+            CoreError::validation("Invalid RSS base_url", Some("base_url"))
+        })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(CoreError::validation(
+                "base_url must not contain embedded username or password credentials",
+                Some("base_url"),
+            ));
+        }
+        if parsed.fragment().is_some() {
+            return Err(CoreError::validation(
+                "base_url must not contain a URL fragment",
+                Some("base_url"),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    let clean = validate_base_url(trimmed, trimmed)
+        .map_err(|e| CoreError::validation(format!("Invalid base_url: {e}"), Some("base_url")))?;
+    let parsed = url::Url::parse(&clean)
+        .map_err(|_| CoreError::validation("Invalid base_url", Some("base_url")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::validation(
+            "base_url must not contain embedded username or password credentials",
+            Some("base_url"),
+        ));
+    }
     Ok(clean)
+}
+
+fn validate_api_path(raw: Option<&str>) -> Result<String, CoreError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("/api".to_string());
+    };
+    if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "api_path must be 1..128 non-control characters",
+            Some("api_path"),
+        ));
+    }
+    if !trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+    {
+        return Err(CoreError::validation(
+            "api_path must start with '/' and cannot contain '..', '?', '#', or '\\'",
+            Some("api_path"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_additional_params(raw: Option<&str>) -> Result<Option<String>, CoreError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "additional_params must not exceed 512 characters or contain control bytes",
+            Some("additional_params"),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_http_url_no_creds(raw: &str, field: &str) -> Result<String, CoreError> {
+    let clean = validate_base_url(raw.trim(), raw.trim())
+        .map_err(|e| CoreError::validation(format!("Invalid {field}: {e}"), Some(field)))?;
+    let parsed = url::Url::parse(&clean)
+        .map_err(|_| CoreError::validation(format!("Invalid {field}"), Some(field)))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::validation(
+            format!("{field} must not contain embedded username or password credentials"),
+            Some(field),
+        ));
+    }
+    Ok(clean)
+}
+
+fn has_traversal_or_control(raw: &str) -> bool {
+    raw.chars().any(char::is_control)
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn is_cross_platform_abs(raw: &str) -> bool {
+    raw.starts_with('/')
+        || raw.starts_with("\\\\")
+        || (raw.len() >= 3
+            && raw.as_bytes()[0].is_ascii_alphabetic()
+            && raw.as_bytes()[1] == b':'
+            && matches!(raw.as_bytes()[2], b'/' | b'\\'))
 }
 
 fn validate_client_url(client_type: DownloadClientType, raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if is_blackhole(client_type) {
         if trimmed.is_empty()
-            || trimmed.contains('\0')
-            || Path::new(trimmed)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || trimmed.len() > 512
+            || has_traversal_or_control(trimmed)
+            || !Path::new(trimmed).is_absolute()
         {
             return Err(CoreError::validation(
-                "Blackhole watch folder path is invalid",
+                "Blackhole watch folder path must be an absolute path without '..'",
                 Some("base_url"),
             ));
         }
         return Ok(trimmed.to_string());
     }
-    validate_http_url(trimmed, "base_url")
+    validate_http_url_no_creds(trimmed, "base_url")
 }
 
 fn validate_optional_path(raw: Option<&str>) -> Result<Option<String>, CoreError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if s.contains('\0')
-        || Path::new(s)
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if s.len() > 512 || has_traversal_or_control(s) || !Path::new(s).is_absolute() {
         return Err(CoreError::validation(
-            "seed_relocate_path must not contain '..' or NUL bytes",
+            "seed_relocate_path must be an absolute path without '..' or control bytes",
             Some("seed_relocate_path"),
         ));
     }
-    Ok(Some(s.chars().take(512).collect()))
+    Ok(Some(s.to_string()))
 }
 
-fn validate_required_path_string(raw: &str, field: &str) -> Result<String, CoreError> {
+fn validate_required_remote_path(raw: &str, field: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || has_traversal_or_control(trimmed)
+        || !is_cross_platform_abs(trimmed)
+    {
         return Err(CoreError::validation(
-            format!("{field} must be a valid non-empty path up to 512 characters"),
+            format!("{field} must be a valid absolute path up to 512 characters without '..'"),
+            Some(field),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_required_local_path(raw: &str, field: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || has_traversal_or_control(trimmed)
+        || !Path::new(trimmed).is_absolute()
+    {
+        return Err(CoreError::validation(
+            format!("{field} must be a valid absolute local path up to 512 characters without '..'"),
             Some(field),
         ));
     }
@@ -1299,7 +1489,10 @@ fn model_to_indexer_view(r: indexers::Model) -> IndexerView {
         use_proxy: r.use_proxy,
         download_client_id: r.download_client_id.map(DownloadClientId::new),
         api_path: r.api_path,
-        additional_params: r.additional_params,
+        additional_params: r
+            .additional_params
+            .as_deref()
+            .map(redact_additional_params),
         retention_days: r.retention_days,
         allow_insecure_tls: r.allow_insecure_tls,
         total_queries: r.total_queries,

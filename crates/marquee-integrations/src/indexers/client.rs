@@ -160,7 +160,7 @@ async fn send_indexer_get(
                     resilience
                         .check_rate_limit(&config.id, rpm)
                         .await
-                        .map_err(IndexerError::Other)?;
+                        .map_err(|e| IndexerError::LocalRateLimited(e.to_string()))?;
                 }
                 Ok::<(), IndexerError>(())
             },

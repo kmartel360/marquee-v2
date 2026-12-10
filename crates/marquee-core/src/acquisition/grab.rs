@@ -2,9 +2,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
-    active_download_claims, activity_history, download_clients, episodes, indexers, media_items,
-    pending_delayed_grab_episodes, pending_delayed_grabs, tracked_download_episodes,
-    tracked_downloads, version_target_tags, version_targets,
+    active_download_claims, activity_history, download_clients, episodes, indexers,
+    media_file_episodes, media_files, media_items, pending_delayed_grab_episodes,
+    pending_delayed_grabs, tracked_download_episodes, tracked_downloads, version_target_episodes,
+    version_target_tags, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::quality::{effective_quality_rank, resolve_quality_name};
@@ -18,7 +19,9 @@ use marquee_integrations::downloads::{
     AddDownloadRequest, ResolvedTorrentPayload, extract_magnet_infohash, extract_torrent_infohash,
     resolve_torrent_payload,
 };
-use marquee_integrations::http::redact_url_secrets;
+use marquee_integrations::http::{
+    is_blocked_metadata_ip, redact_urls_in_text, reject_cloud_metadata_url,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -33,7 +36,7 @@ use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::quality::{DelayProfileView, PreferredProtocol};
 
-use super::{AAD_PENDING_GRAB_URL, AcquisitionService, clean_opt};
+use super::{AcquisitionService, aad_pending_grab, clean_opt};
 
 #[derive(Debug, Clone)]
 pub struct GrabReleaseRequest {
@@ -124,6 +127,14 @@ impl AcquisitionService {
         &self,
         req: GrabReleaseRequest,
     ) -> Result<TrackedDownloadView, CoreError> {
+        self.grab_release_inner(req, None).await
+    }
+
+    async fn grab_release_inner(
+        &self,
+        req: GrabReleaseRequest,
+        source_pending_grab_id: Option<i64>,
+    ) -> Result<TrackedDownloadView, CoreError> {
         let release_title = req.release_title.trim();
         if release_title.is_empty() || release_title.len() > 512 {
             return Err(CoreError::validation(
@@ -138,6 +149,7 @@ impl AcquisitionService {
                 Some("download_url"),
             ));
         }
+        validate_grab_download_url(req.protocol, download_url)?;
 
         let ep_ids_raw: Vec<i64> = req
             .episode_ids
@@ -372,6 +384,7 @@ impl AcquisitionService {
                         let client_name = client_row.name.clone();
                         let item_title = item.title.clone();
                         let category = category.clone();
+                        let ep_ids_tx = ep_ids_raw.clone();
                         Box::pin(async move {
                             let Some(row) = tracked_downloads::Entity::find_by_id(tracked_row.id)
                                 .one(tx)
@@ -434,6 +447,64 @@ impl AcquisitionService {
                             )
                             .await?;
 
+                            // Supersede any overlapping pending delayed grabs for this target.
+                            let pending_rows = pending_delayed_grabs::Entity::find()
+                                .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target.id))
+                                .filter(
+                                    pending_delayed_grabs::Column::State
+                                        .eq(DelayedGrabState::Pending.as_str()),
+                                )
+                                .all(tx)
+                                .await?;
+                            let pending_ids: Vec<i64> = pending_rows
+                                .iter()
+                                .map(|p| p.id)
+                                .filter(|id| Some(*id) != source_pending_grab_id)
+                                .collect();
+                            if !pending_ids.is_empty() {
+                                let mut pend_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+                                for j in pending_delayed_grab_episodes::Entity::find()
+                                    .filter(
+                                        pending_delayed_grab_episodes::Column::PendingGrabId
+                                            .is_in(pending_ids.clone()),
+                                    )
+                                    .all(tx)
+                                    .await?
+                                {
+                                    pend_ep_map
+                                        .entry(j.pending_grab_id)
+                                        .or_default()
+                                        .push(j.episode_id);
+                                }
+                                let mut supersede_ids = Vec::new();
+                                for pid in pending_ids {
+                                    let p_eps = pend_ep_map.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                                    if episodes_overlap(p_eps, &ep_ids_tx) {
+                                        supersede_ids.push(pid);
+                                    }
+                                }
+                                if !supersede_ids.is_empty() {
+                                    pending_delayed_grabs::Entity::update_many()
+                                        .col_expr(
+                                            pending_delayed_grabs::Column::State,
+                                            sea_orm::sea_query::Expr::value(
+                                                DelayedGrabState::Superseded.as_str(),
+                                            ),
+                                        )
+                                        .col_expr(
+                                            pending_delayed_grabs::Column::UpdatedAt,
+                                            sea_orm::sea_query::Expr::value(finalize_now),
+                                        )
+                                        .filter(pending_delayed_grabs::Column::Id.is_in(supersede_ids))
+                                        .filter(
+                                            pending_delayed_grabs::Column::State
+                                                .eq(DelayedGrabState::Pending.as_str()),
+                                        )
+                                        .exec(tx)
+                                        .await?;
+                                }
+                            }
+
                             Ok::<_, CoreError>(saved)
                         })
                     })
@@ -446,7 +517,7 @@ impl AcquisitionService {
                 ))
             }
             Err(err) => {
-                let err_msg = redact_url_secrets(&err.to_string());
+                let err_msg = redact_urls_in_text(&err.to_string());
                 let fail_state = DownloadState::Submitting
                     .transition(DownloadEvent::SubmitFailed)
                     .map_err(|e| CoreError::Internal(e.into()))?;
@@ -602,9 +673,8 @@ impl AcquisitionService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let url_enc = self
-            .secret_key
-            .encrypt_with_aad(req.download_url.trim(), AAD_PENDING_GRAB_URL)?;
+        validate_grab_download_url(req.protocol, req.download_url.trim())?;
+        let url_plain = req.download_url.trim().to_string();
         let reason = format!(
             "Delayed by profile '{}' ({} delay -> grab after {})",
             dp.name,
@@ -622,16 +692,20 @@ impl AcquisitionService {
 
         let dp_id = dp.id.as_i64();
         let now_fixed = now.fixed_offset();
+        let info_hash_opt = clean_opt(req.info_hash.clone(), 128);
+        let secret_key = self.secret_key.clone();
         let view = self
             .db
             .write_tx(|tx| {
-                let url_enc = url_enc.clone();
+                let url_plain = url_plain.clone();
                 let reason = reason.clone();
                 let ep_ids_raw = ep_ids_raw.clone();
                 let effective_quality = effective_quality.clone();
                 let indexer_name = clean_opt(req.indexer_name.clone(), 128);
                 let release_title = req.release_title.trim().chars().take(512).collect::<String>();
                 let domain_prof = domain_prof.clone();
+                let info_hash_opt = info_hash_opt.clone();
+                let secret_key = secret_key.clone();
                 Box::pin(async move {
                     let existing_pending = pending_delayed_grabs::Entity::find()
                         .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target.id))
@@ -663,7 +737,7 @@ impl AcquisitionService {
                     for prev in existing_pending {
                         let mut prev_eps = existing_ep_map.remove(&prev.id).unwrap_or_default();
                         prev_eps.sort_unstable();
-                        if prev_eps != ep_ids_raw {
+                        if !episodes_overlap(&prev_eps, &ep_ids_raw) {
                             continue;
                         }
                         let prev_rank = domain_prof
@@ -699,10 +773,11 @@ impl AcquisitionService {
                         indexer_name: Set(indexer_name),
                         protocol: Set(req.protocol.as_str().to_string()),
                         release_title: Set(release_title),
-                        download_url_enc: Set(url_enc),
+                        download_url_enc: Set(String::new()),
                         quality: Set(Some(effective_quality)),
                         custom_format_score: Set(req.custom_format_score),
                         size_bytes: Set(req.size_bytes),
+                        info_hash: Set(info_hash_opt),
                         reason: Set(reason),
                         published_at: Set(published_at.fixed_offset()),
                         grab_after_at: Set(grab_after_at.fixed_offset()),
@@ -713,6 +788,11 @@ impl AcquisitionService {
                     }
                     .insert(tx)
                     .await?;
+
+                    let url_enc = secret_key.encrypt_with_aad(&url_plain, &aad_pending_grab(inserted.id))?;
+                    let mut active_enc: pending_delayed_grabs::ActiveModel = inserted.into();
+                    active_enc.download_url_enc = Set(url_enc);
+                    let inserted = active_enc.update(tx).await?;
 
                     for eid in &ep_ids_raw {
                         pending_delayed_grab_episodes::ActiveModel {
@@ -842,52 +922,214 @@ impl AcquisitionService {
 
         let url = self
             .secret_key
-            .decrypt_with_aad(&row.download_url_enc, AAD_PENDING_GRAB_URL)?
+            .decrypt_with_aad(&row.download_url_enc, &aad_pending_grab(row.id))?
             .expose_secret()
             .to_string();
         let protocol = row.protocol.parse::<DownloadProtocol>()?;
         let parsed = parse_release_name(&row.release_title);
 
+        if !self.is_delayed_grab_still_upgrade(&row, &ep_ids).await? {
+            let reason_msg = "Superseded: library files already meet or exceed delayed release".to_string();
+            let _ = self
+                .mark_delayed_grab_terminal(id, DelayedGrabState::Superseded, Some(reason_msg))
+                .await?;
+            return Err(CoreError::Conflict(format!(
+                "Delayed grab {} superseded by existing library file",
+                id.as_i64()
+            )));
+        }
+
+        let row_id = row.id;
         let grabbed = self
-            .grab_release(GrabReleaseRequest {
-                version_target_id: VersionTargetId::new(row.version_target_id),
-                episode_ids: ep_ids,
-                release_title: row.release_title,
-                download_url: url,
-                protocol,
-                indexer_id: row.indexer_id.map(IndexerId::new),
-                indexer_name: row.indexer_name,
-                download_client_id: None,
-                quality: row.quality,
-                custom_format_score: row.custom_format_score,
-                size_bytes: row.size_bytes,
-                published_at: Some(row.published_at.with_timezone(&Utc)),
-                info_hash: None,
-                is_season_pack: parsed.is_batch,
-                bypass_delay: true,
-            })
+            .grab_release_inner(
+                GrabReleaseRequest {
+                    version_target_id: VersionTargetId::new(row.version_target_id),
+                    episode_ids: ep_ids,
+                    release_title: row.release_title,
+                    download_url: url,
+                    protocol,
+                    indexer_id: row.indexer_id.map(IndexerId::new),
+                    indexer_name: row.indexer_name,
+                    download_client_id: None,
+                    quality: row.quality,
+                    custom_format_score: row.custom_format_score,
+                    size_bytes: row.size_bytes,
+                    published_at: Some(row.published_at.with_timezone(&Utc)),
+                    info_hash: row.info_hash.clone(),
+                    is_season_pack: parsed.is_batch,
+                    bypass_delay: true,
+                },
+                Some(row_id),
+            )
             .await?;
 
         let now = Utc::now().fixed_offset();
-        let _ = self
+        let updated = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    if let Some(prev) = pending_delayed_grabs::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    {
-                        let mut active: pending_delayed_grabs::ActiveModel = prev.into();
-                        active.state = Set(DelayedGrabState::Grabbed.as_str().to_string());
-                        active.updated_at = Set(now);
-                        active.update(tx).await?;
-                    }
-                    Ok::<_, CoreError>(())
+                    let res = pending_delayed_grabs::Entity::update_many()
+                        .col_expr(
+                            pending_delayed_grabs::Column::State,
+                            sea_orm::sea_query::Expr::value(DelayedGrabState::Grabbed.as_str()),
+                        )
+                        .col_expr(
+                            pending_delayed_grabs::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(pending_delayed_grabs::Column::Id.eq(row_id))
+                        .filter(
+                            pending_delayed_grabs::Column::State
+                                .eq(DelayedGrabState::Pending.as_str()),
+                        )
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(res.rows_affected)
                 })
             })
-            .await;
+            .await?;
+        if updated == 0 {
+            tracing::debug!(pending_grab_id = row_id, "Delayed grab state changed concurrently");
+        }
 
         Ok(grabbed)
+    }
+
+    async fn mark_delayed_grab_terminal(
+        &self,
+        id: PendingDelayedGrabId,
+        target_state: DelayedGrabState,
+        reason: Option<String>,
+    ) -> Result<bool, CoreError> {
+        let now = Utc::now().fixed_offset();
+        let row_id = id.as_i64();
+        let affected = self
+            .db
+            .write_tx(|tx| {
+                let reason = reason.clone();
+                Box::pin(async move {
+                    let mut upd = pending_delayed_grabs::Entity::update_many()
+                        .col_expr(
+                            pending_delayed_grabs::Column::State,
+                            sea_orm::sea_query::Expr::value(target_state.as_str()),
+                        )
+                        .col_expr(
+                            pending_delayed_grabs::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        );
+                    if let Some(r) = reason {
+                        upd = upd.col_expr(
+                            pending_delayed_grabs::Column::Reason,
+                            sea_orm::sea_query::Expr::value(r),
+                        );
+                    }
+                    let res = upd
+                        .filter(pending_delayed_grabs::Column::Id.eq(row_id))
+                        .filter(
+                            pending_delayed_grabs::Column::State
+                                .eq(DelayedGrabState::Pending.as_str()),
+                        )
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(res.rows_affected)
+                })
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    async fn is_delayed_grab_still_upgrade(
+        &self,
+        row: &pending_delayed_grabs::Model,
+        ep_ids: &[EpisodeId],
+    ) -> Result<bool, CoreError> {
+        let (target, item, files, file_ep_map, target_ep_mon) = {
+            let conn = self.db.read().conn();
+            let Some(target) = version_targets::Entity::find_by_id(row.version_target_id)
+                .one(conn)
+                .await?
+            else {
+                return Ok(true);
+            };
+            let Some(item) = media_items::Entity::find_by_id(target.media_item_id)
+                .one(conn)
+                .await?
+            else {
+                return Ok(true);
+            };
+            let files = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.eq(target.id))
+                .all(conn)
+                .await?;
+            if files.is_empty() {
+                return Ok(true);
+            }
+            let fids: Vec<i64> = files.iter().map(|f| f.id).collect();
+            let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+            for j in media_file_episodes::Entity::find()
+                .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
+                .all(conn)
+                .await?
+            {
+                file_ep_map
+                    .entry(j.media_file_id)
+                    .or_default()
+                    .push(j.episode_id);
+            }
+            let target_ep_mon: HashMap<i64, bool> = version_target_episodes::Entity::find()
+                .filter(version_target_episodes::Column::VersionTargetId.eq(target.id))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|v| (v.episode_id, v.monitored))
+                .collect();
+            (target, item, files, file_ep_map, target_ep_mon)
+        };
+
+        let Some(profile_id) = target.quality_profile_id else {
+            return Ok(true);
+        };
+        let Ok(profile) = self
+            .quality
+            .get_domain_profile(QualityProfileId::new(profile_id))
+            .await
+        else {
+            return Ok(true);
+        };
+        let Ok(ruleset) = self.quality.compiled_ruleset().await else {
+            return Ok(true);
+        };
+
+        let cand_ctx = marquee_domain::quality::ScoreContext {
+            size_bytes: row
+                .size_bytes
+                .and_then(|b| u64::try_from(b).ok())
+                .filter(|&b| b > 0),
+            runtime_mins: item.runtime_mins,
+            indexer_flags: &[],
+            original_language: item.original_language.as_deref(),
+            community_bad_groups: &[],
+            seadex_match: None,
+        };
+        let cand_eval = marquee_domain::quality::score_release_with_context(
+            &row.release_title,
+            &profile,
+            &ruleset,
+            &cand_ctx,
+        );
+        Ok(super::search::is_candidate_upgrade_over_target(
+            &cand_eval,
+            &super::search::UpgradeTargetContext {
+                matched_ep_ids: ep_ids,
+                existing_files: &files,
+                file_ep_map: &file_ep_map,
+                target_ep_mon: &target_ep_mon,
+                runtime_mins: item.runtime_mins,
+                original_language: item.original_language.as_deref(),
+                profile: &profile,
+                ruleset: &ruleset,
+            },
+        ))
     }
 
     pub async fn process_due_delayed_grabs(&self) -> Result<DelayedProcessSummary, CoreError> {
@@ -911,6 +1153,12 @@ impl AcquisitionService {
             match self.grab_delayed_now(id).await {
                 Ok(_) => summary.grabbed += 1,
                 Err(CoreError::Conflict(_)) => summary.skipped += 1,
+                Err(CoreError::Validation { message: msg, .. })
+                | Err(CoreError::NotFound(msg)) => {
+                    summary.failed += 1;
+                    let reason_msg = format!("Cancelled after permanent failure: {}", redact_urls_in_text(&msg));
+                    let _ = self.mark_delayed_grab_terminal(id, DelayedGrabState::Cancelled, Some(reason_msg)).await;
+                }
                 Err(_) => summary.failed += 1,
             }
         }
@@ -946,12 +1194,13 @@ impl AcquisitionService {
                 }
                 Err(err) => {
                     return Err(CoreError::validation(
-                        format!("Blocked download URL: {err}"),
+                        format!("Blocked download URL: {}", redact_urls_in_text(&err.to_string())),
                         Some("download_url"),
                     ));
                 }
             }
         } else {
+            validate_usenet_dns_target(download_url).await?;
             (download_url.to_string(), None, None)
         };
 
@@ -971,7 +1220,7 @@ impl AcquisitionService {
                 CoreError::BadRequest(format!(
                     "Download client '{}' rejected grab: {}",
                     client_row.name,
-                    redact_url_secrets(&e.to_string())
+                    redact_urls_in_text(&e.to_string())
                 ))
             })?;
 
@@ -1119,4 +1368,77 @@ fn model_to_delayed_view(
         created_at: r.created_at.with_timezone(&Utc),
         updated_at: r.updated_at.with_timezone(&Utc),
     }
+}
+
+fn episodes_overlap(a: &[i64], b: &[i64]) -> bool {
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    a.iter().any(|ep| b.contains(ep))
+}
+
+fn validate_grab_download_url(protocol: DownloadProtocol, download_url: &str) -> Result<(), CoreError> {
+    if protocol == DownloadProtocol::Torrent && download_url.to_ascii_lowercase().starts_with("magnet:") {
+        if marquee_integrations::downloads::extract_magnet_infohash(download_url).is_some()
+            || download_url.to_ascii_lowercase().contains("xt=urn:btih:")
+        {
+            return Ok(());
+        }
+        return Err(CoreError::validation(
+            "Magnet URL must contain a valid xt=urn:btih infohash",
+            Some("download_url"),
+        ));
+    }
+    let parsed = url::Url::parse(download_url).map_err(|e| {
+        CoreError::validation(format!("Invalid download_url: {e}"), Some("download_url"))
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(CoreError::validation(
+                format!("Unsupported download_url scheme '{other}' for protocol {protocol}"),
+                Some("download_url"),
+            ));
+        }
+    }
+    reject_cloud_metadata_url(download_url).map_err(|e| {
+        CoreError::validation(
+            format!("Blocked download_url: {}", redact_urls_in_text(&e.to_string())),
+            Some("download_url"),
+        )
+    })?;
+    Ok(())
+}
+
+async fn validate_usenet_dns_target(download_url: &str) -> Result<(), CoreError> {
+    let parsed = url::Url::parse(download_url).map_err(|e| {
+        CoreError::validation(format!("Invalid download_url: {e}"), Some("download_url"))
+    })?;
+    let Some(host) = parsed.host_str() else {
+        return Err(CoreError::validation("download_url missing host", Some("download_url")));
+    };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(CoreError::validation(
+                "Download URL resolves to blocked cloud metadata IP",
+                Some("download_url"),
+            ));
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            if is_blocked_metadata_ip(addr.ip()) {
+                return Err(CoreError::validation(
+                    "Download URL resolves to blocked cloud metadata IP",
+                    Some("download_url"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

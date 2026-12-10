@@ -9,25 +9,27 @@ use marquee_db::entities::{
 use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::release_profiles::evaluate_release_profiles;
 use marquee_domain::quality::{
-    MatchedFormat, QualityProfile, ScoreContext, is_upgrade, score_release_with_context,
+    MatchedFormat, QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade,
+    score_release_with_context,
 };
 use marquee_domain::{
     DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, MediaType, QualityProfileId, TagId,
     VersionTargetId,
 };
-use marquee_integrations::http::redact_url_secrets;
+use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
 use marquee_integrations::indexers::{IndexerClient, RawRelease, SearchQueryParams};
+use sea_orm::sea_query::NullOrdering;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, Order, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 
-use super::AcquisitionService;
 use super::grab::{GrabOutcome, GrabReleaseRequest};
+use super::{AcquisitionService, classify_indexer_error};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvaluatedReleaseView {
@@ -35,7 +37,9 @@ pub struct EvaluatedReleaseView {
     pub indexer_name: String,
     pub guid: String,
     pub title: String,
+    #[serde(skip_serializing)]
     pub download_url: String,
+    pub download_url_redacted: String,
     pub info_url: Option<String>,
     pub protocol: DownloadProtocol,
     pub size_bytes: Option<u64>,
@@ -245,6 +249,7 @@ impl AcquisitionService {
             }
         }
 
+        let item_ext_ids = ItemExternalIds::from_rows(&ext_ids);
         let block_titles: HashSet<String> = blocklist_rows
             .iter()
             .map(|b| b.release_title.trim().to_ascii_lowercase())
@@ -255,19 +260,35 @@ impl AcquisitionService {
             .map(|s| s.trim().to_ascii_lowercase())
             .collect();
 
-        let ep_by_id: HashMap<i64, &episodes::Model> =
+        let _ep_by_id: HashMap<i64, &episodes::Model> =
             item_episodes.iter().map(|e| (e.id, e)).collect();
 
         let mut raw_hits: Vec<(&indexers::Model, RawRelease)> = Vec::new();
         let mut indexer_errors = Vec::new();
 
         for idx_row in &eligible_indexers {
-            let client = self.build_indexer_adapter(idx_row)?;
+            let client = match self.build_indexer_adapter(idx_row) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = redact_urls_in_text(&err.to_string());
+                    self.record_indexer_outcome(
+                        idx_row.id,
+                        false,
+                        0,
+                        Some(msg.clone()),
+                        None,
+                        true,
+                    )
+                    .await;
+                    indexer_errors.push(format!("{}: {}", idx_row.name, msg));
+                    continue;
+                }
+            };
             let started = Instant::now();
             match client.search(&query_params).await {
                 Ok(releases) => {
                     let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                    self.record_indexer_outcome(idx_row.id, true, latency, None)
+                    self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
                         .await;
                     for rel in releases {
                         raw_hits.push((idx_row, rel));
@@ -275,9 +296,17 @@ impl AcquisitionService {
                 }
                 Err(err) => {
                     let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                    let msg = redact_url_secrets(&err.to_string());
-                    self.record_indexer_outcome(idx_row.id, false, latency, Some(msg.clone()))
-                        .await;
+                    let (retry_after, is_local) = classify_indexer_error(&err);
+                    let msg = redact_urls_in_text(&err.to_string());
+                    self.record_indexer_outcome(
+                        idx_row.id,
+                        false,
+                        latency,
+                        Some(msg.clone()),
+                        retry_after,
+                        is_local,
+                    )
+                    .await;
                     indexer_errors.push(format!("{}: {}", idx_row.name, msg));
                 }
             }
@@ -343,7 +372,14 @@ impl AcquisitionService {
             );
             reasons.extend(rp_rejections);
 
+            if release_external_id_matches(&item_ext_ids, &rel) == Some(false) {
+                reasons.push("Release external ID does not match media item".to_string());
+            }
+
             let (matched_eps, is_season_pack) = if item.media_type == "movie" {
+                if looks_like_tv_release(&eval.parsed, &rel.categories) {
+                    reasons.push("TV/episodic release rejected for movie target".to_string());
+                }
                 (Vec::new(), false)
             } else {
                 let (eps, sp) =
@@ -360,67 +396,37 @@ impl AcquisitionService {
                 (eps, sp)
             };
 
-            let mut is_upgrade_candidate = false;
-            if item.media_type == "movie" {
-                if let Some(best_cur) = pick_best_existing_file(
-                    &existing_files,
-                    item.runtime_mins,
-                    item.original_language.as_deref(),
-                    &profile,
-                    &ruleset,
-                ) {
-                    let decision = is_upgrade(&best_cur, &eval, &profile);
-                    if !decision.should_upgrade {
-                        reasons.push(decision.reason);
-                    } else {
-                        is_upgrade_candidate = true;
-                    }
-                }
-            } else if !matched_eps.is_empty() {
-                // Check existing files covering the matched episodes.
-                let matched_set: HashSet<i64> = matched_eps.iter().map(|e| e.as_i64()).collect();
-                let covering_files: Vec<&media_files::Model> = existing_files
-                    .iter()
-                    .filter(|f| {
-                        file_ep_map
-                            .get(&f.id)
-                            .is_some_and(|eps| eps.iter().any(|id| matched_set.contains(id)))
-                    })
-                    .collect();
-                if !covering_files.is_empty() {
-                    if let Some(best_cur) = pick_best_existing_file_refs(
-                        &covering_files,
-                        item.runtime_mins,
-                        item.original_language.as_deref(),
-                        &profile,
-                        &ruleset,
-                    ) {
-                        let decision = is_upgrade(&best_cur, &eval, &profile);
-                        if !decision.should_upgrade {
-                            reasons.push(decision.reason);
-                        } else {
-                            is_upgrade_candidate = true;
-                        }
-                    }
-                } else if !interactive && is_season_pack {
-                    // Season pack must cover all missing episodes or have at least 1 missing episode
-                    let missing_count = matched_set
-                        .iter()
-                        .filter(|eid| ep_by_id.contains_key(eid))
-                        .count();
-                    if missing_count == 0 {
-                        reasons.push("Season pack contains no valid episodes".to_string());
-                    }
-                }
+            let (upgrade_ok, is_upgrade_candidate, upgrade_reason) =
+                if item.media_type != "movie" && matched_eps.is_empty() {
+                    (true, false, None)
+                } else {
+                    evaluate_upgrade_over_target(
+                        &eval,
+                        &UpgradeTargetContext {
+                            matched_ep_ids: &matched_eps,
+                            existing_files: &existing_files,
+                            file_ep_map: &file_ep_map,
+                            target_ep_mon: &target_ep_mon,
+                            runtime_mins: item.runtime_mins,
+                            original_language: item.original_language.as_deref(),
+                            profile: &profile,
+                            ruleset: &ruleset,
+                        },
+                    )
+                };
+            if !upgrade_ok && let Some(reason) = upgrade_reason {
+                reasons.push(reason);
             }
 
             let accepted = reasons.is_empty();
+            let download_url_redacted = redact_url_secrets(&rel.download_url);
             evaluated.push(EvaluatedReleaseView {
                 indexer_id: IndexerId::new(idx_row.id),
                 indexer_name: idx_row.name.clone(),
                 guid: rel.guid,
                 title: rel.title,
                 download_url: rel.download_url,
+                download_url_redacted,
                 info_url: rel.info_url,
                 protocol: rel.protocol,
                 size_bytes: rel.size_bytes,
@@ -483,7 +489,17 @@ impl AcquisitionService {
 
     pub async fn rss_sync(&self, cancel: CancellationToken) -> Result<RssSyncSummary, CoreError> {
         let now = Utc::now();
-        let (rss_indexers, targets, items_by_id, alias_map, episodes_by_item, existing_by_target, file_ep_map, tags_by_target, ep_mon_by_target, blocklist_rows) = {
+        let (
+            rss_indexers,
+            targets,
+            items_by_id,
+            alias_map,
+            ext_ids_by_item,
+            ext_lookup,
+            tags_by_target,
+            block_titles,
+            block_hashes,
+        ) = {
             let conn = self.db.read().conn();
             let all_idx = indexers::Entity::find()
                 .filter(indexers::Column::Enabled.eq(true))
@@ -498,6 +514,10 @@ impl AcquisitionService {
                         .is_none_or(|dt| dt.with_timezone(&Utc) <= now)
                 })
                 .collect();
+            if rss_indexers.is_empty() {
+                return Ok(RssSyncSummary::default());
+            }
+
             let targets = version_targets::Entity::find()
                 .filter(version_targets::Column::Monitored.eq(true))
                 .filter(
@@ -507,7 +527,22 @@ impl AcquisitionService {
                 )
                 .all(conn)
                 .await?;
-            let items = media_items::Entity::find().all(conn).await?;
+            if targets.is_empty() {
+                return Ok(RssSyncSummary::default());
+            }
+
+            let item_ids: Vec<i64> = targets
+                .iter()
+                .map(|t| t.media_item_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+
+            let items = media_items::Entity::find()
+                .filter(media_items::Column::Id.is_in(item_ids.clone()))
+                .all(conn)
+                .await?;
             let items_by_id: HashMap<i64, media_items::Model> =
                 items.into_iter().map(|i| (i.id, i)).collect();
 
@@ -518,58 +553,104 @@ impl AcquisitionService {
                     alias_map.entry(norm).or_default().push(item.id);
                 }
             }
-            for alias in media_aliases::Entity::find().all(conn).await? {
+            for alias in media_aliases::Entity::find()
+                .filter(media_aliases::Column::MediaItemId.is_in(item_ids.clone()))
+                .all(conn)
+                .await?
+            {
                 let norm = normalize_match_title(&alias.alias);
                 if !norm.is_empty() {
                     alias_map.entry(norm).or_default().push(alias.media_item_id);
                 }
             }
 
-            let mut episodes_by_item: HashMap<i64, Vec<episodes::Model>> = HashMap::new();
-            for ep in episodes::Entity::find().all(conn).await? {
-                episodes_by_item.entry(ep.media_item_id).or_default().push(ep);
+            let ext_rows = media_external_ids::Entity::find()
+                .filter(media_external_ids::Column::MediaItemId.is_in(item_ids.clone()))
+                .all(conn)
+                .await?;
+            let mut ext_by_item_rows: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
+            for row in ext_rows {
+                ext_by_item_rows
+                    .entry(row.media_item_id)
+                    .or_default()
+                    .push(row);
+            }
+            let mut ext_ids_by_item: HashMap<i64, ItemExternalIds> = HashMap::new();
+            let mut ext_lookup: ExternalIdLookup = ExternalIdLookup::default();
+            for (iid, rows) in ext_by_item_rows {
+                let parsed_ext = ItemExternalIds::from_rows(&rows);
+                for v in &parsed_ext.tmdb_ids {
+                    ext_lookup.tmdb.entry(*v).or_default().push(iid);
+                }
+                for v in &parsed_ext.tvdb_ids {
+                    ext_lookup.tvdb.entry(*v).or_default().push(iid);
+                }
+                for v in &parsed_ext.imdb_ids {
+                    ext_lookup.imdb.entry(v.clone()).or_default().push(iid);
+                }
+                ext_ids_by_item.insert(iid, parsed_ext);
             }
 
-            let mut existing_by_target: HashMap<i64, Vec<media_files::Model>> = HashMap::new();
-            for f in media_files::Entity::find().all(conn).await? {
-                existing_by_target
-                    .entry(f.version_target_id)
-                    .or_default()
-                    .push(f);
-            }
-            let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
-            for j in media_file_episodes::Entity::find().all(conn).await? {
-                file_ep_map
-                    .entry(j.media_file_id)
-                    .or_default()
-                    .push(j.episode_id);
-            }
             let mut tags_by_target: HashMap<i64, Vec<TagId>> = HashMap::new();
-            for jt in version_target_tags::Entity::find().all(conn).await? {
+            for jt in version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::VersionTargetId.is_in(target_ids))
+                .all(conn)
+                .await?
+            {
                 tags_by_target
                     .entry(jt.version_target_id)
                     .or_default()
                     .push(TagId::new(jt.tag_id));
             }
-            let mut ep_mon_by_target: HashMap<(i64, i64), bool> = HashMap::new();
-            for vte in version_target_episodes::Entity::find().all(conn).await? {
-                ep_mon_by_target.insert((vte.version_target_id, vte.episode_id), vte.monitored);
+
+            let blocklist_rows = download_blocklist::Entity::find()
+                .filter(
+                    Condition::any()
+                        .add(download_blocklist::Column::MediaItemId.is_in(item_ids))
+                        .add(download_blocklist::Column::MediaItemId.is_null()),
+                )
+                .all(conn)
+                .await?;
+            let mut block_titles: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
+            let mut block_hashes: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
+            for b in blocklist_rows {
+                block_titles
+                    .entry(b.media_item_id)
+                    .or_default()
+                    .insert(b.release_title.trim().to_ascii_lowercase());
+                if let Some(h) = b.download_id.as_deref() {
+                    let h_norm = h.trim().to_ascii_lowercase();
+                    if !h_norm.is_empty() {
+                        block_hashes
+                            .entry(b.media_item_id)
+                            .or_default()
+                            .insert(h_norm);
+                    }
+                }
             }
-            let blocklist_rows = download_blocklist::Entity::find().all(conn).await?;
 
             (
                 rss_indexers,
                 targets,
                 items_by_id,
                 alias_map,
-                episodes_by_item,
-                existing_by_target,
-                file_ep_map,
+                ext_ids_by_item,
+                ext_lookup,
                 tags_by_target,
-                ep_mon_by_target,
-                blocklist_rows,
+                block_titles,
+                block_hashes,
             )
         };
+
+        let mut targets_by_item: HashMap<i64, Vec<&version_targets::Model>> = HashMap::new();
+        for t in &targets {
+            targets_by_item.entry(t.media_item_id).or_default().push(t);
+        }
+
+        let mut episodes_by_item: HashMap<i64, Vec<episodes::Model>> = HashMap::new();
+        let mut existing_by_target: HashMap<i64, Vec<media_files::Model>> = HashMap::new();
+        let mut file_ep_by_target: HashMap<i64, HashMap<i64, Vec<i64>>> = HashMap::new();
+        let mut ep_mon_by_target: HashMap<i64, HashMap<i64, bool>> = HashMap::new();
 
         let ruleset = self.quality.compiled_ruleset().await?;
         let mut profiles_cache: HashMap<i64, QualityProfile> = HashMap::new();
@@ -585,22 +666,46 @@ impl AcquisitionService {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("RSS sync cancelled".into()));
             }
-            let client = self.build_indexer_adapter(&idx_row)?;
+            let client = match self.build_indexer_adapter(&idx_row) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = redact_urls_in_text(&err.to_string());
+                    self.record_indexer_outcome(
+                        idx_row.id,
+                        false,
+                        0,
+                        Some(msg.clone()),
+                        None,
+                        true,
+                    )
+                    .await;
+                    summary.errors.push(format!("{}: {}", idx_row.name, msg));
+                    continue;
+                }
+            };
             let cats: Vec<i32> = serde_json::from_str(&idx_row.categories_json).unwrap_or_default();
             let started = Instant::now();
             let fetched = match client.rss(&cats).await {
                 Ok(items) => {
                     let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                    self.record_indexer_outcome(idx_row.id, true, latency, None)
+                    self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
                         .await;
                     summary.indexers_polled += 1;
                     items
                 }
                 Err(err) => {
                     let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                    let msg = redact_url_secrets(&err.to_string());
-                    self.record_indexer_outcome(idx_row.id, false, latency, Some(msg.clone()))
-                        .await;
+                    let (retry_after, is_local) = classify_indexer_error(&err);
+                    let msg = redact_urls_in_text(&err.to_string());
+                    self.record_indexer_outcome(
+                        idx_row.id,
+                        false,
+                        latency,
+                        Some(msg.clone()),
+                        retry_after,
+                        is_local,
+                    )
+                    .await;
                     summary.errors.push(format!("{}: {}", idx_row.name, msg));
                     continue;
                 }
@@ -611,13 +716,250 @@ impl AcquisitionService {
                 if idx_row.last_rss_guid.as_deref() == Some(rel.guid.as_str()) {
                     break;
                 }
+                if idx_row.last_rss_guid.is_some()
+                    && let Some(last_pub) = idx_row.last_rss_pub_date
+                    && let Some(rel_pub) = rel.published_at
+                    && rel_pub.fixed_offset() < last_pub
+                {
+                    continue;
+                }
                 new_releases.push(rel);
             }
             summary.releases_fetched += new_releases.len();
 
-            if let Some(first) = new_releases.first() {
-                let top_guid = first.guid.clone();
-                let top_pub = first.published_at.map(|dt| dt.fixed_offset());
+            let top_watermark = new_releases
+                .iter()
+                .filter(|r| r.published_at.is_some())
+                .max_by_key(|r| r.published_at)
+                .or_else(|| new_releases.first())
+                .map(|r| (r.guid.clone(), r.published_at.map(|dt| dt.fixed_offset())));
+
+            let fl_mode = idx_row
+                .freeleech_mode
+                .parse::<FreeleechMode>()
+                .unwrap_or(FreeleechMode::None);
+
+            for rel in new_releases {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::BadRequest("RSS sync cancelled".into()));
+                }
+                if rel.protocol == DownloadProtocol::Torrent
+                    && idx_row.minimum_seeders > 0
+                    && rel.seeders.unwrap_or(0) < idx_row.minimum_seeders
+                {
+                    continue;
+                }
+                if fl_mode == FreeleechMode::Only && !rel.is_freeleech {
+                    continue;
+                }
+                let parsed = parse_release_name(&rel.title);
+                let norm_title = normalize_match_title(&parsed.title);
+                let mut candidate_item_ids: BTreeSet<i64> = alias_map
+                    .get(&norm_title)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                let ext_matched_ids = ext_lookup.find_matches(&rel);
+                candidate_item_ids.extend(ext_matched_ids.iter().copied());
+                if candidate_item_ids.is_empty() {
+                    continue;
+                }
+
+                for item_id in candidate_item_ids {
+                    let Some(item_targets) = targets_by_item.get(&item_id) else {
+                        continue;
+                    };
+                    let Some(item) = items_by_id.get(&item_id) else {
+                        continue;
+                    };
+                    if item.media_type == "movie" && looks_like_tv_release(&parsed, &rel.categories)
+                    {
+                        continue;
+                    }
+                    if let Some(ext) = ext_ids_by_item.get(&item_id)
+                        && release_external_id_matches(ext, &rel) == Some(false)
+                    {
+                        continue;
+                    }
+                    let ext_confirmed = ext_matched_ids.contains(&item_id);
+                    if !ext_confirmed
+                        && let (Some(ry), Some(iy)) = (parsed.year, item.year)
+                        && (ry - iy).abs() > 1
+                    {
+                        continue;
+                    }
+
+                    let title_lower = rel.title.trim().to_ascii_lowercase();
+                    let hash_lower = rel.info_hash.as_deref().map(|h| h.trim().to_ascii_lowercase());
+                    let is_blocklisted = [None, Some(item.id)].into_iter().any(|scope| {
+                        block_titles
+                            .get(&scope)
+                            .is_some_and(|set| set.contains(&title_lower))
+                            || hash_lower.as_deref().is_some_and(|h| {
+                                block_hashes.get(&scope).is_some_and(|set| set.contains(h))
+                            })
+                    });
+                    if is_blocklisted {
+                        continue;
+                    }
+
+                    for target in item_targets {
+                        let Some(pid) = target.quality_profile_id else {
+                            continue;
+                        };
+                        let Some(profile) = profiles_cache.get(&pid) else {
+                            continue;
+                        };
+
+                        let tag_ids = tags_by_target
+                            .get(&target.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if !evaluate_release_profiles(
+                            &rel.title,
+                            Some(IndexerId::new(idx_row.id)),
+                            tag_ids,
+                            &ruleset,
+                        )
+                        .is_empty()
+                        {
+                            continue;
+                        }
+
+                        let ctx = ScoreContext {
+                            size_bytes: rel.size_bytes,
+                            runtime_mins: item.runtime_mins,
+                            indexer_flags: &rel.flags,
+                            original_language: item.original_language.as_deref(),
+                            community_bad_groups: &[],
+                            seadex_match: None,
+                        };
+                        let eval = score_release_with_context(&rel.title, profile, &ruleset, &ctx);
+                        if !eval.accepted {
+                            continue;
+                        }
+
+                        if item.media_type != "movie" && !episodes_by_item.contains_key(&item.id) {
+                            let eps = episodes::Entity::find()
+                                .filter(episodes::Column::MediaItemId.eq(item.id))
+                                .order_by_asc(episodes::Column::SeasonNumber)
+                                .order_by_asc(episodes::Column::EpisodeNumber)
+                                .all(self.db.read().conn())
+                                .await?;
+                            episodes_by_item.insert(item.id, eps);
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            existing_by_target.entry(target.id)
+                        {
+                            let conn = self.db.read().conn();
+                            let files = media_files::Entity::find()
+                                .filter(media_files::Column::VersionTargetId.eq(target.id))
+                                .all(conn)
+                                .await?;
+                            let mut f_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+                            if !files.is_empty() {
+                                let fids: Vec<i64> = files.iter().map(|f| f.id).collect();
+                                for j in media_file_episodes::Entity::find()
+                                    .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
+                                    .all(conn)
+                                    .await?
+                                {
+                                    f_ep_map
+                                        .entry(j.media_file_id)
+                                        .or_default()
+                                        .push(j.episode_id);
+                                }
+                            }
+                            let ep_mon: HashMap<i64, bool> = version_target_episodes::Entity::find()
+                                .filter(version_target_episodes::Column::VersionTargetId.eq(target.id))
+                                .all(conn)
+                                .await?
+                                .into_iter()
+                                .map(|v| (v.episode_id, v.monitored))
+                                .collect();
+                            e.insert(files);
+                            file_ep_by_target.insert(target.id, f_ep_map);
+                            ep_mon_by_target.insert(target.id, ep_mon);
+                        }
+
+                        let target_ep_mon = ep_mon_by_target.get(&target.id);
+                        let (ep_ids, is_season_pack) = if item.media_type == "movie" {
+                            (Vec::new(), false)
+                        } else {
+                            let item_eps = episodes_by_item
+                                .get(&item.id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let (eps, sp) =
+                                match_release_to_item_episodes(&item.media_type, &parsed, item_eps);
+                            if eps.is_empty() {
+                                continue;
+                            }
+                            if !eps.iter().any(|eid| {
+                                target_ep_mon
+                                    .and_then(|m| m.get(&eid.as_i64()).copied())
+                                    .unwrap_or(true)
+                            }) {
+                                continue;
+                            }
+                            (eps, sp)
+                        };
+
+                        let target_files = existing_by_target
+                            .get(&target.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let empty_fmap = HashMap::new();
+                        let empty_mon = HashMap::new();
+                        let f_ep_map = file_ep_by_target.get(&target.id).unwrap_or(&empty_fmap);
+                        let ep_mon = target_ep_mon.unwrap_or(&empty_mon);
+                        let (upgrade_ok, _, _) = evaluate_upgrade_over_target(
+                            &eval,
+                            &UpgradeTargetContext {
+                                matched_ep_ids: &ep_ids,
+                                existing_files: target_files,
+                                file_ep_map: f_ep_map,
+                                target_ep_mon: ep_mon,
+                                runtime_mins: item.runtime_mins,
+                                original_language: item.original_language.as_deref(),
+                                profile,
+                                ruleset: &ruleset,
+                            },
+                        );
+                        if !upgrade_ok {
+                            continue;
+                        }
+
+                        let grab_req = GrabReleaseRequest {
+                            version_target_id: VersionTargetId::new(target.id),
+                            episode_ids: ep_ids,
+                            release_title: rel.title.clone(),
+                            download_url: rel.download_url.clone(),
+                            protocol: rel.protocol,
+                            indexer_id: Some(IndexerId::new(idx_row.id)),
+                            indexer_name: Some(idx_row.name.clone()),
+                            download_client_id: None,
+                            quality: Some(eval.quality),
+                            custom_format_score: Some(eval.custom_format_score),
+                            size_bytes: rel.size_bytes.and_then(|s| i64::try_from(s).ok()),
+                            published_at: rel.published_at,
+                            info_hash: rel.info_hash.clone(),
+                            is_season_pack,
+                            bypass_delay: false,
+                        };
+
+                        match self.hold_or_grab_release(grab_req).await {
+                            Ok(GrabOutcome::Grabbed(_)) => summary.grabs_triggered += 1,
+                            Ok(GrabOutcome::Delayed(_)) => summary.delayed_grabs += 1,
+                            Err(CoreError::Conflict(_)) => {}
+                            Err(e) => summary.errors.push(redact_urls_in_text(&e.to_string())),
+                        }
+                    }
+                }
+            }
+
+            if let Some((top_guid, top_pub)) = top_watermark {
                 let idx_id = idx_row.id;
                 let _ = self
                     .db
@@ -634,177 +976,6 @@ impl AcquisitionService {
                         })
                     })
                     .await;
-            }
-
-            let fl_mode = idx_row
-                .freeleech_mode
-                .parse::<FreeleechMode>()
-                .unwrap_or(FreeleechMode::None);
-
-            for rel in new_releases {
-                if rel.protocol == DownloadProtocol::Torrent
-                    && idx_row.minimum_seeders > 0
-                    && rel.seeders.unwrap_or(0) < idx_row.minimum_seeders
-                {
-                    continue;
-                }
-                if fl_mode == FreeleechMode::Only && !rel.is_freeleech {
-                    continue;
-                }
-                let parsed = parse_release_name(&rel.title);
-                let norm_title = normalize_match_title(&parsed.title);
-                let Some(candidate_item_ids) = alias_map.get(&norm_title) else {
-                    continue;
-                };
-
-                for target in &targets {
-                    if !candidate_item_ids.contains(&target.media_item_id) {
-                        continue;
-                    }
-                    let Some(item) = items_by_id.get(&target.media_item_id) else {
-                        continue;
-                    };
-                    if let (Some(ry), Some(iy)) = (parsed.year, item.year)
-                        && (ry - iy).abs() > 1
-                    {
-                        continue;
-                    }
-                    let Some(pid) = target.quality_profile_id else {
-                        continue;
-                    };
-                    let Some(profile) = profiles_cache.get(&pid) else {
-                        continue;
-                    };
-
-                    let blocklisted = blocklist_rows.iter().any(|b| {
-                        (b.media_item_id.is_none() || b.media_item_id == Some(item.id))
-                            && (b.release_title.trim().eq_ignore_ascii_case(rel.title.trim())
-                                || rel.info_hash.as_deref().is_some_and(|h| {
-                                    b.download_id
-                                        .as_deref()
-                                        .is_some_and(|dh| dh.eq_ignore_ascii_case(h))
-                                }))
-                    });
-                    if blocklisted {
-                        continue;
-                    }
-
-                    let tag_ids = tags_by_target
-                        .get(&target.id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    if !evaluate_release_profiles(
-                        &rel.title,
-                        Some(IndexerId::new(idx_row.id)),
-                        tag_ids,
-                        &ruleset,
-                    )
-                    .is_empty()
-                    {
-                        continue;
-                    }
-
-                    let ctx = ScoreContext {
-                        size_bytes: rel.size_bytes,
-                        runtime_mins: item.runtime_mins,
-                        indexer_flags: &rel.flags,
-                        original_language: item.original_language.as_deref(),
-                        community_bad_groups: &[],
-                        seadex_match: None,
-                    };
-                    let eval = score_release_with_context(&rel.title, profile, &ruleset, &ctx);
-                    if !eval.accepted {
-                        continue;
-                    }
-
-                    let (ep_ids, is_season_pack) = if item.media_type == "movie" {
-                        (Vec::new(), false)
-                    } else {
-                        let item_eps = episodes_by_item
-                            .get(&item.id)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        let (eps, sp) =
-                            match_release_to_item_episodes(&item.media_type, &parsed, item_eps);
-                        if eps.is_empty() {
-                            continue;
-                        }
-                        if !eps.iter().any(|eid| {
-                            ep_mon_by_target
-                                .get(&(target.id, eid.as_i64()))
-                                .copied()
-                                .unwrap_or(true)
-                        }) {
-                            continue;
-                        }
-                        (eps, sp)
-                    };
-
-                    // Check existing files for upgrade eligibility
-                    let target_files = existing_by_target
-                        .get(&target.id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    if item.media_type == "movie" {
-                        if let Some(best_cur) = pick_best_existing_file(
-                            target_files,
-                            item.runtime_mins,
-                            item.original_language.as_deref(),
-                            profile,
-                            &ruleset,
-                        ) && !is_upgrade(&best_cur, &eval, profile).should_upgrade
-                        {
-                            continue;
-                        }
-                    } else {
-                        let ep_set: HashSet<i64> = ep_ids.iter().map(|e| e.as_i64()).collect();
-                        let covering: Vec<&media_files::Model> = target_files
-                            .iter()
-                            .filter(|f| {
-                                file_ep_map
-                                    .get(&f.id)
-                                    .is_some_and(|fe| fe.iter().any(|id| ep_set.contains(id)))
-                            })
-                            .collect();
-                        if !covering.is_empty()
-                            && let Some(best_cur) = pick_best_existing_file_refs(
-                                &covering,
-                                item.runtime_mins,
-                                item.original_language.as_deref(),
-                                profile,
-                                &ruleset,
-                            )
-                            && !is_upgrade(&best_cur, &eval, profile).should_upgrade
-                        {
-                            continue;
-                        }
-                    }
-
-                    let grab_req = GrabReleaseRequest {
-                        version_target_id: VersionTargetId::new(target.id),
-                        episode_ids: ep_ids,
-                        release_title: rel.title.clone(),
-                        download_url: rel.download_url.clone(),
-                        protocol: rel.protocol,
-                        indexer_id: Some(IndexerId::new(idx_row.id)),
-                        indexer_name: Some(idx_row.name.clone()),
-                        download_client_id: None,
-                        quality: Some(eval.quality),
-                        custom_format_score: Some(eval.custom_format_score),
-                        size_bytes: rel.size_bytes.and_then(|s| i64::try_from(s).ok()),
-                        published_at: rel.published_at,
-                        info_hash: rel.info_hash.clone(),
-                        is_season_pack,
-                        bypass_delay: false,
-                    };
-
-                    match self.hold_or_grab_release(grab_req).await {
-                        Ok(GrabOutcome::Grabbed(_)) => summary.grabs_triggered += 1,
-                        Ok(GrabOutcome::Delayed(_)) => summary.delayed_grabs += 1,
-                        Err(CoreError::Conflict(_)) => {}
-                        Err(e) => summary.errors.push(e.to_string()),
-                    }
-                }
             }
         }
 
@@ -823,6 +994,11 @@ impl AcquisitionService {
                 Condition::any()
                     .add(version_targets::Column::MissingMonitoredCount.gt(0))
                     .add(version_targets::Column::CutoffMet.eq(false)),
+            )
+            .order_by_with_nulls(
+                version_targets::Column::LastSearchedAt,
+                Order::Asc,
+                NullOrdering::First,
             )
             .order_by_asc(version_targets::Column::UpdatedAt)
             .limit(limit)
@@ -843,13 +1019,35 @@ impl AcquisitionService {
             let search_res = match self.search_target(tid, None, None, false).await {
                 Ok(r) => r,
                 Err(e) => {
-                    summary.errors.push(format!("Target {}: {}", target.id, e));
+                    summary.errors.push(format!(
+                        "Target {}: {}",
+                        target.id,
+                        redact_urls_in_text(&e.to_string())
+                    ));
                     continue;
                 }
             };
+            let searched_at = Utc::now().fixed_offset();
+            let tid_raw = target.id;
+            let _ = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        version_targets::Entity::update_many()
+                            .col_expr(
+                                version_targets::Column::LastSearchedAt,
+                                sea_orm::sea_query::Expr::value(Some(searched_at)),
+                            )
+                            .filter(version_targets::Column::Id.eq(tid_raw))
+                            .exec(tx)
+                            .await?;
+                        Ok::<_, CoreError>(())
+                    })
+                })
+                .await;
             summary.errors.extend(search_res.indexer_errors);
 
-            if let Some(best) = search_res.releases.into_iter().find(|r| r.accepted) {
+            for best in search_res.releases.into_iter().filter(|r| r.accepted) {
                 let grab_req = GrabReleaseRequest {
                     version_target_id: tid,
                     episode_ids: best.matched_episode_ids,
@@ -868,10 +1066,22 @@ impl AcquisitionService {
                     bypass_delay: false,
                 };
                 match self.hold_or_grab_release(grab_req).await {
-                    Ok(GrabOutcome::Grabbed(_)) => summary.grabs_triggered += 1,
-                    Ok(GrabOutcome::Delayed(_)) => summary.delayed_grabs += 1,
-                    Err(CoreError::Conflict(_)) => {}
-                    Err(e) => summary.errors.push(format!("Target {}: {}", target.id, e)),
+                    Ok(GrabOutcome::Grabbed(_)) => {
+                        summary.grabs_triggered += 1;
+                        break;
+                    }
+                    Ok(GrabOutcome::Delayed(_)) => {
+                        summary.delayed_grabs += 1;
+                        break;
+                    }
+                    Err(CoreError::Conflict(_)) => continue,
+                    Err(e) => {
+                        summary.errors.push(format!(
+                            "Target {}: {}",
+                            target.id,
+                            redact_urls_in_text(&e.to_string())
+                        ));
+                    }
                 }
             }
         }
@@ -959,41 +1169,33 @@ pub(crate) fn match_release_to_item_episodes(
     (matched.into_iter().map(EpisodeId::new).collect(), is_season_pack)
 }
 
-fn pick_best_existing_file(
-    files: &[media_files::Model],
+fn score_media_file(
+    f: &media_files::Model,
     runtime_mins: Option<i32>,
     original_language: Option<&str>,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
-) -> Option<marquee_domain::quality::ReleaseEvaluation> {
-    let refs: Vec<&media_files::Model> = files.iter().collect();
-    pick_best_existing_file_refs(&refs, runtime_mins, original_language, profile, ruleset)
+) -> ReleaseEvaluation {
+    let name = f
+        .original_filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&f.relative_path);
+    let ctx = ScoreContext {
+        size_bytes: u64::try_from(f.size_bytes).ok().filter(|&s| s > 0),
+        runtime_mins,
+        indexer_flags: &[],
+        original_language,
+        community_bad_groups: &[],
+        seadex_match: None,
+    };
+    score_release_with_context(name, profile, ruleset, &ctx)
 }
 
-fn pick_best_existing_file_refs(
-    files: &[&media_files::Model],
-    runtime_mins: Option<i32>,
-    original_language: Option<&str>,
-    profile: &QualityProfile,
-    ruleset: &marquee_domain::quality::CompiledRuleset,
-) -> Option<marquee_domain::quality::ReleaseEvaluation> {
-    let mut best: Option<marquee_domain::quality::ReleaseEvaluation> = None;
-    for f in files {
-        let name = f
-            .original_filename
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&f.relative_path);
-        let ctx = ScoreContext {
-            size_bytes: u64::try_from(f.size_bytes).ok().filter(|&s| s > 0),
-            runtime_mins,
-            indexer_flags: &[],
-            original_language,
-            community_bad_groups: &[],
-            seadex_match: None,
-        };
-        let eval = score_release_with_context(name, profile, ruleset, &ctx);
-        let better = match &best {
+fn pick_best_eval<'a>(evals: impl Iterator<Item = &'a ReleaseEvaluation>) -> Option<&'a ReleaseEvaluation> {
+    let mut best: Option<&ReleaseEvaluation> = None;
+    for eval in evals {
+        let better = match best {
             None => true,
             Some(prev) => {
                 let r_new = eval.quality_rank.unwrap_or(usize::MAX);
@@ -1006,6 +1208,256 @@ fn pick_best_existing_file_refs(
         }
     }
     best
+}
+
+pub(crate) struct UpgradeTargetContext<'a> {
+    pub matched_ep_ids: &'a [EpisodeId],
+    pub existing_files: &'a [media_files::Model],
+    pub file_ep_map: &'a HashMap<i64, Vec<i64>>,
+    pub target_ep_mon: &'a HashMap<i64, bool>,
+    pub runtime_mins: Option<i32>,
+    pub original_language: Option<&'a str>,
+    pub profile: &'a QualityProfile,
+    pub ruleset: &'a marquee_domain::quality::CompiledRuleset,
+}
+
+pub(crate) fn evaluate_upgrade_over_target(
+    cand_eval: &ReleaseEvaluation,
+    target_ctx: &UpgradeTargetContext<'_>,
+) -> (bool, bool, Option<String>) {
+    let matched_ep_ids = target_ctx.matched_ep_ids;
+    let existing_files = target_ctx.existing_files;
+    let file_ep_map = target_ctx.file_ep_map;
+    let target_ep_mon = target_ctx.target_ep_mon;
+    let runtime_mins = target_ctx.runtime_mins;
+    let original_language = target_ctx.original_language;
+    let profile = target_ctx.profile;
+    let ruleset = target_ctx.ruleset;
+    if matched_ep_ids.is_empty() {
+        if existing_files.is_empty() {
+            return (true, false, None);
+        }
+        let evals: Vec<ReleaseEvaluation> = existing_files
+            .iter()
+            .map(|f| score_media_file(f, runtime_mins, original_language, profile, ruleset))
+            .collect();
+        if let Some(best_cur) = pick_best_eval(evals.iter()) {
+            let decision = is_upgrade(best_cur, cand_eval, profile);
+            if decision.should_upgrade {
+                return (true, true, None);
+            }
+            return (false, false, Some(decision.reason));
+        }
+        return (true, false, None);
+    }
+
+    let monitored_matched: Vec<i64> = matched_ep_ids
+        .iter()
+        .map(|e| e.as_i64())
+        .filter(|eid| target_ep_mon.get(eid).copied().unwrap_or(true))
+        .collect();
+    let check_eps: Vec<i64> = if monitored_matched.is_empty() {
+        matched_ep_ids.iter().map(|e| e.as_i64()).collect()
+    } else {
+        monitored_matched
+    };
+
+    let matched_set: HashSet<i64> = check_eps.iter().copied().collect();
+    let mut file_evals: HashMap<i64, ReleaseEvaluation> = HashMap::new();
+    let mut ep_files: HashMap<i64, Vec<i64>> = HashMap::new();
+    for f in existing_files {
+        if let Some(f_eps) = file_ep_map.get(&f.id) {
+            let overlaps = f_eps.iter().any(|eid| matched_set.contains(eid));
+            if overlaps {
+                file_evals.insert(
+                    f.id,
+                    score_media_file(f, runtime_mins, original_language, profile, ruleset),
+                );
+                for &eid in f_eps {
+                    if matched_set.contains(&eid) {
+                        ep_files.entry(eid).or_default().push(f.id);
+                    }
+                }
+            }
+        }
+    }
+
+    let cand_rank = cand_eval.quality_rank.unwrap_or(usize::MAX);
+    let mut any_missing = false;
+    let mut any_upgraded = false;
+    let mut last_reason: Option<String> = None;
+
+    for eid in check_eps {
+        let Some(fids) = ep_files.get(&eid) else {
+            any_missing = true;
+            continue;
+        };
+        let Some(best_cur) = pick_best_eval(fids.iter().filter_map(|fid| file_evals.get(fid))) else {
+            any_missing = true;
+            continue;
+        };
+        let decision = is_upgrade(best_cur, cand_eval, profile);
+        if decision.should_upgrade {
+            any_upgraded = true;
+            continue;
+        }
+        let cur_rank = best_cur.quality_rank.unwrap_or(usize::MAX);
+        let is_downgrade = cand_rank > cur_rank
+            || (cand_rank == cur_rank
+                && cand_eval.custom_format_score < best_cur.custom_format_score);
+        if is_downgrade {
+            return (
+                false,
+                false,
+                Some(format!("Would downgrade existing episode: {}", decision.reason)),
+            );
+        }
+        last_reason = Some(decision.reason);
+    }
+
+    if any_missing || any_upgraded {
+        (true, any_upgraded, None)
+    } else {
+        (
+            false,
+            false,
+            last_reason.or_else(|| Some("Existing episode files already meet target".to_string())),
+        )
+    }
+}
+
+pub(crate) fn is_candidate_upgrade_over_target(
+    cand_eval: &ReleaseEvaluation,
+    target_ctx: &UpgradeTargetContext<'_>,
+) -> bool {
+    evaluate_upgrade_over_target(cand_eval, target_ctx).0
+}
+
+fn looks_like_tv_release(parsed: &ParsedRelease, categories: &[i32]) -> bool {
+    if parsed.season.is_some()
+        || parsed.episode.is_some()
+        || !parsed.episodes.is_empty()
+        || parsed.air_date.is_some()
+        || parsed.is_batch
+    {
+        return true;
+    }
+    if !categories.is_empty() {
+        let has_tv = categories.iter().any(|c| (5000..6000).contains(c));
+        let has_movie = categories.iter().any(|c| (2000..3000).contains(c));
+        if has_tv && !has_movie {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default)]
+struct ItemExternalIds {
+    tmdb_ids: Vec<i32>,
+    tvdb_ids: Vec<i32>,
+    imdb_ids: Vec<String>,
+}
+
+impl ItemExternalIds {
+    fn from_rows(rows: &[media_external_ids::Model]) -> Self {
+        let mut out = Self::default();
+        for ext in rows {
+            match ext.provider.as_str() {
+                "tmdb_movie" | "tmdb_tv" => {
+                    if let Ok(v) = ext.external_id.trim().parse::<i32>() {
+                        out.tmdb_ids.push(v);
+                    }
+                }
+                "tvdb" => {
+                    if let Ok(v) = ext.external_id.trim().parse::<i32>() {
+                        out.tvdb_ids.push(v);
+                    }
+                }
+                "imdb" => {
+                    if let Some(norm) = normalize_imdb_id(&ext.external_id) {
+                        out.imdb_ids.push(norm);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExternalIdLookup {
+    tmdb: HashMap<i32, Vec<i64>>,
+    tvdb: HashMap<i32, Vec<i64>>,
+    imdb: HashMap<String, Vec<i64>>,
+}
+
+impl ExternalIdLookup {
+    fn find_matches(&self, rel: &RawRelease) -> HashSet<i64> {
+        let mut out = HashSet::new();
+        if let Some(v) = rel.tmdb_id
+            && let Some(ids) = self.tmdb.get(&v)
+        {
+            out.extend(ids.iter().copied());
+        }
+        if let Some(v) = rel.tvdb_id
+            && let Some(ids) = self.tvdb.get(&v)
+        {
+            out.extend(ids.iter().copied());
+        }
+        if let Some(ref raw_imdb) = rel.imdb_id
+            && let Some(norm) = normalize_imdb_id(raw_imdb)
+            && let Some(ids) = self.imdb.get(&norm)
+        {
+            out.extend(ids.iter().copied());
+        }
+        out
+    }
+}
+
+fn normalize_imdb_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let digits = trimmed.strip_prefix("tt").unwrap_or(&trimmed).trim_start_matches('0');
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.to_string())
+}
+
+fn release_external_id_matches(item: &ItemExternalIds, rel: &RawRelease) -> Option<bool> {
+    let mut compared = false;
+    let mut any_match = false;
+    if let Some(ref raw_imdb) = rel.imdb_id
+        && let Some(norm) = normalize_imdb_id(raw_imdb)
+        && !item.imdb_ids.is_empty()
+    {
+        compared = true;
+        if item.imdb_ids.iter().any(|x| x == &norm) {
+            any_match = true;
+        }
+    }
+    if let Some(v) = rel.tmdb_id
+        && !item.tmdb_ids.is_empty()
+    {
+        compared = true;
+        if item.tmdb_ids.contains(&v) {
+            any_match = true;
+        }
+    }
+    if let Some(v) = rel.tvdb_id
+        && !item.tvdb_ids.is_empty()
+    {
+        compared = true;
+        if item.tvdb_ids.contains(&v) {
+            any_match = true;
+        }
+    }
+    if !compared {
+        None
+    } else {
+        Some(any_match)
+    }
 }
 
 fn normalize_match_title(raw: &str) -> String {

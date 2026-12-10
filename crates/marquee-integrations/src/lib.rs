@@ -15,8 +15,9 @@ pub use downloads::{
     is_blackhole, normalize_client_tags, resolve_torrent_payload,
 };
 pub use http::{
-    HttpClientFactory, is_blocked_metadata_ip, redact_additional_params, redact_url_secrets,
-    reject_cloud_metadata_url, same_url_origin,
+    HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,
+    redact_url_secrets, redact_urls_in_text, reject_cloud_metadata_url, same_url_origin,
+    validate_base_url,
 };
 pub use indexers::{
     HttpIndexerClient, IndexerCapabilities, IndexerCategory, IndexerClient, IndexerConfig,
