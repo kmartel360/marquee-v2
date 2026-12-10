@@ -282,12 +282,36 @@ impl QualityProfile {
     /// an unreachable positive `cutoff_format_score` is also clamped to `0`.
     pub fn effective_cutoff_format_score(&self) -> i32 {
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
-            if simple_cfg
+            let mut target = 0i32;
+            match simple_cfg.codec.to_ascii_lowercase().as_str() {
+                "h264" | "h265" | "h264_only" => target += 150,
+                _ => {}
+            }
+            if simple_cfg.prefer_hdr {
+                target += 200;
+            }
+            if simple_cfg.prefer_surround {
+                target += 150;
+            }
+            match simple_cfg.language.to_ascii_lowercase().as_str() {
+                "english_prefer" => target += 100,
+                "original" => target += 150,
+                _ => {}
+            }
+            if !simple_cfg.prefer_groups.is_empty() {
+                target += 300;
+            }
+            if let Some(preset) = simple_cfg
                 .anime_preset
                 .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                return 2000.max(self.cutoff_format_score);
+                match preset.to_ascii_lowercase().as_str() {
+                    "subbed_fast" => target += 100,
+                    "dual_audio" => target += 2000,
+                    _ => {}
+                }
             }
             if simple_cfg.prefer_seadex
                 || simple_cfg
@@ -295,9 +319,9 @@ impl QualityProfile {
                     .as_deref()
                     .is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"))
             {
-                return 3000.max(self.cutoff_format_score);
+                target += 3000;
             }
-            return self.cutoff_format_score.max(0);
+            return target;
         }
         if self.cutoff_format_score > 0
             && !self.format_scores.values().any(|&score| score > 0)
@@ -1090,5 +1114,87 @@ mod tests {
         assert_eq!(best.quality, "Bluray-2160p");
         assert!(best.is_best_pick);
         assert_eq!(best.rank, Some(1));
+    }
+
+    #[test]
+    fn simple_mode_effective_cutoff_ignores_stale_cf_cutoff_and_combines_anime_targets() {
+        use crate::quality::scorer::{is_upgrade, score_release_with_context, ScoreContext};
+        use crate::quality::simple::SimpleProfileConfig;
+        use crate::quality::{CompiledRuleset, SeaDexMatch};
+
+        let mut base = QualityProfile {
+            id: QualityProfileId::new(101),
+            name: "TRaSH Seeded Simple".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 10_000,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig::default()),
+        };
+        assert_eq!(base.effective_cutoff_format_score(), 300);
+
+        base.cutoff_format_score = 0;
+        let ruleset = CompiledRuleset::default();
+        let sdr = score_release_with_context(
+            "Movie.2024.1080p.BluRay.x264-GRP",
+            &base,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        let hdr = score_release_with_context(
+            "Movie.2024.1080p.BluRay.HDR10.x265-GRP",
+            &base,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        assert!(is_upgrade(&sdr, &hdr, &base).should_upgrade);
+        assert!(!is_upgrade(&hdr, &hdr, &base).should_upgrade);
+
+        let dual_cfg = SimpleProfileConfig::for_anime_preset("dual_audio").unwrap();
+        let anime_prof = QualityProfile {
+            simple_config: Some(dual_cfg),
+            ..base
+        };
+        assert_eq!(anime_prof.effective_cutoff_format_score(), 5300);
+
+        let seadex_subbed_match = SeaDexMatch {
+            is_best: true,
+            dual_audio: false,
+            release_group: Some("SubsPlease".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let seadex_subbed = score_release_with_context(
+            "[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv",
+            &anime_prof,
+            &ruleset,
+            &ScoreContext {
+                seadex_match: Some(&seadex_subbed_match),
+                ..Default::default()
+            },
+        );
+        let seadex_dual_match = SeaDexMatch {
+            is_best: true,
+            dual_audio: true,
+            release_group: Some("Judas".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let seadex_dual = score_release_with_context(
+            "[Judas] Frieren - 01 (1080p) [Dual Audio][HEVC].mkv",
+            &anime_prof,
+            &ruleset,
+            &ScoreContext {
+                seadex_match: Some(&seadex_dual_match),
+                ..Default::default()
+            },
+        );
+        assert!(is_upgrade(&seadex_subbed, &seadex_dual, &anime_prof).should_upgrade);
     }
 }

@@ -625,6 +625,21 @@ fn expand_braced_tokens(
     ep_list: &[i32],
     parsed_orig: &OnceCell<ParsedRelease>,
 ) -> String {
+    expand_braced_tokens_inner(input, ctx, ep_list, parsed_orig, 0)
+}
+
+const MAX_TEMPLATE_NESTING_DEPTH: usize = 16;
+
+fn expand_braced_tokens_inner(
+    input: &str,
+    ctx: &NamingContext,
+    ep_list: &[i32],
+    parsed_orig: &OnceCell<ParsedRelease>,
+    depth_level: usize,
+) -> String {
+    if depth_level >= MAX_TEMPLATE_NESTING_DEPTH {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     let bytes = input.as_bytes();
@@ -648,7 +663,13 @@ fn expand_braced_tokens(
             if depth == 0 {
                 let inner = &input[i + 1..j];
                 if has_nested {
-                    let expanded_inner = expand_braced_tokens(inner, ctx, ep_list, parsed_orig);
+                    let expanded_inner = expand_braced_tokens_inner(
+                        inner,
+                        ctx,
+                        ep_list,
+                        parsed_orig,
+                        depth_level + 1,
+                    );
                     let trimmed = expanded_inner.trim();
                     if let Some((_, val)) = trimmed.split_once('-') {
                         if !val.trim().is_empty() {
@@ -1187,5 +1208,14 @@ mod tests {
         assert!(p.multi_episode.contains("S01E01-E02"));
         assert!(p.daily_episode.contains("2024-05-14"));
         assert!(p.anime_episode.contains("012"));
+    }
+
+    #[test]
+    fn deeply_nested_braces_in_template_terminate_without_stack_overflow() {
+        let cfg = MediaManagementConfig::preset_trash();
+        let ctx = NamingContext::default();
+        let deep = format!("{}{}", "{".repeat(20_000), "}".repeat(20_000));
+        let rendered = render_template(&deep, &cfg, &ctx);
+        assert!(rendered.len() <= deep.len());
     }
 }

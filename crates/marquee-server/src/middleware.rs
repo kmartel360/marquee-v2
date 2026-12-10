@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
@@ -16,6 +17,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use marquee_core::{AppRuntime, AuthPrincipal};
+use marquee_domain::UserId;
 
 use crate::error::ApiError;
 use crate::proxy::{ProxyConfig, RequestContext};
@@ -25,6 +27,7 @@ pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "Marquee";
 pub const API_KEY_HEADER_NAME: &str = "x-api-key";
 pub const MAX_SSE_CONNECTIONS: usize = 256;
+pub const MAX_SSE_CONNECTIONS_PER_USER: usize = 16;
 
 type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
@@ -66,6 +69,7 @@ pub struct ServerState {
     pub runtime: Arc<AppRuntime>,
     pub proxy: Arc<ProxyConfig>,
     pub sse_semaphore: Arc<Semaphore>,
+    pub sse_user_counts: Arc<Mutex<HashMap<UserId, usize>>>,
     pub auth_rate_limiter: Arc<AuthRateLimiter>,
 }
 

@@ -117,7 +117,7 @@ pub struct ListJobsQuery {
     pub kind: Option<String>,
 }
 
-fn is_library_job_kind(kind: &str) -> bool {
+pub(crate) fn is_library_job_kind(kind: &str) -> bool {
     kind.starts_with("library.") || kind.starts_with("library_")
 }
 
@@ -180,7 +180,7 @@ async fn list_jobs(
     get,
     path = "/jobs/{id}",
     tag = "Jobs",
-    params(("id" = i64, Path, description = "Job ID")),
+    params(("id" = JobId, Path, description = "Job ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Job details", body = JobResponse),
@@ -212,7 +212,7 @@ async fn get_job(
     post,
     path = "/jobs/{id}/cancel",
     tag = "Jobs",
-    params(("id" = i64, Path, description = "Job ID")),
+    params(("id" = JobId, Path, description = "Job ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Cancellation requested", body = JobResponse),
@@ -225,10 +225,24 @@ async fn cancel_job(
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Json<JobResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    let has_system = principal.has_permission("system.settings");
+    let has_lib_manage = principal.has_permission("library.manage");
+    if !has_lib_manage && !has_system {
+        return Err(ApiError::Forbidden(
+            "Requires library.manage or system.settings permission".to_string(),
+        ));
+    }
     let existing = state.runtime.jobs.get(JobId::new(id)).await?;
-    if !is_library_job_kind(&existing.kind) {
-        principal.require_permission("system.settings")?;
+    if is_library_job_kind(&existing.kind) {
+        if !has_lib_manage {
+            return Err(ApiError::Forbidden(
+                "Cancelling library jobs requires library.manage permission".to_string(),
+            ));
+        }
+    } else if !has_system {
+        return Err(ApiError::Forbidden(
+            "Cancelling non-library system jobs requires system.settings permission".to_string(),
+        ));
     }
     let job = state.runtime.jobs.cancel(JobId::new(id)).await?;
     Ok(Json(job.into()))

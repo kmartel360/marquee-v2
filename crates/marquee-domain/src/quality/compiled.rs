@@ -44,7 +44,7 @@ impl CompiledPattern {
             Err(dfa_err) => {
                 let fancy_src = if flags.case_insensitive || flags.multi_line || flags.dot_matches_new_line {
                     format!(
-                        "(?{}{}{}:{pattern})",
+                        "(?{}{}{}){pattern}",
                         if flags.case_insensitive { "i" } else { "-i" },
                         if flags.multi_line { "m" } else { "" },
                         if flags.dot_matches_new_line { "s" } else { "" },
@@ -242,10 +242,10 @@ impl CompiledTerm {
         }
     }
 
-    pub fn is_match(&self, title: &str, title_lower: Option<&str>) -> bool {
+    pub fn is_match_checked(&self, title: &str, title_lower: Option<&str>) -> Option<bool> {
         match self {
-            Self::Empty => false,
-            Self::PlainLower(needle) => match title_lower {
+            Self::Empty => Some(false),
+            Self::PlainLower(needle) => Some(match title_lower {
                 Some(low) => low.contains(needle),
                 None => {
                     if needle.is_ascii() && title.is_ascii() {
@@ -257,9 +257,13 @@ impl CompiledTerm {
                         title.to_lowercase().contains(needle)
                     }
                 }
-            },
-            Self::Pattern(pat) => pat.is_match(title),
+            }),
+            Self::Pattern(pat) => pat.is_match_checked(title),
         }
+    }
+
+    pub fn is_match(&self, title: &str, title_lower: Option<&str>) -> bool {
+        self.is_match_checked(title, title_lower).unwrap_or(false)
     }
 }
 

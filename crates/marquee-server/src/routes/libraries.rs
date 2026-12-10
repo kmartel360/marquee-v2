@@ -238,7 +238,7 @@ async fn create_library(
     get,
     path = "/libraries/{id}",
     tag = "Libraries",
-    params(("id" = i64, Path, description = "Library ID")),
+    params(("id" = LibraryId, Path, description = "Library ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Library details", body = LibraryResponse),
@@ -259,7 +259,7 @@ async fn get_library(
     patch,
     path = "/libraries/{id}",
     tag = "Libraries",
-    params(("id" = i64, Path, description = "Library ID")),
+    params(("id" = LibraryId, Path, description = "Library ID")),
     request_body = UpdateLibraryBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
@@ -309,7 +309,7 @@ async fn update_library(
     delete,
     path = "/libraries/{id}",
     tag = "Libraries",
-    params(("id" = i64, Path, description = "Library ID")),
+    params(("id" = LibraryId, Path, description = "Library ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Library deleted"),
@@ -321,7 +321,7 @@ async fn delete_library(
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("library.delete")?;
     state.runtime.libraries.delete(LibraryId::new(id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -330,7 +330,7 @@ async fn delete_library(
     post,
     path = "/libraries/{id}/root-folders",
     tag = "Libraries",
-    params(("id" = i64, Path, description = "Library ID")),
+    params(("id" = LibraryId, Path, description = "Library ID")),
     request_body = AddRootFolderBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
@@ -358,7 +358,7 @@ async fn add_root_folder(
     delete,
     path = "/libraries/root-folders/{id}",
     tag = "Libraries",
-    params(("id" = i64, Path, description = "Root folder ID")),
+    params(("id" = RootFolderId, Path, description = "Root folder ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Root folder deleted"),
@@ -370,7 +370,7 @@ async fn delete_root_folder(
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("library.delete")?;
     state
         .runtime
         .libraries
@@ -383,7 +383,7 @@ async fn delete_root_folder(
     post,
     path = "/libraries/{id}/scan",
     tag = "Libraries",
-    params(("id" = i64, Path, description = "Library ID")),
+    params(("id" = LibraryId, Path, description = "Library ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 202, description = "Library scan job queued", body = AsyncJobAcceptedResponse),

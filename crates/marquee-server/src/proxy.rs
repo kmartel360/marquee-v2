@@ -95,7 +95,7 @@ impl ProxyConfig {
                             return None;
                         }
                         if let Ok(net) = t.parse::<IpNet>() {
-                            return Some(net);
+                            return Some(canonicalize_ip_net(net));
                         }
                         if let Ok(ip) = t.parse::<IpAddr>() {
                             return Some(IpNet::from(ip.to_canonical()));
@@ -287,6 +287,13 @@ fn resolve_trusted_client_ip(
     peer_ip: IpAddr,
     headers: &HeaderMap,
 ) -> IpAddr {
+    if config.trust_cf_connecting_ip
+        && let Some(raw_cf) = last_header_str(headers, "cf-connecting-ip")
+        && let Ok(ip) = raw_cf.parse::<IpAddr>()
+    {
+        return ip.to_canonical();
+    }
+
     let mut parsed_xff = Vec::new();
     for val in headers.get_all("x-forwarded-for") {
         let Ok(raw) = val.to_str() else {
@@ -310,14 +317,24 @@ fn resolve_trusted_client_ip(
         }
     }
 
-    if config.trust_cf_connecting_ip
-        && let Some(raw_cf) = last_header_str(headers, "cf-connecting-ip")
-        && let Ok(ip) = raw_cf.parse::<IpAddr>()
-    {
-        return ip.to_canonical();
-    }
-
     peer_ip
+}
+
+fn canonicalize_ip_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) => {
+            if let Some(ipv4) = v6.addr().to_ipv4_mapped()
+                && v6.prefix_len() >= 96
+            {
+                let v4_prefix = v6.prefix_len() - 96;
+                if let Ok(v4_net) = ipnet::Ipv4Net::new(ipv4, v4_prefix) {
+                    return IpNet::V4(v4_net);
+                }
+            }
+            IpNet::V6(v6)
+        }
+        other => other,
+    }
 }
 
 fn sanitize_host(raw: &str) -> Option<String> {
@@ -359,4 +376,42 @@ fn last_header_comma_item(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::trim)
         .rfind(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn cloudflare_connecting_ip_takes_precedence_over_xff_when_enabled() {
+        let cfg = ProxyConfig {
+            trusted_proxies: vec![canonicalize_ip_net("::ffff:127.0.0.1/128".parse().unwrap())],
+            trust_cf_connecting_ip: true,
+            ..Default::default()
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "172.68.10.5".parse().unwrap());
+        headers.insert("cf-connecting-ip", "203.0.113.77".parse().unwrap());
+
+        let ctx = RequestContext::from_headers(&cfg, IpAddr::V4(Ipv4Addr::LOCALHOST), &headers);
+        assert!(ctx.is_trusted_proxy);
+        assert_eq!(
+            ctx.client_ip,
+            Some("203.0.113.77".parse::<IpAddr>().unwrap())
+        );
+
+        // Ignored when peer is untrusted even if header is present.
+        let untrusted = RequestContext::from_headers(
+            &cfg,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+            &headers,
+        );
+        assert!(!untrusted.is_trusted_proxy);
+        assert_eq!(
+            untrusted.client_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)))
+        );
+    }
 }

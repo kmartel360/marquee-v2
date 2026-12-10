@@ -61,4 +61,15 @@ async fn health_openapi_and_arr_discovery_smoke() {
         assert_eq!(body["current"], "v3");
         assert_eq!(body["deprecated"], serde_json::json!([]));
     }
+
+    // Arr v3 /system/status must fail closed without a valid API key across all mounts.
+    for protected_uri in [
+        "/api/v3/system/status",
+        "/radarr/api/v3/system/status",
+        "/sonarr/api/v3/system/status",
+        "/arr/library/1/api/v3/system/status",
+    ] {
+        let (status, _) = get_json(&app, protected_uri).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }

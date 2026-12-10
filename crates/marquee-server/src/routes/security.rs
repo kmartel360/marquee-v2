@@ -131,7 +131,7 @@ async fn create_api_key(
     delete,
     path = "/security/api-keys/{id}",
     tag = "Security",
-    params(("id" = i64, Path, description = "API key ID")),
+    params(("id" = ApiKeyId, Path, description = "API key ID")),
     security(("CookieAuth" = [])),
     responses(
         (status = 204, description = "API key deleted"),

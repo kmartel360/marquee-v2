@@ -92,7 +92,7 @@ async fn create_tag(
     patch,
     path = "/tags/{id}",
     tag = "Tags",
-    params(("id" = i64, Path, description = "Tag ID")),
+    params(("id" = TagId, Path, description = "Tag ID")),
     request_body = RenameTagBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
@@ -116,7 +116,7 @@ async fn rename_tag(
     delete,
     path = "/tags/{id}",
     tag = "Tags",
-    params(("id" = i64, Path, description = "Tag ID")),
+    params(("id" = TagId, Path, description = "Tag ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 204, description = "Tag deleted"),

@@ -169,11 +169,20 @@ pub fn evaluate_release_profiles(
         }
 
         for (raw_term, term_matcher) in &compiled.ignored {
-            if term_matcher.is_match(title, lower_ref) {
-                rejections.push(format!(
-                    "Release profile \"{}\" ignores term: {}",
-                    profile.name, raw_term
-                ));
+            match term_matcher.is_match_checked(title, lower_ref) {
+                Some(true) => {
+                    rejections.push(format!(
+                        "Release profile \"{}\" ignores term: {}",
+                        profile.name, raw_term
+                    ));
+                }
+                Some(false) => {}
+                None => {
+                    rejections.push(format!(
+                        "Release profile \"{}\" failed closed on ignored term: {}",
+                        profile.name, raw_term
+                    ));
+                }
             }
         }
     }
@@ -299,5 +308,31 @@ mod tests {
         assert!(term_matches("Show.S01E01.PROPER", "/PROPER/c"));
         assert!(!term_matches("Show.S01E01.proper", "/PROPER/c"));
         assert!(term_matches("Show.S01E01.proper", "/PROPER/i"));
+
+        // Unbalanced parens fail closed; extended (?x) comments compile cleanly.
+        assert!(validate_term("/a)|(b/").is_err());
+        assert!(!CompiledPattern::compile_with_flags("a)|(b", RegexFlags::case_insensitive_default()).is_valid());
+        let verbose = CompiledPattern::compile_with_flags("(?x)foo # comment", RegexFlags::case_insensitive_default());
+        assert!(verbose.is_valid());
+        assert!(verbose.is_match("FOO"));
+    }
+
+    #[test]
+    fn ignored_pcre_backtrack_limit_fails_closed() {
+        let evil = "/^(?:(?=a)a|aa)+$/";
+        assert!(validate_term(evil).is_ok());
+        let rp = rule(9, "Backtrack Guard", &[], &[evil], None, &[]);
+        let ruleset = CompiledRuleset::from_release_profiles(&[rp]);
+        let title = format!("{}!", "a".repeat(40));
+        let rej = evaluate_release_profiles(&title, None, &[], &ruleset);
+        assert_eq!(rej.len(), 1);
+
+        // Invalid regex in ignored list must also fail closed.
+        let bad_rp = rule(10, "Invalid Ignored", &[], &["/[unclosed/"], None, &[]);
+        let bad_ruleset = CompiledRuleset::from_release_profiles(&[bad_rp]);
+        assert_eq!(
+            evaluate_release_profiles("Movie.2026.1080p.WEB-DL", None, &[], &bad_ruleset).len(),
+            1
+        );
     }
 }

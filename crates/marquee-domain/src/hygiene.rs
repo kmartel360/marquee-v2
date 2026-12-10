@@ -79,7 +79,8 @@ impl CompiledHygienePolicy {
 
         for raw in paths {
             let filename_raw = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-            let filename_trimmed = filename_raw.trim_end_matches(['.', ' ', '\t']);
+            let filename_trimmed =
+                filename_raw.trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c.is_control());
             if let Some(ext) = extract_filename_extension(filename_trimmed) {
                 if self
                     .blocked_exts_no_dot
@@ -280,6 +281,15 @@ mod tests {
             HygieneVerdict::Blocked {
                 reason: "blocked_file_extension:.iso".to_string(),
                 offending_file: "Movie.2026/disc.ISO".to_string(),
+            }
+        );
+
+        let cr_verdict = inspect_file_paths(&["Movie.2026/Movie.mkv", "Movie.2026/Payload.exe\r"], &HygienePolicy::default());
+        assert_eq!(
+            cr_verdict,
+            HygieneVerdict::Blocked {
+                reason: "blocked_file_extension:.exe".to_string(),
+                offending_file: "Movie.2026/Payload.exe\r".to_string(),
             }
         );
     }

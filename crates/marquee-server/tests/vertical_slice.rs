@@ -405,3 +405,267 @@ async fn server_rate_limit_proxy_headers_sse_shutdown_and_double_option() {
     assert_eq!(body_with_null.default_quality_profile_id, Some(None));
     assert_eq!(body_with_null.scan_quality_profile_id, None);
 }
+
+#[tokio::test]
+async fn phase_2h3b_rbac_sse_arr_v3_and_openapi_id_hardening() {
+    let (_dir, runtime, app) = test_env().await;
+
+    // 1. Setup Admin and create minimally-scoped keys for RBAC/SSE boundary checks.
+    let (status, cookie, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({ "username": "admin", "password": "password123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cookie = cookie.unwrap();
+
+    let create_key = async |name: &str, scopes: &[&str]| -> String {
+        let (st, _, body) = send(
+            &app,
+            Method::POST,
+            "/api/v1/security/api-keys",
+            &[("Cookie", &cookie), ("X-Requested-With", "Marquee")],
+            Some(json!({ "name": name, "scopes": scopes })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        body["raw_key"].as_str().unwrap().to_string()
+    };
+
+    let manage_only_key = create_key("lib-manage-only", &["library.view", "library.manage"]).await;
+    let delete_key = create_key("lib-delete", &["library.view", "library.manage", "library.delete"]).await;
+    let sys_only_key = create_key("sys-only", &["system.settings"]).await;
+    let viewer_only_key = create_key("viewer-only", &["library.view"]).await;
+
+    // 2. Arr v3 /system/status rejects unauthenticated requests, accepts X-Api-Key & ?apikey=.
+    let (st, _, _) = send(&app, Method::GET, "/api/v3/system/status", &[], None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, arr_status) = send(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/system/status",
+        &[("X-Api-Key", &viewer_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(arr_status["appName"], "Sonarr");
+    let (st, _, _) = send(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/system/status?apikey={viewer_only_key}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Delete library / root-folder strictly requires `library.delete`, not `library.manage`.
+    let (st, _, created_lib) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &[("X-Api-Key", &manage_only_key)],
+        Some(json!({
+            "name": "RBAC Movies",
+            "media_type": "movie",
+            "root_folders": ["/media/rbac1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let lib_id = created_lib["id"].as_str().unwrap().to_string();
+    let rf_id = created_lib["root_folders"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/libraries/root-folders/{rf_id}"),
+        &[("X-Api-Key", &manage_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/libraries/{lib_id}"),
+        &[("X-Api-Key", &manage_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/libraries/root-folders/{rf_id}"),
+        &[("X-Api-Key", &delete_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/libraries/{lib_id}"),
+        &[("X-Api-Key", &delete_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // 4. system.settings-only key can cancel a system schedule job, and cannot cancel a library job.
+    let (st, _, sched_job) = send(
+        &app,
+        Method::POST,
+        "/api/v1/schedules/session_cleanup/run",
+        &[("X-Api-Key", &sys_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let sys_job_id = sched_job["job_id"].as_str().unwrap().to_string();
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/jobs/{sys_job_id}/cancel"),
+        &[("X-Api-Key", &sys_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, scan_job) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries/scan-all",
+        &[("X-Api-Key", &manage_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let lib_job_id = scan_job["job_id"].as_str().unwrap().to_string();
+    let (st, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/jobs/{lib_job_id}/cancel"),
+        &[("X-Api-Key", &sys_only_key)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. OpenAPI path IDs emit schema type "string" across v1 endpoints.
+    let (st, _, openapi) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    for (path, method) in [
+        ("/api/v1/libraries/{id}", "get"),
+        ("/api/v1/libraries/root-folders/{id}", "delete"),
+        ("/api/v1/tags/{id}", "patch"),
+        ("/api/v1/jobs/{id}", "get"),
+        ("/api/v1/security/api-keys/{id}", "delete"),
+    ] {
+        let schema = &openapi["paths"][path][method]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "id")
+            .unwrap()["schema"];
+        let resolved_type = schema["type"].as_str().or_else(|| {
+            schema["$ref"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("#/components/schemas/"))
+                .and_then(|name| openapi["components"]["schemas"][name]["type"].as_str())
+        });
+        assert_eq!(resolved_type, Some("string"), "{path} {method} id must resolve to string");
+    }
+
+    // 6. SSE filters out system/queue events for library.view-only keys and enforces per-user cap.
+    use marquee_core::events::DomainEvent;
+    use marquee_domain::{JobId, TrackedDownloadId};
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("X-Api-Key", &viewer_only_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Hold 15 more SSE responses so per-user cap (16) trips on the 17th while global cap (256) isn't reached.
+    let mut held_streams = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let extra = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/events")
+                    .header("X-Api-Key", &viewer_only_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extra.status(), StatusCode::OK);
+        held_streams.push(extra);
+    }
+    let throttled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/events")
+                .header("X-Api-Key", &viewer_only_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(held_streams);
+
+    let collect_handle = tokio::spawn(res.into_body().collect());
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    runtime.events.publish(DomainEvent::JobFailed {
+        job_id: JobId::new(100),
+        kind: "config_backup".to_string(),
+        error: "sensitive system error".to_string(),
+    });
+    runtime.events.publish(DomainEvent::DownloadFailed {
+        tracked_download_id: TrackedDownloadId::new(1),
+        media_item_id: None,
+        title: "SecretRelease".to_string(),
+        reason: "queue detail".to_string(),
+    });
+    runtime.events.publish(DomainEvent::JobStarted {
+        job_id: JobId::new(101),
+        kind: "library_scan".to_string(),
+        library_id: None,
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    runtime.shutdown.cancel();
+
+    let bytes = tokio::time::timeout(Duration::from_secs(2), collect_handle)
+        .await
+        .expect("SSE collector completes on shutdown")
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    let sse_text = String::from_utf8_lossy(&bytes);
+    assert!(sse_text.contains("library_scan"));
+    assert!(!sse_text.contains("config_backup"));
+    assert!(!sse_text.contains("sensitive system error"));
+    assert!(!sse_text.contains("SecretRelease"));
+}

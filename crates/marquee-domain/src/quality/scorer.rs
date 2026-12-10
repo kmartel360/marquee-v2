@@ -536,7 +536,7 @@ fn evaluate_condition(
                 ConditionKind::ReleaseTitle => Some(raw_title),
                 ConditionKind::ReleaseGroup => parsed.release_group.as_deref(),
                 ConditionKind::Resolution => parsed.resolution.as_deref(),
-                ConditionKind::Source => parsed.quality_source.as_deref().or(Some(raw_title)),
+                ConditionKind::Source => parsed.quality_source.as_deref(),
                 ConditionKind::QualityModifier => parsed.quality_modifier.as_deref(),
                 ConditionKind::Hdr => parsed.hdr_format.as_deref(),
                 ConditionKind::AudioCodec => parsed.audio_codec.as_deref(),
@@ -1113,5 +1113,30 @@ mod tests {
         );
         assert!(dual.accepted, "Dual Audio must not be rejected by english_only");
         assert!(is_upgrade(&subbed, &dual, &profile).should_upgrade);
+    }
+
+    #[test]
+    fn source_condition_does_not_false_match_movie_title_prefix() {
+        let cam_cf = CompiledCustomFormat::compile(CustomFormat {
+            id: CustomFormatId::new(94),
+            name: "CAM Source".to_string(),
+            description: None,
+            category: "source".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "CAM".to_string(),
+                condition_type: "source".to_string(),
+                pattern: r"(?i)\bcam\b".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        });
+        let parsed = parse_release_name("Cam.2018.1080p.x264-GRP");
+        assert!(
+            !matches_custom_format("Cam.2018.1080p.x264-GRP", &parsed, &cam_cf),
+            "Source condition must not fall back to raw_title when quality_source is None"
+        );
     }
 }

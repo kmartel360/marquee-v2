@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
@@ -164,6 +165,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         runtime: runtime.clone(),
         proxy: proxy_arc.clone(),
         sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+        sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
     });
 
@@ -230,25 +232,25 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         .nest("/api/v1", api_v1)
         .nest(
             "/api/v3",
-            marquee_arr_v3::router(ArrScope::Unified)
+            marquee_arr_v3::router(ArrScope::Unified, runtime.clone())
                 .with_state(runtime.clone())
                 .layer(arr_timeout),
         )
         .nest(
             "/radarr/api/v3",
-            marquee_arr_v3::router(ArrScope::Radarr)
+            marquee_arr_v3::router(ArrScope::Radarr, runtime.clone())
                 .with_state(runtime.clone())
                 .layer(arr_timeout),
         )
         .nest(
             "/sonarr/api/v3",
-            marquee_arr_v3::router(ArrScope::Sonarr)
+            marquee_arr_v3::router(ArrScope::Sonarr, runtime.clone())
                 .with_state(runtime.clone())
                 .layer(arr_timeout),
         )
         .nest(
             "/arr/library/{library_id}/api/v3",
-            marquee_arr_v3::router(ArrScope::Unified)
+            marquee_arr_v3::router(ArrScope::Unified, runtime.clone())
                 .with_state(runtime)
                 .layer(arr_timeout),
         );
