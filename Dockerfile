@@ -6,7 +6,7 @@
 FROM node:24-alpine AS ui-builder
 WORKDIR /src/ui
 
-COPY ui/package.json ui/package-lock.json* ./
+COPY ui/package.json ui/package-lock.json* ui/.npmrc* ./
 RUN --mount=type=cache,target=/root/.npm \
     if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
