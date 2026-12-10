@@ -362,3 +362,454 @@ async fn seed_preserves_revoked_moderator_permissions_across_restart() {
         .is_none();
     assert!(still_absent, "revoked Moderator permission must stay revoked");
 }
+
+#[tokio::test]
+async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades() {
+    use marquee_db::entities::{
+        episodes, libraries, media_file_episodes, media_files, media_items, quality_profiles,
+        root_folders, seasons, version_target_episodes, version_targets,
+    };
+    use marquee_db::rollups::recompute_target_rollups;
+    use marquee_domain::quality::{QualityProfile, QualityTierConfig};
+    use marquee_domain::{QualityProfileId, VersionTargetId};
+
+    let (_dir, pools) = open_sqlite_temp().await;
+    let now = Utc::now().fixed_offset();
+
+    let mut group_profile = QualityProfile {
+        id: QualityProfileId::new(1),
+        name: "WEB Group 1080p".to_string(),
+        media_type: "any".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "WEB 1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 100,
+        min_upgrade_increment: 1,
+        qualities: vec![
+            QualityTierConfig {
+                name: "Bluray-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            },
+            QualityTierConfig {
+                name: "WEBDL-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: Some("WEB 1080p".to_string()),
+            },
+            QualityTierConfig {
+                name: "WEBRip-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: Some("WEB 1080p".to_string()),
+            },
+            QualityTierConfig {
+                name: "WEBDL-720p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            },
+        ],
+        format_scores: std::collections::BTreeMap::from([(
+            marquee_domain::CustomFormatId::new(1),
+            100,
+        )]),
+        source: "custom".to_string(),
+        external_id: None,
+        simple_config: None,
+    };
+
+    let (movie_target_id, series_target_id, ep1_id, ep2_id, series_file_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("WEB Group 1080p".to_string()),
+                    media_type: Set("any".to_string()),
+                    mode: Set("advanced".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEB 1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(100),
+                    min_upgrade_increment: Set(1),
+                    simple_config_json: Set(None),
+                    source: Set("custom".to_string()),
+                    external_id: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let mov_lib = libraries::ActiveModel {
+                    name: Set("Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    default_quality_profile_id: Set(Some(qp.id)),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    scan_quality_profile_id: Set(None),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(false),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mov_rf = root_folders::ActiveModel {
+                    library_id: Set(mov_lib.id),
+                    path: Set("/media/movies".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let ser_lib = libraries::ActiveModel {
+                    name: Set("Series".to_string()),
+                    media_type: Set("series".to_string()),
+                    default_quality_profile_id: Set(Some(qp.id)),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    scan_quality_profile_id: Set(None),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(true),
+                    monitor_on_scan: Set(false),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ser_rf = root_folders::ActiveModel {
+                    library_id: Set(ser_lib.id),
+                    path: Set("/media/tv".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let movie_item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Dune".to_string()),
+                    sort_title: Set("dune".to_string()),
+                    year: Set(Some(2021)),
+                    overview: Set(None),
+                    status: Set("released".to_string()),
+                    poster_url: Set(None),
+                    backdrop_url: Set(None),
+                    runtime_mins: Set(Some(155)),
+                    content_rating: Set(None),
+                    original_language: Set(Some("en".to_string())),
+                    collection_id: Set(None),
+                    last_metadata_sync_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let movie_vt = version_targets::ActiveModel {
+                    media_item_id: Set(movie_item.id),
+                    library_id: Set(mov_lib.id),
+                    root_folder_id: Set(mov_rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("/media/movies/Dune (2021)".to_string()),
+                    quality_profile_id: Set(Some(qp.id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    edition: Set(None),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    file_count: Set(0),
+                    total_size_bytes: Set(0),
+                    monitored_episode_count: Set(0),
+                    available_episode_count: Set(0),
+                    missing_monitored_count: Set(0),
+                    best_resolution: Set(None),
+                    best_hdr: Set(None),
+                    cutoff_met: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                media_files::ActiveModel {
+                    version_target_id: Set(movie_vt.id),
+                    relative_path: Set("Dune.2021.720p.WEB-DL.mkv".to_string()),
+                    size_bytes: Set(2_000_000_000),
+                    part_number: Set(None),
+                    resolution: Set(Some("720p".to_string())),
+                    video_codec: Set(Some("h264".to_string())),
+                    hdr_format: Set(None),
+                    audio_codec: Set(Some("eac3".to_string())),
+                    audio_channels: Set(Some("5.1".to_string())),
+                    audio_languages: Set(Some("eng".to_string())),
+                    subtitle_languages: Set(None),
+                    release_group: Set(Some("GRP".to_string())),
+                    quality_source: Set(Some("WEB-DL".to_string())),
+                    quality_tier: Set(Some("WEBDL-720p".to_string())),
+                    custom_format_score: Set(Some(50)),
+                    edition: Set(None),
+                    original_filename: Set(Some("Dune.2021.720p.WEB-DL.mkv".to_string())),
+                    media_info_json: Set(None),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let series_item = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Andor".to_string()),
+                    sort_title: Set("andor".to_string()),
+                    year: Set(Some(2022)),
+                    overview: Set(None),
+                    status: Set("continuing".to_string()),
+                    poster_url: Set(None),
+                    backdrop_url: Set(None),
+                    runtime_mins: Set(Some(45)),
+                    content_rating: Set(None),
+                    original_language: Set(Some("en".to_string())),
+                    collection_id: Set(None),
+                    last_metadata_sync_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let season = seasons::ActiveModel {
+                    media_item_id: Set(series_item.id),
+                    season_number: Set(1),
+                    name: Set(Some("Season 1".to_string())),
+                    overview: Set(None),
+                    poster_url: Set(None),
+                    air_date: Set(None),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep1 = episodes::ActiveModel {
+                    media_item_id: Set(series_item.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    absolute_number: Set(None),
+                    scene_season_number: Set(None),
+                    scene_episode_number: Set(None),
+                    scene_absolute_number: Set(None),
+                    title: Set(Some("Kassa".to_string())),
+                    overview: Set(None),
+                    air_date: Set(Some("2022-09-21".to_string())),
+                    air_timestamp: Set(None),
+                    runtime_mins: Set(Some(42)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep2 = episodes::ActiveModel {
+                    media_item_id: Set(series_item.id),
+                    season_id: Set(season.id),
+                    season_number: Set(1),
+                    episode_number: Set(2),
+                    absolute_number: Set(None),
+                    scene_season_number: Set(None),
+                    scene_episode_number: Set(None),
+                    scene_absolute_number: Set(None),
+                    title: Set(Some("That Would Be Me".to_string())),
+                    overview: Set(None),
+                    air_date: Set(Some("2022-09-21".to_string())),
+                    air_timestamp: Set(None),
+                    runtime_mins: Set(Some(38)),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                let series_vt = version_targets::ActiveModel {
+                    media_item_id: Set(series_item.id),
+                    library_id: Set(ser_lib.id),
+                    root_folder_id: Set(ser_rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("/media/tv/Andor".to_string()),
+                    quality_profile_id: Set(Some(qp.id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    edition: Set(None),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    file_count: Set(0),
+                    total_size_bytes: Set(0),
+                    monitored_episode_count: Set(0),
+                    available_episode_count: Set(0),
+                    missing_monitored_count: Set(0),
+                    best_resolution: Set(None),
+                    best_hdr: Set(None),
+                    cutoff_met: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                for eid in [ep1.id, ep2.id] {
+                    version_target_episodes::ActiveModel {
+                        version_target_id: Set(series_vt.id),
+                        episode_id: Set(eid),
+                        monitored: Set(true),
+                        has_file: Set(false),
+                        cutoff_met: Set(false),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+
+                // Multi-episode WEBRip-1080p file sharing group rank "WEB 1080p" with score 50 < 100 cutoff
+                let sf = media_files::ActiveModel {
+                    version_target_id: Set(series_vt.id),
+                    relative_path: Set("Season 01/Andor.S01E01-E02.1080p.WEBRip.DV.mkv".to_string()),
+                    size_bytes: Set(3_500_000_000),
+                    part_number: Set(None),
+                    resolution: Set(Some("1080p".to_string())),
+                    video_codec: Set(Some("hevc".to_string())),
+                    hdr_format: Set(Some("DV".to_string())),
+                    audio_codec: Set(Some("eac3".to_string())),
+                    audio_channels: Set(Some("5.1".to_string())),
+                    audio_languages: Set(Some("eng".to_string())),
+                    subtitle_languages: Set(None),
+                    release_group: Set(Some("GRP".to_string())),
+                    quality_source: Set(Some("WEBRip".to_string())),
+                    quality_tier: Set(Some("WEBRip-1080p".to_string())),
+                    custom_format_score: Set(Some(50)),
+                    edition: Set(None),
+                    original_filename: Set(Some("Andor.S01E01-E02.1080p.WEBRip.DV.mkv".to_string())),
+                    media_info_json: Set(None),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                for eid in [ep1.id, ep2.id] {
+                    media_file_episodes::ActiveModel {
+                        media_file_id: Set(sf.id),
+                        episode_id: Set(eid),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+
+                Ok::<_, sea_orm::DbErr>((movie_vt.id, series_vt.id, ep1.id, ep2.id, sf.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // 1. Movie below cutoff (720p < WEB 1080p), upgrade_allowed = true => cutoff_met = false
+    let snap_mov = pools
+        .write_tx(|tx| {
+            let prof = group_profile.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(movie_target_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_mov.file_count, 1);
+    assert_eq!(snap_mov.missing_monitored_count, 0);
+    assert_eq!(snap_mov.best_resolution.as_deref(), Some("720p"));
+    assert!(!snap_mov.cutoff_met);
+
+    // upgrade_allowed = false => any allowed quality satisfies cutoff_met
+    group_profile.upgrade_allowed = false;
+    let snap_mov_no_up = pools
+        .write_tx(|tx| {
+            let prof = group_profile.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(movie_target_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap_mov_no_up.cutoff_met);
+    group_profile.upgrade_allowed = true;
+
+    // 2. Multi-episode S01E01-E02 covers both episodes, shares group rank "WEB 1080p", score 50 < 100
+    let snap_ser1 = pools
+        .write_tx(|tx| {
+            let prof = group_profile.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(series_target_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_ser1.file_count, 1);
+    assert_eq!(snap_ser1.monitored_episode_count, 2);
+    assert_eq!(snap_ser1.available_episode_count, 2);
+    assert_eq!(snap_ser1.missing_monitored_count, 0);
+    assert_eq!(snap_ser1.best_resolution.as_deref(), Some("1080p"));
+    assert_eq!(snap_ser1.best_hdr.as_deref(), Some("DV"));
+    assert!(!snap_ser1.cutoff_met);
+
+    // 3. Upgrade score to 120 >= 100 -> both version_target_episodes and target flip cutoff_met = true
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let f = media_files::Entity::find_by_id(series_file_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut active: media_files::ActiveModel = f.into();
+                active.custom_format_score = Set(Some(120));
+                active.update(tx).await
+            })
+        })
+        .await
+        .unwrap();
+
+    let snap_ser2 = pools
+        .write_tx(|tx| {
+            let prof = group_profile.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(series_target_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap_ser2.cutoff_met);
+
+    for eid in [ep1_id, ep2_id] {
+        let vte = version_target_episodes::Entity::find_by_id((series_target_id, eid))
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(vte.has_file);
+        assert!(vte.cutoff_met);
+    }
+}

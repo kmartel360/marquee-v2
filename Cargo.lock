@@ -2087,6 +2087,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2137,6 +2138,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "url",
  "utoipa",
  "uuid",
 ]
