@@ -302,6 +302,10 @@ impl LibraryService {
             })
             .await?;
 
+        if input.media_type == MediaType::Anime {
+            let _ = marquee_db::seed::seed_anime_profiles_if_needed(&self.db).await;
+        }
+
         self.get(lib_id).await
     }
 

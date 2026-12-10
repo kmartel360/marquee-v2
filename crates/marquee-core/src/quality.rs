@@ -1574,6 +1574,109 @@ impl QualityService {
         Ok(score_release_with_context(raw_title, &profile, &ruleset, ctx))
     }
 
+    /// Evaluate an unsaved draft `QualityProfile` against curated sample releases plus an optional
+    /// custom release title so the Quality UI can display live scoring feedback before saving.
+    pub async fn simulate_draft_profile(
+        &self,
+        draft: &QualityProfile,
+        custom_release_title: Option<&str>,
+        custom_size_gb: Option<f64>,
+        runtime_mins: Option<i32>,
+    ) -> Result<(Vec<ReleaseEvaluation>, Option<ReleaseEvaluation>), CoreError> {
+        let ruleset = self.compiled_ruleset().await?;
+        let bad_groups: Vec<String> = marquee_domain::quality::FALLBACK_BAD_GROUPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let is_tv = matches!(
+            draft.media_type.to_ascii_lowercase().as_str(),
+            "series" | "tv" | "anime"
+        );
+        let runtime = runtime_mins.unwrap_or(if is_tv { 45 } else { 120 });
+
+        let samples: &[(&str, f64)] = if is_tv {
+            &[
+                (
+                    "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX",
+                    4.2,
+                ),
+                (
+                    "Severance.S02E01.1080p.ATVP.WEB-DL.DDP5.1.H.264-NTb",
+                    2.1,
+                ),
+                (
+                    "Severance.S02E01.1080p.BluRay.x264-DEMAND",
+                    3.8,
+                ),
+                (
+                    "Severance.S02E01.720p.HDTV.x264-SYNCOPY",
+                    0.9,
+                ),
+                (
+                    "Severance.S02E01.1080p.WEB.H264-MeGusta",
+                    0.7,
+                ),
+            ]
+        } else {
+            &[
+                (
+                    "Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR",
+                    68.0,
+                ),
+                (
+                    "Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX",
+                    24.0,
+                ),
+                (
+                    "Dune.Part.Two.2024.1080p.BluRay.TrueHD.Atmos.7.1.x264-FraMeSToR",
+                    16.5,
+                ),
+                (
+                    "Dune.Part.Two.2024.1080p.MA.WEB-DL.DDP5.1.H.264-CMRG",
+                    9.8,
+                ),
+                (
+                    "Dune.Part.Two.2024.1080p.WEBRip.x264-YTS",
+                    2.1,
+                ),
+                (
+                    "Dune.Part.Two.2024.HDCAM.x264-EVO",
+                    1.4,
+                ),
+            ]
+        };
+
+        let mut evaluated = Vec::with_capacity(samples.len());
+        for &(title, size_gb) in samples {
+            let size_bytes = (size_gb * 1_073_741_824.0) as u64;
+            let ctx = ScoreContext {
+                size_bytes: Some(size_bytes),
+                runtime_mins: Some(runtime),
+                community_bad_groups: &bad_groups,
+                ..Default::default()
+            };
+            evaluated.push(score_release_with_context(title, draft, &ruleset, &ctx));
+        }
+
+        let custom_eval = custom_release_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|title| {
+                let size_bytes = custom_size_gb
+                    .filter(|gb| gb.is_finite() && *gb > 0.0)
+                    .map(|gb| (gb * 1_073_741_824.0) as u64);
+                let ctx = ScoreContext {
+                    size_bytes,
+                    runtime_mins: Some(runtime),
+                    community_bad_groups: &bad_groups,
+                    ..Default::default()
+                };
+                score_release_with_context(title, draft, &ruleset, &ctx)
+            });
+
+        Ok((evaluated, custom_eval))
+    }
+
     async fn enqueue_profile_cutoff_recompute(
         &self,
         profile_id: QualityProfileId,

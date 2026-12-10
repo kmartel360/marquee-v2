@@ -286,11 +286,30 @@ impl TargetService {
                     }
                     ensure_folder_within_root(&folder_path, &rf.path)?;
 
-                    let profile = match input.quality_profile_id {
+                    let resolved_profile_id = if let Some(pid) = input.quality_profile_id {
+                        Some(pid)
+                    } else if input.inherit_library_defaults
+                        && input.source_kind == SourceKind::Scan
+                    {
+                        match lib.scan_quality_profile_mode.as_str() {
+                            "library_default" => {
+                                lib.default_quality_profile_id.map(QualityProfileId::new)
+                            }
+                            "explicit" => lib
+                                .scan_quality_profile_id
+                                .or(lib.default_quality_profile_id)
+                                .map(QualityProfileId::new),
+                            _ => None, // "none": keep existing files without assigning a profile
+                        }
+                    } else {
+                        None
+                    };
+
+                    let profile = match resolved_profile_id {
                         Some(pid) => load_domain_quality_profile_in_tx(tx, pid).await?,
                         None => None,
                     };
-                    if input.quality_profile_id.is_some() && profile.is_none() {
+                    if resolved_profile_id.is_some() && profile.is_none() {
                         return Err(CoreError::validation(
                             "Referenced library, root folder, or quality profile does not exist",
                             Some("quality_profile_id"),
@@ -316,8 +335,7 @@ impl TargetService {
                         root_folder_id: Set(rf.id),
                         label: Set(label),
                         folder_path: Set(folder_path),
-                        quality_profile_id: Set(input
-                            .quality_profile_id
+                        quality_profile_id: Set(resolved_profile_id
                             .map(QualityProfileId::as_i64)),
                         monitored: Set(input.monitored),
                         monitor_preset: Set(input.monitor_preset.as_str().to_string()),

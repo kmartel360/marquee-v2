@@ -6162,6 +6162,125 @@
         ]
       }
     },
+    "/api/v1/quality/anime-presets": {
+      "get": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "list_anime_presets",
+        "responses": {
+          "200": {
+            "description": "Curated Anime Simple Lifecycle presets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AnimeSimplePreset"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/catalog": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "list_catalog",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogQueryBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Available profiles from a TRaSH Guides or Profilarr repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CatalogProfileEntryResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/catalog/import": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "import_catalog",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogImportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Selective import summary for TRaSH Guides / Profilarr profiles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogImportResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/quality/definitions": {
       "get": {
         "tags": [
@@ -7135,6 +7254,47 @@
         ]
       }
     },
+    "/api/v1/quality/simulate": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "simulate_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateProfileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Live draft quality profile simulation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulationResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/quality/sync-sources": {
       "get": {
         "tags": [
@@ -7317,6 +7477,40 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/tiers": {
+      "get": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "list_canonical_tiers",
+        "responses": {
+          "200": {
+            "description": "Canonical quality tiers ordered highest to lowest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               }
             }
@@ -9721,6 +9915,33 @@
           }
         }
       },
+      "AnimeSimplePreset": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "recommended_cutoff",
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/SimpleProfileConfig"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "recommended_cutoff": {
+            "type": "string"
+          }
+        }
+      },
       "ApiKeyId": {
         "type": "string",
         "example": "1"
@@ -10418,6 +10639,120 @@
           },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "CatalogImportBody": {
+        "type": "object",
+        "required": [
+          "kind",
+          "repo_url",
+          "branch",
+          "media_type",
+          "selected_urls"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`\"profilarr\"` or `\"trash\"`"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "selected_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CatalogImportResponse": {
+        "type": "object",
+        "required": [
+          "kind",
+          "formats_synced",
+          "profiles_synced",
+          "warnings"
+        ],
+        "properties": {
+          "formats_synced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string"
+          },
+          "profiles_synced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CatalogProfileEntryResponse": {
+        "type": "object",
+        "required": [
+          "name",
+          "slug",
+          "download_url",
+          "kind",
+          "media_type",
+          "already_imported"
+        ],
+        "properties": {
+          "already_imported": {
+            "type": "boolean"
+          },
+          "download_url": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          }
+        }
+      },
+      "CatalogQueryBody": {
+        "type": "object",
+        "required": [
+          "kind",
+          "repo_url",
+          "branch",
+          "media_type"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`\"profilarr\"` or `\"trash\"`"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
           }
         }
       },
@@ -11537,6 +11872,77 @@
           "failed",
           "removed"
         ]
+      },
+      "DraftProfileBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "media_type",
+          "cutoff_quality"
+        ],
+        "properties": {
+          "cutoff_format_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "cutoff_quality": {
+            "type": "string"
+          },
+          "format_scores": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "propertyNames": {
+              "type": "string",
+              "example": "1"
+            }
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/VirtualMediaType"
+          },
+          "min_format_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "min_upgrade_increment": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProfileMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "qualities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QualityTierConfig"
+            }
+          },
+          "simple_config": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SimpleProfileConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upgrade_allowed": {
+            "type": "boolean"
+          }
+        }
       },
       "EpisodeId": {
         "type": "string",
@@ -17367,6 +17773,66 @@
           },
           "prefer_surround": {
             "type": "boolean"
+          }
+        }
+      },
+      "SimulateProfileBody": {
+        "type": "object",
+        "required": [
+          "draft_profile"
+        ],
+        "properties": {
+          "custom_release_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "custom_size_gb": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "draft_profile": {
+            "$ref": "#/components/schemas/DraftProfileBody"
+          },
+          "runtime_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "SimulationResponse": {
+        "type": "object",
+        "required": [
+          "samples",
+          "effective_cutoff_format_score"
+        ],
+        "properties": {
+          "custom_result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseEvaluation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective_cutoff_format_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseEvaluation"
+            }
           }
         }
       },

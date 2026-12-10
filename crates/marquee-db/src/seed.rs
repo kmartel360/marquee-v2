@@ -1,11 +1,20 @@
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use marquee_domain::quality::{
+    CANONICAL_QUALITIES, FormatCondition, SimpleProfileConfig, anime_simple_presets,
+};
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, Set,
-    sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
+    Set, sea_query::OnConflict,
 };
 
-use crate::entities::{delay_profiles, job_schedules, quality_definitions, role_permissions, roles};
+use crate::entities::{
+    custom_formats, delay_profiles, job_schedules, quality_definitions,
+    quality_profile_format_scores, quality_profile_items, quality_profiles, role_permissions,
+    roles, settings,
+};
 use crate::pools::DbPools;
 
 const ALL_PERMISSIONS: &[&str] = &[
@@ -128,11 +137,407 @@ pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
                 seed_roles_tx(tx).await?;
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
+                seed_builtin_quality_tx(tx).await?;
                 seed_job_schedules_tx(tx).await?;
                 Ok::<(), anyhow::Error>(())
             })
         })
         .await
+}
+
+const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
+const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
+
+async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
+    if settings::Entity::find_by_id(KEY_BUILTIN_QUALITY_SEEDED)
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let now = Utc::now().fixed_offset();
+
+    // 1. Seed 5 built-in Custom Formats (idempotent by name)
+    let cf_specs: &[(&str, &str, Vec<FormatCondition>)] = &[
+        (
+            "Dolby Vision + HDR10",
+            "Prefers Dolby Vision releases with an HDR10 fallback layer for broad playback compatibility.",
+            vec![FormatCondition {
+                name: "DV HDR10".to_string(),
+                condition_type: "hdr".to_string(),
+                pattern: "DV HDR10".to_string(),
+                negate: false,
+                required: true,
+            }],
+        ),
+        (
+            "TrueHD Atmos",
+            "Lossless Dolby TrueHD with Atmos object audio.",
+            vec![FormatCondition {
+                name: "TrueHD Atmos".to_string(),
+                condition_type: "audio_codec".to_string(),
+                pattern: "TrueHD Atmos".to_string(),
+                negate: false,
+                required: true,
+            }],
+        ),
+        (
+            "HDR10+",
+            "Dynamic HDR10+ metadata.",
+            vec![FormatCondition {
+                name: "HDR10+".to_string(),
+                condition_type: "hdr".to_string(),
+                pattern: r"HDR10\+".to_string(),
+                negate: false,
+                required: true,
+            }],
+        ),
+        (
+            "LQ / Cam / Telesync",
+            "Rejects low-quality cam, telesync, and screener releases.",
+            vec![FormatCondition {
+                name: "Cam or TS".to_string(),
+                condition_type: "release_title".to_string(),
+                pattern: r"\b(HDCAM|CAM|TS|TELESYNC|TELECINE|HDTS|WORKPRINT|SCREENER|SCR)\b"
+                    .to_string(),
+                negate: false,
+                required: true,
+            }],
+        ),
+        (
+            "3D",
+            "Rejects 3D SBS/HOU releases.",
+            vec![FormatCondition {
+                name: "3D Release".to_string(),
+                condition_type: "release_title".to_string(),
+                pattern: r"\b(3D|HSBS|SBS|HOU)\b".to_string(),
+                negate: false,
+                required: true,
+            }],
+        ),
+    ];
+
+    let mut cf_ids: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for (name, desc, conditions) in cf_specs {
+        let existing = custom_formats::Entity::find()
+            .filter(custom_formats::Column::Name.eq(*name))
+            .one(tx)
+            .await?;
+        let cf_id = if let Some(row) = existing {
+            row.id
+        } else {
+            let slug = name.to_ascii_lowercase().replace(' ', "-");
+            let inserted = custom_formats::ActiveModel {
+                name: Set((*name).to_string()),
+                description: Set(Some((*desc).to_string())),
+                include_when_renaming: Set(false),
+                conditions_json: Set(serde_json::to_string(conditions)?),
+                source: Set("builtin".to_string()),
+                external_id: Set(Some(format!("builtin:{slug}"))),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?;
+            inserted.id
+        };
+        cf_ids.insert(*name, cf_id);
+    }
+
+    let mut scores_1080: Vec<(i64, i32)> = Vec::new();
+    if let Some(&id) = cf_ids.get("TrueHD Atmos") {
+        scores_1080.push((id, 500));
+    }
+    if let Some(&id) = cf_ids.get("LQ / Cam / Telesync") {
+        scores_1080.push((id, -10_000));
+    }
+    if let Some(&id) = cf_ids.get("3D") {
+        scores_1080.push((id, -10_000));
+    }
+
+    let mut scores_4k = scores_1080.clone();
+    if let Some(&id) = cf_ids.get("Dolby Vision + HDR10") {
+        scores_4k.push((id, 1500));
+    }
+    if let Some(&id) = cf_ids.get("HDR10+") {
+        scores_4k.push((id, 600));
+    }
+
+    // 2. Seed 4 Classic (Advanced) Quality Profiles
+    let advanced_specs: &[(&str, &str, &str, &[&str], &[(i64, i32)])] = &[
+        (
+            "HD-1080p",
+            "any",
+            "Bluray-1080p",
+            &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p", "HDTV-1080p"],
+            &scores_1080,
+        ),
+        (
+            "Ultra-HD (4K HDR)",
+            "any",
+            "Bluray-2160p",
+            &["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p"],
+            &scores_4k,
+        ),
+        (
+            "Remux 2160p",
+            "movie",
+            "Remux-2160p",
+            &["Remux-2160p", "Bluray-2160p", "WEBDL-2160p"],
+            &scores_4k,
+        ),
+        (
+            "Any (720p/1080p)",
+            "any",
+            "Bluray-1080p",
+            &[
+                "Bluray-1080p",
+                "WEBDL-1080p",
+                "WEBRip-1080p",
+                "Bluray-720p",
+                "WEBDL-720p",
+                "WEBRip-720p",
+                "HDTV-1080p",
+                "HDTV-720p",
+            ],
+            &scores_1080,
+        ),
+    ];
+
+    for &(name, media_type, cutoff, allowed, scores) in advanced_specs {
+        insert_seeded_profile_tx(
+            tx,
+            name,
+            media_type,
+            "advanced",
+            cutoff,
+            10_000,
+            allowed,
+            scores,
+            None,
+            "builtin",
+            &format!("builtin:{}", name.to_ascii_lowercase().replace(' ', "-")),
+            now,
+        )
+        .await?;
+    }
+
+    // 3. Seed 4 Simple Lifecycle Starter Profiles
+    let simple_cfg_json = serde_json::to_string(&SimpleProfileConfig::default())?;
+    let simple_specs: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "1080p Movies",
+            "movie",
+            "Bluray-1080p",
+            &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
+        ),
+        (
+            "4K Movies",
+            "movie",
+            "Bluray-2160p",
+            &["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p"],
+        ),
+        (
+            "Watch ASAP (Movies)",
+            "movie",
+            "WEBDL-1080p",
+            &[
+                "WEBDL-1080p",
+                "WEBRip-1080p",
+                "Bluray-720p",
+                "WEBDL-720p",
+                "WEBRip-720p",
+                "HDTV-720p",
+                "SD",
+                "Telesync",
+                "CAM",
+            ],
+        ),
+        (
+            "TV Air-Night (1080p)",
+            "series",
+            "WEBDL-1080p",
+            &[
+                "WEBDL-1080p",
+                "WEBRip-1080p",
+                "HDTV-1080p",
+                "Bluray-720p",
+                "WEBDL-720p",
+                "WEBRip-720p",
+            ],
+        ),
+    ];
+
+    for &(name, media_type, cutoff, allowed) in simple_specs {
+        let slug = name.to_ascii_lowercase().replace([' ', '(', ')'], "-");
+        insert_seeded_profile_tx(
+            tx,
+            name,
+            media_type,
+            "simple",
+            cutoff,
+            0,
+            allowed,
+            &[],
+            Some(simple_cfg_json.clone()),
+            "simple",
+            &format!("simple:{slug}"),
+            now,
+        )
+        .await?;
+    }
+
+    settings::Entity::insert(settings::ActiveModel {
+        key: Set(KEY_BUILTIN_QUALITY_SEEDED.to_string()),
+        schema_version: Set(1),
+        value_text: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(now),
+    })
+    .on_conflict_do_nothing()
+    .exec(tx)
+    .await?;
+
+    Ok(())
+}
+
+/// One-time idempotent seed of curated Anime Simple Lifecycle profiles,
+/// triggered automatically when the first `anime` library is created.
+pub async fn seed_anime_profiles_if_needed(pools: &DbPools) -> Result<()> {
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                if settings::Entity::find_by_id(KEY_ANIME_QUALITY_SEEDED)
+                    .one(tx)
+                    .await?
+                    .is_some()
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+
+                let now = Utc::now().fixed_offset();
+                for preset in anime_simple_presets() {
+                    let allowed: &[&str] = match preset.id {
+                        "subbed_fast" => &["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p"],
+                        "dual_audio" => &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
+                        _ => &["Remux-1080p", "Bluray-1080p", "WEBDL-1080p"],
+                    };
+                    let cfg_json = serde_json::to_string(&preset.config)?;
+                    insert_seeded_profile_tx(
+                        tx,
+                        preset.name,
+                        "anime",
+                        "simple",
+                        preset.recommended_cutoff,
+                        0,
+                        allowed,
+                        &[],
+                        Some(cfg_json),
+                        "simple",
+                        &format!("simple:anime-{}", preset.id),
+                        now,
+                    )
+                    .await?;
+                }
+
+                settings::Entity::insert(settings::ActiveModel {
+                    key: Set(KEY_ANIME_QUALITY_SEEDED.to_string()),
+                    schema_version: Set(1),
+                    value_text: Set("true".to_string()),
+                    encrypted: Set(false),
+                    updated_at: Set(now),
+                })
+                .on_conflict_do_nothing()
+                .exec(tx)
+                .await?;
+
+                Ok(())
+            })
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_seeded_profile_tx(
+    tx: &DatabaseTransaction,
+    name: &str,
+    media_type: &str,
+    mode: &str,
+    cutoff_quality: &str,
+    cutoff_format_score: i32,
+    allowed_tiers: &[&str],
+    format_scores: &[(i64, i32)],
+    simple_config_json: Option<String>,
+    source: &str,
+    external_id: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<()> {
+    if quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Name.eq(name))
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let inserted = quality_profiles::ActiveModel {
+        name: Set(name.to_string()),
+        media_type: Set(media_type.to_string()),
+        mode: Set(mode.to_string()),
+        upgrade_allowed: Set(true),
+        cutoff_quality: Set(cutoff_quality.to_string()),
+        min_format_score: Set(0),
+        cutoff_format_score: Set(cutoff_format_score),
+        min_upgrade_increment: Set(1),
+        simple_config_json: Set(simple_config_json),
+        source: Set(source.to_string()),
+        external_id: Set(Some(external_id.to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(tx)
+    .await?;
+
+    let items: Vec<quality_profile_items::ActiveModel> = CANONICAL_QUALITIES
+        .iter()
+        .enumerate()
+        .map(|(pos, &qname)| quality_profile_items::ActiveModel {
+            quality_profile_id: Set(inserted.id),
+            position: Set(pos as i32),
+            quality_name: Set(qname.to_string()),
+            group_name: Set(None),
+            allowed: Set(allowed_tiers.contains(&qname)),
+            min_mb_per_min: Set(None),
+            max_mb_per_min: Set(None),
+            ..Default::default()
+        })
+        .collect();
+    if !items.is_empty() {
+        quality_profile_items::Entity::insert_many(items)
+            .exec(tx)
+            .await?;
+    }
+
+    let scores: Vec<quality_profile_format_scores::ActiveModel> = format_scores
+        .iter()
+        .map(|&(cf_id, score)| quality_profile_format_scores::ActiveModel {
+            quality_profile_id: Set(inserted.id),
+            custom_format_id: Set(cf_id),
+            score: Set(score),
+        })
+        .collect();
+    if !scores.is_empty() {
+        quality_profile_format_scores::Entity::insert_many(scores)
+            .exec(tx)
+            .await?;
+    }
+
+    Ok(())
 }
 
 async fn seed_roles_tx(tx: &DatabaseTransaction) -> Result<()> {

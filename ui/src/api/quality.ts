@@ -24,6 +24,13 @@ export type EvaluateReleaseBody = Schema<'EvaluateReleaseBody'>;
 export type ReleaseEvaluation = Schema<'ReleaseEvaluation'>;
 export type ParsedRelease = Schema<'ParsedRelease'>;
 export type MatchedFormat = Schema<'MatchedFormat'>;
+export type AnimeSimplePreset = Schema<'AnimeSimplePreset'>;
+export type SimulateProfileBody = Schema<'SimulateProfileBody'>;
+export type SimulationResponse = Schema<'SimulationResponse'>;
+export type CatalogQueryBody = Schema<'CatalogQueryBody'>;
+export type CatalogProfileEntryResponse = Schema<'CatalogProfileEntryResponse'>;
+export type CatalogImportBody = Schema<'CatalogImportBody'>;
+export type CatalogImportResponse = Schema<'CatalogImportResponse'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 
 // ── Definitions ──────────────────────────────────────────────────────────
@@ -155,9 +162,29 @@ export function runSyncSource(id: string): Promise<AsyncJobAcceptedResponse> {
   return api.post('/api/v1/quality/sync-sources/{id}/run', { path: { id } });
 }
 
-// ── Evaluate ─────────────────────────────────────────────────────────────
+// ── Evaluate, Simulate, Presets & Catalog ────────────────────────────────
 
 /** Dry-runs the parser + scorer for a release title against a profile. */
 export function evaluateRelease(body: EvaluateReleaseBody): Promise<ReleaseEvaluation> {
   return api.post('/api/v1/quality/evaluate', { body });
+}
+
+export function listCanonicalTiers(): Promise<string[]> {
+  return api.get('/api/v1/quality/tiers');
+}
+
+export function listAnimePresets(): Promise<AnimeSimplePreset[]> {
+  return api.get('/api/v1/quality/anime-presets');
+}
+
+export function simulateQualityProfile(body: SimulateProfileBody): Promise<SimulationResponse> {
+  return api.post('/api/v1/quality/simulate', { body });
+}
+
+export function listQualityCatalog(body: CatalogQueryBody): Promise<CatalogProfileEntryResponse[]> {
+  return api.post('/api/v1/quality/catalog', { body });
+}
+
+export function importQualityCatalog(body: CatalogImportBody): Promise<CatalogImportResponse> {
+  return api.post('/api/v1/quality/catalog/import', { body });
 }

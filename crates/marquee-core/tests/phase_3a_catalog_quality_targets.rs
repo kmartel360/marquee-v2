@@ -91,7 +91,10 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
 
     let ruleset3 = rt.quality.compiled_ruleset().await.unwrap();
     assert!(!Arc::ptr_eq(&ruleset2, &ruleset3));
-    assert_eq!(ruleset3.custom_formats.len(), 1);
+    assert_eq!(
+        ruleset3.custom_formats.len(),
+        ruleset2.custom_formats.len() + 1
+    );
 
     // 3. Advanced & Simple QualityProfile CRUD + validation
     let adv_prof = rt

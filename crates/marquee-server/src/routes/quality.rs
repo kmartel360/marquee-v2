@@ -19,13 +19,15 @@ use marquee_core::{
     SaveQualityProfileInput, SaveReleaseProfileInput, UpdateQualityDefinitionInput,
 };
 use marquee_domain::quality::{
-    FormatCondition, QualityTierConfig, ReleaseEvaluation, ScoreContext, SimpleProfileConfig,
+    AnimeSimplePreset, CANONICAL_QUALITIES, FormatCondition, QualityProfile, QualityTierConfig,
+    ReleaseEvaluation, ScoreContext, SimpleProfileConfig, anime_simple_presets,
     compiled::CompileWarning,
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, ProfileMode, ProfileSyncSourceId,
     QualityDefinitionId, QualityProfileId, QueueClass, ReleaseProfileId, TagId, VirtualMediaType,
 };
+use marquee_integrations::quality_sync::QualitySyncClient;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
@@ -1161,8 +1163,280 @@ async fn evaluate_release(
     Ok(Json(eval))
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DraftProfileBody {
+    pub name: String,
+    pub media_type: VirtualMediaType,
+    #[serde(default)]
+    pub mode: Option<ProfileMode>,
+    #[serde(default = "default_true")]
+    pub upgrade_allowed: bool,
+    pub cutoff_quality: String,
+    #[serde(default)]
+    pub min_format_score: i32,
+    #[serde(default)]
+    pub cutoff_format_score: i32,
+    #[serde(default)]
+    pub min_upgrade_increment: i32,
+    #[serde(default)]
+    pub qualities: Vec<QualityTierConfig>,
+    #[serde(default)]
+    pub format_scores: BTreeMap<CustomFormatId, i32>,
+    #[serde(default)]
+    pub simple_config: Option<SimpleProfileConfig>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SimulateProfileBody {
+    pub draft_profile: DraftProfileBody,
+    pub custom_release_title: Option<String>,
+    pub custom_size_gb: Option<f64>,
+    pub runtime_mins: Option<i32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SimulationResponse {
+    pub samples: Vec<ReleaseEvaluation>,
+    pub custom_result: Option<ReleaseEvaluation>,
+    pub effective_cutoff_format_score: i32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CatalogQueryBody {
+    /// `"profilarr"` or `"trash"`
+    pub kind: String,
+    pub repo_url: String,
+    pub branch: String,
+    pub media_type: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CatalogProfileEntryResponse {
+    pub name: String,
+    pub slug: String,
+    pub download_url: String,
+    pub kind: String,
+    pub media_type: String,
+    pub already_imported: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CatalogImportBody {
+    /// `"profilarr"` or `"trash"`
+    pub kind: String,
+    pub repo_url: String,
+    pub branch: String,
+    pub media_type: String,
+    pub selected_urls: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CatalogImportResponse {
+    pub kind: String,
+    pub formats_synced: usize,
+    pub profiles_synced: usize,
+    pub warnings: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/quality/tiers",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Canonical quality tiers ordered highest to lowest", body = [String]))
+)]
+async fn list_canonical_tiers(AuthUser(principal): AuthUser) -> Result<Json<Vec<String>>, ApiError> {
+    principal.require_permission("library.view")?;
+    Ok(Json(
+        CANONICAL_QUALITIES.iter().map(|s| (*s).to_string()).collect(),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/quality/anime-presets",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Curated Anime Simple Lifecycle presets", body = [AnimeSimplePreset]))
+)]
+async fn list_anime_presets(
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<AnimeSimplePreset>>, ApiError> {
+    principal.require_permission("library.view")?;
+    Ok(Json(anime_simple_presets()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/simulate",
+    tag = "Quality",
+    request_body = SimulateProfileBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Live draft quality profile simulation", body = SimulationResponse))
+)]
+async fn simulate_profile(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<SimulateProfileBody>,
+) -> Result<Json<SimulationResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let dp = body.draft_profile;
+    let is_simple = dp.mode == Some(ProfileMode::Simple)
+        || dp.simple_config.as_ref().is_some_and(|c| c.enabled);
+    let simple_config = if is_simple {
+        let mut cfg = dp.simple_config.unwrap_or_default();
+        cfg.enabled = true;
+        Some(cfg)
+    } else {
+        dp.simple_config.map(|mut c| {
+            c.enabled = false;
+            c
+        })
+    };
+    let domain_profile = QualityProfile {
+        id: QualityProfileId::new(0),
+        name: dp.name,
+        media_type: dp.media_type.as_str().to_string(),
+        upgrade_allowed: dp.upgrade_allowed,
+        cutoff_quality: dp.cutoff_quality,
+        min_format_score: dp.min_format_score,
+        cutoff_format_score: dp.cutoff_format_score,
+        min_upgrade_increment: dp.min_upgrade_increment.max(1),
+        qualities: dp.qualities,
+        format_scores: dp.format_scores,
+        source: if is_simple {
+            "simple".to_string()
+        } else {
+            "custom".to_string()
+        },
+        external_id: None,
+        simple_config,
+    };
+    let effective_cutoff_format_score = domain_profile.effective_cutoff_format_score();
+    let (samples, custom_result) = state
+        .runtime
+        .quality
+        .simulate_draft_profile(
+            &domain_profile,
+            body.custom_release_title.as_deref(),
+            body.custom_size_gb,
+            body.runtime_mins,
+        )
+        .await?;
+    Ok(Json(SimulationResponse {
+        samples,
+        custom_result,
+        effective_cutoff_format_score,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/catalog",
+    tag = "Quality",
+    request_body = CatalogQueryBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Available profiles from a TRaSH Guides or Profilarr repository", body = [CatalogProfileEntryResponse]))
+)]
+async fn list_catalog(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<CatalogQueryBody>,
+) -> Result<Json<Vec<CatalogProfileEntryResponse>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let client = QualitySyncClient::new(state.runtime.http_factory.clone())
+        .with_resilience(state.runtime.http_resilience.clone());
+    let entries = client
+        .list_catalog_profiles(
+            &body.kind,
+            body.repo_url.trim(),
+            body.branch.trim(),
+            body.media_type.trim(),
+        )
+        .await
+        .map_err(|e| ApiError::from(marquee_core::CoreError::BadRequest(e.to_string())))?;
+
+    let existing = state.runtime.quality.list_profiles().await?;
+    let existing_ext: std::collections::HashSet<String> = existing
+        .iter()
+        .filter_map(|p| p.external_id.as_ref().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    let existing_names: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+
+    let out = entries
+        .into_iter()
+        .map(|e| {
+            let ext_key = format!("{}:{}", e.kind, e.slug).to_ascii_lowercase();
+            let already_imported = existing_ext.contains(&ext_key)
+                || existing_ext.contains(&e.slug.to_ascii_lowercase())
+                || existing_names.contains(&e.name.to_ascii_lowercase());
+            CatalogProfileEntryResponse {
+                name: e.name,
+                slug: e.slug,
+                download_url: e.download_url,
+                kind: e.kind,
+                media_type: e.media_type,
+                already_imported,
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/catalog/import",
+    tag = "Quality",
+    request_body = CatalogImportBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Selective import summary for TRaSH Guides / Profilarr profiles", body = CatalogImportResponse))
+)]
+async fn import_catalog(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<CatalogImportBody>,
+) -> Result<Json<CatalogImportResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    if body.selected_urls.is_empty() {
+        return Err(ApiError::from(marquee_core::CoreError::validation(
+            "Select at least one profile to import",
+            Some("selected_urls"),
+        )));
+    }
+    let client = QualitySyncClient::new(state.runtime.http_factory.clone())
+        .with_resilience(state.runtime.http_resilience.clone());
+    let bundle = client
+        .fetch_sync_bundle(
+            &body.kind,
+            body.repo_url.trim(),
+            body.branch.trim(),
+            body.media_type.trim(),
+            &body.selected_urls,
+            None,
+        )
+        .await
+        .map_err(|e| ApiError::from(marquee_core::CoreError::BadRequest(e.to_string())))?;
+
+    let summary = state
+        .runtime
+        .quality
+        .apply_sync_bundle(None, &bundle)
+        .await?;
+    Ok(Json(CatalogImportResponse {
+        kind: bundle.kind,
+        formats_synced: summary.custom_formats_upserted,
+        profiles_synced: summary.profiles_upserted,
+        warnings: bundle.warnings,
+    }))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
+        .routes(routes!(list_canonical_tiers))
+        .routes(routes!(list_anime_presets))
         .routes(routes!(list_definitions))
         .routes(routes!(apply_definition_preset))
         .routes(routes!(update_definition))
@@ -1190,4 +1464,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(update_sync_source, delete_sync_source))
         .routes(routes!(run_sync_source))
         .routes(routes!(evaluate_release))
+        .routes(routes!(simulate_profile))
+        .routes(routes!(list_catalog))
+        .routes(routes!(import_catalog))
 }

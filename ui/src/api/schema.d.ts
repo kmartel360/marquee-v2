@@ -1508,6 +1508,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/quality/anime-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_anime_presets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quality/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["list_catalog"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quality/catalog/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["import_catalog"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quality/definitions": {
         parameters: {
             query?: never;
@@ -1700,6 +1748,22 @@ export interface paths {
         patch: operations["update_release_profile"];
         trace?: never;
     };
+    "/api/v1/quality/simulate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["simulate_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quality/sync-sources": {
         parameters: {
             query?: never;
@@ -1742,6 +1806,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["run_sync_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quality/tiers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_canonical_tiers"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2330,6 +2410,13 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        AnimeSimplePreset: {
+            config: components["schemas"]["SimpleProfileConfig"];
+            description: string;
+            id: string;
+            name: string;
+            recommended_cutoff: string;
+        };
         /** @example 1 */
         ApiKeyId: string;
         ApiKeyResponse: {
@@ -2507,6 +2594,35 @@ export interface components {
             season_number?: number | null;
             title: string;
             version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        CatalogImportBody: {
+            branch: string;
+            /** @description `"profilarr"` or `"trash"` */
+            kind: string;
+            media_type: string;
+            repo_url: string;
+            selected_urls: string[];
+        };
+        CatalogImportResponse: {
+            formats_synced: number;
+            kind: string;
+            profiles_synced: number;
+            warnings: string[];
+        };
+        CatalogProfileEntryResponse: {
+            already_imported: boolean;
+            download_url: string;
+            kind: string;
+            media_type: string;
+            name: string;
+            slug: string;
+        };
+        CatalogQueryBody: {
+            branch: string;
+            /** @description `"profilarr"` or `"trash"` */
+            kind: string;
+            media_type: string;
+            repo_url: string;
         };
         /** @description Non-sensitive per-channel configuration stored in `config_json`. */
         ChannelPublicConfig: {
@@ -2784,6 +2900,24 @@ export interface components {
         DownloadProtocol: "torrent" | "usenet";
         /** @enum {string} */
         DownloadState: "submitting" | "queued" | "downloading" | "relocating" | "importing" | "imported_seeding" | "imported" | "needs_manual_import" | "failed" | "removed";
+        DraftProfileBody: {
+            /** Format: int32 */
+            cutoff_format_score?: number;
+            cutoff_quality: string;
+            format_scores?: {
+                [key: string]: number;
+            };
+            media_type: components["schemas"]["VirtualMediaType"];
+            /** Format: int32 */
+            min_format_score?: number;
+            /** Format: int32 */
+            min_upgrade_increment?: number;
+            mode?: components["schemas"]["ProfileMode"] | null;
+            name: string;
+            qualities?: components["schemas"]["QualityTierConfig"][];
+            simple_config?: components["schemas"]["SimpleProfileConfig"] | null;
+            upgrade_allowed?: boolean;
+        };
         /** @example 1 */
         EpisodeId: string;
         /** @enum {string} */
@@ -4358,6 +4492,20 @@ export interface components {
             /** @description Boost SeaDex-verified Best (+3000) / Alt (+1500) releases when AniList ID is linked. */
             prefer_seadex?: boolean;
             prefer_surround?: boolean;
+        };
+        SimulateProfileBody: {
+            custom_release_title?: string | null;
+            /** Format: double */
+            custom_size_gb?: number | null;
+            draft_profile: components["schemas"]["DraftProfileBody"];
+            /** Format: int32 */
+            runtime_mins?: number | null;
+        };
+        SimulationResponse: {
+            custom_result?: components["schemas"]["ReleaseEvaluation"] | null;
+            /** Format: int32 */
+            effective_cutoff_format_score: number;
+            samples: components["schemas"]["ReleaseEvaluation"][];
         };
         /** @enum {string} */
         SourceKind: "manual" | "scan" | "collection" | "arr_api";
@@ -8253,6 +8401,74 @@ export interface operations {
             };
         };
     };
+    list_anime_presets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Curated Anime Simple Lifecycle presets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnimeSimplePreset"][];
+                };
+            };
+        };
+    };
+    list_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogQueryBody"];
+            };
+        };
+        responses: {
+            /** @description Available profiles from a TRaSH Guides or Profilarr repository */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogProfileEntryResponse"][];
+                };
+            };
+        };
+    };
+    import_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogImportBody"];
+            };
+        };
+        responses: {
+            /** @description Selective import summary for TRaSH Guides / Profilarr profiles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogImportResponse"];
+                };
+            };
+        };
+    };
     list_definitions: {
         parameters: {
             query?: never;
@@ -8817,6 +9033,30 @@ export interface operations {
             };
         };
     };
+    simulate_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulateProfileBody"];
+            };
+        };
+        responses: {
+            /** @description Live draft quality profile simulation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulationResponse"];
+                };
+            };
+        };
+    };
     list_sync_sources: {
         parameters: {
             query?: never;
@@ -8928,6 +9168,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    list_canonical_tiers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Canonical quality tiers ordered highest to lowest */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string[];
                 };
             };
         };
