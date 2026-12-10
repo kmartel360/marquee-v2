@@ -267,7 +267,8 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
     }
 
     // 2. Seed 4 Classic (Advanced) Quality Profiles
-    let advanced_specs: &[(&str, &str, &str, &[&str], &[(i64, i32)])] = &[
+    type AdvancedProfileSpec<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [(i64, i32)]);
+    let advanced_specs: &[AdvancedProfileSpec<'_>] = &[
         (
             "HD-1080p",
             "any",
