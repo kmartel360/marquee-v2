@@ -2082,6 +2082,7 @@ name = "marquee-arr-v3"
 version = "2.0.0-alpha.1"
 dependencies = [
  "axum",
+ "chrono",
  "marquee-core",
  "marquee-domain",
  "serde",

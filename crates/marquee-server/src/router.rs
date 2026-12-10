@@ -277,7 +277,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         )
         .nest(
             "/arr/library/{library_id}/api/v3",
-            marquee_arr_v3::router(ArrScope::Unified, runtime.clone())
+            marquee_arr_v3::library_scoped_router(runtime.clone())
                 .with_state(runtime)
                 .layer(arr_timeout),
         );

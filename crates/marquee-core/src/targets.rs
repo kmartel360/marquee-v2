@@ -1349,6 +1349,24 @@ impl TargetService {
         ))
     }
 
+    pub async fn get_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
+        let conn = self.db.read().conn();
+        let row = media_files::Entity::find_by_id(file_id.as_i64())
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Media file {} not found", file_id.as_i64()))
+            })?;
+        let ep_ids: Vec<EpisodeId> = media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.eq(row.id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|j| EpisodeId::new(j.episode_id))
+            .collect();
+        Ok(model_to_media_file_view(row, ep_ids))
+    }
+
     pub async fn remove_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
         let ruleset = self.quality.compiled_ruleset().await?;
 

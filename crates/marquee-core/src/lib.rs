@@ -23,6 +23,7 @@ pub mod system;
 pub mod tags;
 pub mod targets;
 
+pub use marquee_db::{PageRequest, Paginated};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
     BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary, DownloadClientView,
@@ -94,8 +95,8 @@ pub use quality::{
 pub use read_models::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
     DashboardSummary, DiscoverEntryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
-    ReadModelService, SaveVirtualLibraryInput, ScrubberBucket, SortDirection, VirtualLibraryRules,
-    VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
+    LookupResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket, SortDirection,
+    VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
 };
 pub use runtime::AppRuntime;
 pub use scanner::{
