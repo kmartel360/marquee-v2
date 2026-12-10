@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use marquee_domain::{DownloadProtocol, IndexerProtocol, MediaType};
 
-use crate::http::HttpClientFactory;
+use crate::http::{HttpClientFactory, redact_additional_params, redact_url_secrets};
 use crate::resilience::HttpResilience;
 
 pub use client::{
@@ -23,7 +23,7 @@ pub use prowlarr::{
 };
 
 /// Pure indexer connection & query configuration (replaces v1's SeaORM `indexers::Model` dependency).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IndexerConfig {
     pub id: String,
     pub name: String,
@@ -36,6 +36,30 @@ pub struct IndexerConfig {
     pub additional_params: Option<String>,
     pub retention_days: Option<i32>,
     pub allow_insecure_tls: bool,
+}
+
+impl std::fmt::Debug for IndexerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexerConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("api_path", &self.api_path)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("categories", &self.categories)
+            .field("rate_limit_per_min", &self.rate_limit_per_min)
+            .field(
+                "additional_params",
+                &self
+                    .additional_params
+                    .as_deref()
+                    .map(redact_additional_params),
+            )
+            .field("retention_days", &self.retention_days)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +177,7 @@ impl HttpIndexerClient {
 #[async_trait]
 impl IndexerClient for HttpIndexerClient {
     async fn capabilities(&self) -> Result<IndexerCapabilities> {
-        probe_capabilities(&self.http, &self.config).await
+        probe_capabilities(&self.http, &self.resilience, &self.config).await
     }
 
     async fn search(&self, query: &SearchQueryParams) -> Result<Vec<RawRelease>> {

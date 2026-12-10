@@ -7,11 +7,11 @@ use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use secrecy::ExposeSecret;
 use tracing::{debug, warn};
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 
 use marquee_domain::{DownloadProtocol, IndexerProtocol, MediaType};
 
-use crate::downloads::extract_magnet_infohash;
+use crate::downloads::{extract_magnet_infohash, normalize_infohash};
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_ssrf_blocked_error, read_limited_text,
     redact_url_secrets, reject_cloud_metadata_url,
@@ -26,15 +26,34 @@ const INDEXER_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 const INDEXER_DEFAULT_LIMIT: usize = 100;
 
 /// Construct a full Newznab/Torznab endpoint URL given `base_url` and an optional custom `api_path`.
-/// Defaults to `"/api"` and avoids double-appending when `base_url` already ends with the path.
+/// Preserves existing query/fragment components on `base_url` and avoids double-appending `api_path`.
 pub fn build_api_url_with_path(base_url: &str, api_path: Option<&str>) -> String {
-    let base = base_url.trim().trim_end_matches('/');
+    let raw_base = base_url.trim();
     let raw_path = api_path.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("/api");
     let clean_path = if raw_path.starts_with('/') {
         raw_path.trim_end_matches('/').to_string()
     } else {
         format!("/{}", raw_path.trim_end_matches('/'))
     };
+
+    if let Ok(mut parsed) = Url::parse(raw_base) {
+        let cur_path = parsed.path().trim_end_matches('/');
+        if !clean_path.is_empty() && !cur_path.ends_with(&clean_path) {
+            let next_path = if cur_path.is_empty() {
+                clean_path
+            } else {
+                format!("{cur_path}{clean_path}")
+            };
+            parsed.set_path(&next_path);
+        }
+        let mut s = parsed.to_string();
+        if parsed.query().is_none() && parsed.fragment().is_none() {
+            s = s.trim_end_matches('/').to_string();
+        }
+        return s;
+    }
+
+    let base = raw_base.trim_end_matches('/');
     if clean_path.is_empty() || base.ends_with(&clean_path) {
         base.to_string()
     } else {
@@ -118,6 +137,7 @@ fn sanitize_url_for_error(url: &str, config: &IndexerConfig) -> String {
 
 async fn send_indexer_get(
     http: &HttpClientFactory,
+    resilience: &HttpResilience,
     config: &IndexerConfig,
     url: &str,
     query: &[(&str, String)],
@@ -125,28 +145,41 @@ async fn send_indexer_get(
 ) -> std::result::Result<String, IndexerError> {
     reject_cloud_metadata_url(url).map_err(|e| IndexerError::SsrfBlocked(e.to_string()))?;
 
+    if let Some(rpm) = config.rate_limit_per_min
+        && rpm > 0
+    {
+        resilience
+            .check_rate_limit(&config.id, rpm)
+            .await
+            .map_err(IndexerError::Other)?;
+    }
+
     let client = http
         .get_or_build_no_redirects(config.allow_insecure_tls, None)
         .await
         .map_err(IndexerError::Other)?;
 
-    let mut req = client.get(url).timeout(timeout);
-    if !query.is_empty() {
-        req = req.query(query);
-    }
-
-    let res = req.send().await.map_err(|e| {
-        if is_ssrf_blocked_error(&e) {
-            return IndexerError::SsrfBlocked(
-                "Blocked indexer URL targeting restricted metadata/link-local address".to_string(),
-            );
-        }
-        let clean = e.without_url();
-        IndexerError::Other(anyhow::anyhow!(
-            "Indexer request failed ({}): {clean}",
-            sanitize_url_for_error(url, config)
-        ))
-    })?;
+    let res = resilience
+        .send_with_retry("indexer", || {
+            let mut req = client.get(url).timeout(timeout);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+            req
+        })
+        .await
+        .map_err(|err| {
+            if err.chain().any(is_ssrf_blocked_error) {
+                return IndexerError::SsrfBlocked(
+                    "Blocked indexer URL targeting restricted metadata/link-local address"
+                        .to_string(),
+                );
+            }
+            IndexerError::Other(anyhow::anyhow!(
+                "Indexer request failed ({}): {err}",
+                sanitize_url_for_error(url, config)
+            ))
+        })?;
 
     let status = res.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -170,14 +203,22 @@ async fn send_indexer_get(
 /// Probe Newznab/Torznab `<caps>` or Torrent RSS feed health.
 pub async fn probe_capabilities(
     http: &HttpClientFactory,
+    resilience: &HttpResilience,
     config: &IndexerConfig,
 ) -> Result<IndexerCapabilities> {
     let body = match config.protocol {
         IndexerProtocol::TorrentRss => {
             let feed_url = config.base_url.trim();
-            send_indexer_get(http, config, feed_url, &[], Duration::from_secs(12))
-                .await
-                .map_err(anyhow::Error::from)?
+            send_indexer_get(
+                http,
+                resilience,
+                config,
+                feed_url,
+                &[],
+                Duration::from_secs(12),
+            )
+            .await
+            .map_err(anyhow::Error::from)?
         }
         IndexerProtocol::Newznab | IndexerProtocol::Torznab => {
             let endpoint = build_api_url_with_path(&config.base_url, config.api_path.as_deref());
@@ -185,9 +226,16 @@ pub async fn probe_capabilities(
             if let Some(key) = trim_api_key(config) {
                 query.push(("apikey", key.to_string()));
             }
-            send_indexer_get(http, config, &endpoint, &query, Duration::from_secs(12))
-                .await
-                .map_err(anyhow::Error::from)?
+            send_indexer_get(
+                http,
+                resilience,
+                config,
+                &endpoint,
+                &query,
+                Duration::from_secs(12),
+            )
+            .await
+            .map_err(anyhow::Error::from)?
         }
     };
 
@@ -207,22 +255,16 @@ pub async fn probe_capabilities(
 }
 
 /// Execute a 3-stage search (ID primary -> title fallback -> TV `SxE` text fallback)
-/// within a strict 20-second deadline and instance-owned rate limiting.
+/// within a strict 20-second deadline and per-request instance-owned rate limiting.
 pub async fn search_indexer(
     http: &HttpClientFactory,
     resilience: &HttpResilience,
     config: &IndexerConfig,
     query: &SearchQueryParams,
 ) -> Result<Vec<RawRelease>> {
-    if let Some(rpm) = config.rate_limit_per_min
-        && rpm > 0
-    {
-        resilience.check_rate_limit(&config.id, rpm).await?;
-    }
-
     let deadline = tokio::time::timeout(
         INDEXER_SEARCH_TIMEOUT,
-        search_indexer_inner(http, config, query),
+        search_indexer_inner(http, resilience, config, query),
     );
     match deadline.await {
         Ok(res) => res,
@@ -251,14 +293,22 @@ pub async fn fetch_rss_feed(
 
 async fn search_indexer_inner(
     http: &HttpClientFactory,
+    resilience: &HttpResilience,
     config: &IndexerConfig,
     query: &SearchQueryParams,
 ) -> Result<Vec<RawRelease>> {
     if config.protocol == IndexerProtocol::TorrentRss {
         let feed_url = config.base_url.trim();
-        let body = send_indexer_get(http, config, feed_url, &[], Duration::from_secs(15))
-            .await
-            .map_err(anyhow::Error::from)?;
+        let body = send_indexer_get(
+            http,
+            resilience,
+            config,
+            feed_url,
+            &[],
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(anyhow::Error::from)?;
         let mut items = parse_rss_xml(&body, config.protocol).map_err(anyhow::Error::from)?;
         if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let needle = q.to_ascii_lowercase();
@@ -306,6 +356,7 @@ async fn search_indexer_inner(
     // Stage 1: Primary search (omit `q` when structured media IDs exist so strict trackers don't miss).
     let mut items = match run_indexer_query(
         http,
+        resilience,
         config,
         search_type,
         query,
@@ -316,11 +367,15 @@ async fn search_indexer_inner(
     .await
     {
         Ok(res) => res,
-        Err(err) if has_media_id && trimmed_title.is_some() && err.is_fallback_unsupported_param() => {
+        Err(err)
+            if (has_media_id || (search_type == "tvsearch" && query.season.is_some()))
+                && trimmed_title.is_some()
+                && err.is_fallback_unsupported_param() =>
+        {
             debug!(
                 indexer = %config.name,
                 error = %err,
-                "Indexer rejected structured ID search parameter; falling back to title query"
+                "Indexer rejected structured ID/tvsearch parameter; falling back"
             );
             Vec::new()
         }
@@ -339,7 +394,18 @@ async fn search_indexer_inner(
                 fallback_q.query = Some(format!("{title} {year_str}"));
             }
         }
-        match run_indexer_query(http, config, search_type, &fallback_q, true, false, false).await {
+        match run_indexer_query(
+            http,
+            resilience,
+            config,
+            search_type,
+            &fallback_q,
+            true,
+            false,
+            false,
+        )
+        .await
+        {
             Ok(res) => items = res,
             Err(err)
                 if search_type == "tvsearch"
@@ -362,14 +428,26 @@ async fn search_indexer_inner(
         && let (Some(title), Some(season)) = (trimmed_title, query.season)
     {
         let mut text_q = query.clone();
+        if text_q.categories.is_empty() {
+            text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
+        }
         text_q.query = Some(if let Some(ep) = query.episode {
             format!("{title} S{:02}E{:02}", season.max(0), ep.max(0))
         } else {
             format!("{title} S{:02}", season.max(0))
         });
-        items = run_indexer_query(http, config, "search", &text_q, true, false, true)
-            .await
-            .map_err(anyhow::Error::from)?;
+        items = run_indexer_query(
+            http,
+            resilience,
+            config,
+            "search",
+            &text_q,
+            true,
+            false,
+            true,
+        )
+        .await
+        .map_err(anyhow::Error::from)?;
     }
 
     // Apply Usenet retention filter if configured on Newznab indexers.
@@ -387,8 +465,10 @@ async fn search_indexer_inner(
     Ok(items)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_indexer_query(
     http: &HttpClientFactory,
+    resilience: &HttpResilience,
     config: &IndexerConfig,
     search_type: &str,
     query: &SearchQueryParams,
@@ -473,7 +553,16 @@ async fn run_indexer_query(
         params.push((k.as_str(), v.clone()));
     }
 
-    let xml = send_indexer_get(http, config, &endpoint, &params, Duration::from_secs(15)).await?;
+    let all_params: Vec<(&str, String)> = params;
+    let xml = send_indexer_get(
+        http,
+        resilience,
+        config,
+        &endpoint,
+        &all_params,
+        Duration::from_secs(15),
+    )
+    .await?;
     parse_rss_xml(&xml, config.protocol)
 }
 
@@ -499,7 +588,9 @@ fn decode_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
             "amp" => "&".to_string(),
             "quot" => "\"".to_string(),
             "apos" => "'".to_string(),
-            _ => String::new(),
+            "nbsp" => " ".to_string(),
+            "ndash" | "mdash" => "-".to_string(),
+            other => format!("&{other};"),
         },
     }
 }
@@ -532,7 +623,6 @@ fn check_root_error_element(
 pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, IndexerError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
     let mut depth: usize = 0;
 
     let mut caps = IndexerCapabilities {
@@ -546,7 +636,7 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
     let mut seen_cats = HashSet::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let qname = e.name();
                 let local = local_xml_name(qname.as_ref());
@@ -571,7 +661,6 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
             Err(err) => return Err(IndexerError::InvalidXml(err.to_string())),
             _ => {}
         }
-        buf.clear();
     }
 
     Ok(caps)
@@ -647,6 +736,36 @@ struct PendingRssItem {
     tvdb_id: Option<i32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemTextTag {
+    Title,
+    Guid,
+    Link,
+    Comments,
+    Size,
+    PubDate,
+}
+
+impl ItemTextTag {
+    fn from_local(local: &str) -> Option<Self> {
+        if local.eq_ignore_ascii_case("title") {
+            Some(Self::Title)
+        } else if local.eq_ignore_ascii_case("guid") {
+            Some(Self::Guid)
+        } else if local.eq_ignore_ascii_case("link") {
+            Some(Self::Link)
+        } else if local.eq_ignore_ascii_case("comments") {
+            Some(Self::Comments)
+        } else if local.eq_ignore_ascii_case("size") {
+            Some(Self::Size)
+        } else if local.eq_ignore_ascii_case("pubdate") {
+            Some(Self::PubDate)
+        } else {
+            None
+        }
+    }
+}
+
 /// Single-pass parser for Newznab/Torznab/RSS `<item>` responses (also rejects root `<error>`).
 pub fn parse_rss_xml(
     xml: &str,
@@ -654,31 +773,34 @@ pub fn parse_rss_xml(
 ) -> std::result::Result<Vec<RawRelease>, IndexerError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut buf = Vec::new();
     let mut depth: usize = 0;
 
     let dl_protocol = download_protocol_for(protocol);
     let now = Utc::now();
     let mut releases = Vec::new();
     let mut current: Option<PendingRssItem> = None;
-    let mut active_tag: Option<String> = None;
+    let mut item_depth: Option<usize> = None;
+    let mut active_tag: Option<ItemTextTag> = None;
     let mut current_text = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let qname = e.name();
                 let local = local_xml_name(qname.as_ref());
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
                 }
-                if local.eq_ignore_ascii_case("item") {
+                if local.eq_ignore_ascii_case("item") && current.is_none() {
                     current = Some(PendingRssItem::default());
+                    item_depth = Some(depth);
                     active_tag = None;
                     current_text.clear();
-                } else if let Some(ref mut item) = current {
+                } else if let (Some(item), Some(id_depth)) = (current.as_mut(), item_depth)
+                    && depth == id_depth.saturating_add(1)
+                {
                     handle_item_element_attrs(local, e, item);
-                    active_tag = Some(local.to_ascii_lowercase());
+                    active_tag = ItemTextTag::from_local(local);
                     current_text.clear();
                 }
                 depth = depth.saturating_add(1);
@@ -689,7 +811,9 @@ pub fn parse_rss_xml(
                 if depth == 0 && local.eq_ignore_ascii_case("error") {
                     check_root_error_element(e)?;
                 }
-                if let Some(ref mut item) = current {
+                if let (Some(item), Some(id_depth)) = (current.as_mut(), item_depth)
+                    && depth == id_depth.saturating_add(1)
+                {
                     handle_item_element_attrs(local, e, item);
                 }
             }
@@ -712,7 +836,10 @@ pub fn parse_rss_xml(
                 depth = depth.saturating_sub(1);
                 let qname = e.name();
                 let local = local_xml_name(qname.as_ref());
-                if local.eq_ignore_ascii_case("item") {
+                if item_depth.is_some_and(|id_depth| depth == id_depth)
+                    && local.eq_ignore_ascii_case("item")
+                {
+                    item_depth = None;
                     active_tag = None;
                     current_text.clear();
                     if let Some(item) = current.take()
@@ -720,19 +847,18 @@ pub fn parse_rss_xml(
                     {
                         releases.push(release);
                     }
-                } else if let Some(ref mut item) = current
-                    && active_tag
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(local))
+                } else if let (Some(item), Some(id_depth), Some(tag)) =
+                    (current.as_mut(), item_depth, active_tag)
+                    && depth == id_depth.saturating_add(1)
                 {
                     let trimmed = current_text.trim();
                     if !trimmed.is_empty() {
-                        match local.to_ascii_lowercase().as_str() {
-                            "title" => item.title = trimmed.to_string(),
-                            "guid" => item.guid = trimmed.to_string(),
-                            "link" => item.link = trimmed.to_string(),
-                            "comments" => item.info_url = Some(trimmed.to_string()),
-                            "size" => {
+                        match tag {
+                            ItemTextTag::Title => item.title = trimmed.to_string(),
+                            ItemTextTag::Guid => item.guid = trimmed.to_string(),
+                            ItemTextTag::Link => item.link = trimmed.to_string(),
+                            ItemTextTag::Comments => item.info_url = Some(trimmed.to_string()),
+                            ItemTextTag::Size => {
                                 if let Ok(sz) = trimmed.parse::<u64>()
                                     && sz > 0
                                     && item.size_bytes.is_none()
@@ -740,14 +866,13 @@ pub fn parse_rss_xml(
                                     item.size_bytes = Some(sz);
                                 }
                             }
-                            "pubdate" => {
+                            ItemTextTag::PubDate => {
                                 if let Some(dt) = parse_rss_datetime(trimmed) {
                                     item.published_at = Some(dt);
                                     let age = (now - dt).num_seconds() as f64 / 3600.0;
                                     item.age_hours = Some(age.max(0.0));
                                 }
                             }
-                            _ => {}
                         }
                     }
                     active_tag = None;
@@ -761,7 +886,6 @@ pub fn parse_rss_xml(
             }
             _ => {}
         }
-        buf.clear();
     }
 
     Ok(releases)
@@ -809,12 +933,24 @@ fn handle_item_element_attrs(
                 }
             }
             "seeders" => {
-                if let Ok(n) = attr_val.parse::<i32>() {
+                if let Ok(n) = attr_val.parse::<i32>()
+                    && n >= 0
+                {
                     item.seeders = Some(n);
                 }
             }
-            "peers" | "leechers" => {
-                if let Ok(n) = attr_val.parse::<i32>() {
+            "peers" => {
+                if let Ok(n) = attr_val.parse::<i32>()
+                    && n >= 0
+                {
+                    item.peers = Some(n);
+                }
+            }
+            "leechers" => {
+                if item.peers.is_none()
+                    && let Ok(n) = attr_val.parse::<i32>()
+                    && n >= 0
+                {
                     item.peers = Some(n);
                 }
             }
@@ -826,9 +962,8 @@ fn handle_item_element_attrs(
                 }
             }
             "infohash" => {
-                let clean = attr_val.to_ascii_lowercase();
-                if clean.len() >= 32 {
-                    item.info_hash = Some(clean);
+                if let Some(normalized) = normalize_infohash(attr_val) {
+                    item.info_hash = Some(normalized);
                 }
             }
             "magneturl" => {

@@ -1,17 +1,20 @@
 use std::collections::HashMap;
+use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use marquee_domain::{DownloadClientType, IndexerProtocol};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_url_secrets,
-    reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, deserialize_null_default, read_limited_json,
+    redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
 };
+use crate::resilience::HttpResilience;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,12 +41,18 @@ struct ProwlarrFieldRaw {
 #[serde(rename_all = "camelCase")]
 struct ProwlarrCapsCategoryRaw {
     pub id: i32,
+    #[serde(
+        rename = "subCategories",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub sub_categories: Vec<ProwlarrCapsCategoryRaw>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProwlarrCapsRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub categories: Vec<ProwlarrCapsCategoryRaw>,
 }
 
@@ -57,9 +66,9 @@ struct ProwlarrIndexerRaw {
     pub protocol: String,
     #[serde(default = "default_priority")]
     pub priority: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fields: Vec<ProwlarrFieldRaw>,
     #[serde(default)]
     pub capabilities: Option<ProwlarrCapsRaw>,
@@ -74,9 +83,9 @@ struct ProwlarrDownloadClientRaw {
     pub implementation: String,
     #[serde(default = "default_one")]
     pub priority: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fields: Vec<ProwlarrFieldRaw>,
 }
 
@@ -106,7 +115,7 @@ pub struct SyncedProwlarrIndexer {
     pub prowlarr_remote_labels: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SyncedProwlarrDownloadClient {
     pub name: String,
     pub enabled: bool,
@@ -122,6 +131,25 @@ pub struct SyncedProwlarrDownloadClient {
     pub priority: i32,
 }
 
+impl std::fmt::Debug for SyncedProwlarrDownloadClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedProwlarrDownloadClient")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("client_type", &self.client_type)
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("username", &self.username)
+            .field("has_secret", &self.secret.is_some())
+            .field("secret_was_masked", &self.secret_was_masked)
+            .field("movie_category", &self.movie_category)
+            .field("tv_category", &self.tv_category)
+            .field("anime_category", &self.anime_category)
+            .field("add_paused", &self.add_paused)
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProwlarrSnapshot {
     pub status: ProwlarrSystemStatus,
@@ -134,6 +162,7 @@ pub struct ProwlarrSnapshot {
 #[derive(Clone)]
 pub struct ProwlarrClient {
     http: HttpClientFactory,
+    resilience: HttpResilience,
     base_url: String,
     api_key: SecretString,
     allow_insecure_tls: bool,
@@ -146,20 +175,26 @@ impl ProwlarrClient {
         api_key: SecretString,
         allow_insecure_tls: bool,
     ) -> Result<Self> {
-        let base = base_url.into().trim().trim_end_matches('/').to_string();
-        if base.is_empty() {
+        let raw_base = base_url.into();
+        if raw_base.trim().is_empty() {
             bail!("Prowlarr base URL is required");
         }
-        reject_cloud_metadata_url(&base)?;
+        let base = validate_base_url(&raw_base, "")?;
         if api_key.expose_secret().trim().is_empty() {
             bail!("Prowlarr API key is required");
         }
         Ok(Self {
             http,
+            resilience: HttpResilience::new(),
             base_url: base,
             api_key,
             allow_insecure_tls,
         })
+    }
+
+    pub fn with_resilience(mut self, resilience: HttpResilience) -> Self {
+        self.resilience = resilience;
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -174,13 +209,16 @@ impl ProwlarrClient {
             .get_or_build_no_redirects(self.allow_insecure_tls, None)
             .await?;
 
-        let res = client
-            .get(&url)
-            .header("X-Api-Key", self.api_key.expose_secret().trim())
-            .timeout(Duration::from_secs(15))
-            .send()
+        let api_key = self.api_key.expose_secret().trim();
+        let res = self
+            .resilience
+            .send_with_retry("prowlarr", || {
+                client
+                    .get(&url)
+                    .header("X-Api-Key", api_key)
+                    .timeout(Duration::from_secs(15))
+            })
             .await
-            .map_err(|e| e.without_url())
             .with_context(|| {
                 format!(
                     "Failed to reach Prowlarr at {}",
@@ -207,16 +245,21 @@ impl ProwlarrClient {
 
     pub async fn fetch_snapshot(&self) -> Result<ProwlarrSnapshot> {
         let status = self.test_connection().await?;
-        let tags = self.fetch_tags().await?;
+        let (tags, raw_indexers, raw_clients): (
+            Vec<ProwlarrTag>,
+            Vec<ProwlarrIndexerRaw>,
+            Vec<ProwlarrDownloadClientRaw>,
+        ) = tokio::try_join!(
+            self.fetch_tags(),
+            self.get_json("/api/v1/indexer"),
+            self.get_json("/api/v1/downloadclient"),
+        )?;
+
         let tag_map: HashMap<i64, String> = tags
             .iter()
             .map(|t| (t.id, t.label.trim().to_string()))
             .filter(|(_, l)| !l.is_empty())
             .collect();
-
-        let raw_indexers: Vec<ProwlarrIndexerRaw> = self.get_json("/api/v1/indexer").await?;
-        let raw_clients: Vec<ProwlarrDownloadClientRaw> =
-            self.get_json("/api/v1/downloadclient").await?;
 
         let mut warnings = Vec::new();
         let mut indexers = Vec::with_capacity(raw_indexers.len());
@@ -233,17 +276,11 @@ impl ProwlarrClient {
                 }
             };
 
-            let mut cats: Vec<i32> = raw
-                .capabilities
-                .as_ref()
-                .map(|c| {
-                    c.categories
-                        .iter()
-                        .map(|cat| cat.id)
-                        .filter(|id| (2000..3000).contains(id) || (5000..6000).contains(id))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut cats: Vec<i32> = Vec::new();
+            if let Some(ref c) = raw.capabilities {
+                flatten_caps_categories(&c.categories, 0, &mut cats);
+            }
+            cats.retain(|id| (2000..3000).contains(id) || (5000..6000).contains(id));
             cats.sort_unstable();
             cats.dedup();
             if cats.is_empty() {
@@ -434,11 +471,16 @@ fn build_client_url_internal(
     }
 
     let host = field_str(fields, "host").context("Download client missing host")?;
-    if host.starts_with("http://") || host.starts_with("https://") {
-        return Ok(host.trim_end_matches('/').to_string());
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower.starts_with("http://") || host_lower.starts_with("https://") {
+        let trimmed = host.trim_end_matches('/').to_string();
+        reject_cloud_metadata_url(&trimmed)?;
+        Url::parse(&trimmed).context("Invalid download client host URL")?;
+        return Ok(trimmed);
     }
 
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+    let is_bare_ipv6 = host.parse::<Ipv6Addr>().is_ok();
+    let formatted_host = if is_bare_ipv6 {
         format!("[{host}]")
     } else {
         host
@@ -454,9 +496,11 @@ fn build_client_url_internal(
         DownloadClientType::Nzbget => 6789,
         DownloadClientType::TorrentBlackhole | DownloadClientType::UsenetBlackhole => 0,
     };
-    let port = field_i32(fields, "port")
-        .filter(|&p| p > 0)
-        .unwrap_or(default_port);
+    let port = match field_i32(fields, "port") {
+        Some(p) if (1..=65535).contains(&p) => p,
+        Some(p) => bail!("Download client port {p} is out of valid range (1..=65535)"),
+        None => default_port,
+    };
 
     let url_base = field_str(fields, "urlBase").or_else(|| {
         (client_type == DownloadClientType::Rtorrent).then(|| "RPC2".to_string())
@@ -468,12 +512,37 @@ fn build_client_url_internal(
         .map(|s| format!("/{s}"))
         .unwrap_or_default();
 
-    Ok(format!("{scheme}://{formatted_host}:{port}{suffix}"))
+    let built = if !is_bare_ipv6
+        && formatted_host.contains(':')
+        && !formatted_host.starts_with('[')
+    {
+        format!("{scheme}://{formatted_host}{suffix}")
+    } else {
+        format!("{scheme}://{formatted_host}:{port}{suffix}")
+    };
+    reject_cloud_metadata_url(&built)?;
+    Url::parse(&built).context("Invalid constructed download client URL")?;
+    Ok(built)
+}
+
+fn flatten_caps_categories(cats: &[ProwlarrCapsCategoryRaw], depth: usize, out: &mut Vec<i32>) {
+    if depth >= 8 {
+        return;
+    }
+    for cat in cats {
+        out.push(cat.id);
+        if !cat.sub_categories.is_empty() {
+            flatten_caps_categories(&cat.sub_categories, depth + 1, out);
+        }
+    }
 }
 
 /// Returns true if `indexer_url` matches Prowlarr's `{prowlarr_base}/{digits}/api` proxy form.
 pub fn is_prowlarr_proxy_url(indexer_url: &str, prowlarr_base: &str) -> bool {
     let base = prowlarr_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return false;
+    }
     let url = indexer_url.trim().trim_end_matches('/');
     let Some(prefix_stripped) = url
         .get(..base.len())
@@ -494,14 +563,14 @@ pub fn is_prowlarr_proxy_url(indexer_url: &str, prowlarr_base: &str) -> bool {
 }
 
 /// Tag routing check that ignores the `"prowlarr"` provenance tag so all indexers stay usable unless
-/// explicit media-routing tags were configured.
+/// explicit media-routing tags were configured. Untagged media does NOT match tag-restricted indexers.
 pub fn indexer_matches_tags(item_tags: &[i64], indexer_tags: &[(i64, &str)]) -> bool {
     let routing: Vec<i64> = indexer_tags
         .iter()
         .filter(|(_, label)| !label.trim().eq_ignore_ascii_case("prowlarr"))
         .map(|(id, _)| *id)
         .collect();
-    if routing.is_empty() || item_tags.is_empty() {
+    if routing.is_empty() {
         return true;
     }
     routing.iter().any(|id| item_tags.contains(id))

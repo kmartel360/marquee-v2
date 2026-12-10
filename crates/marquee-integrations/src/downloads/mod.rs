@@ -809,6 +809,22 @@ pub fn extract_magnet_infohash(raw_url: &str) -> Option<String> {
     v2_fallback
 }
 
+/// Normalize a standalone torrent infohash (`40`-char hex SHA1, `64`-char hex SHA256,
+/// or `32`-char RFC 4648 base32 SHA1 decoded to lowercase 40-char hex).
+pub(crate) fn normalize_infohash(raw: &str) -> Option<String> {
+    let hash = raw.trim();
+    if (hash.len() == 40 || hash.len() == 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(hash.to_ascii_lowercase());
+    }
+    if hash.len() == 32
+        && let Some(bytes) = decode_base32(hash)
+        && bytes.len() == 20
+    {
+        return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    None
+}
+
 fn decode_base32(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 5) / 8);
     let mut buffer: u32 = 0;

@@ -185,6 +185,36 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate and normalize an integration base URL: trims whitespace and trailing slashes,
+/// substitutes `default_url` when empty, enforces cloud metadata SSRF blocking, and rejects
+/// query strings or fragments that would corrupt appended API paths.
+pub fn validate_base_url(raw: &str, default_url: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let clean = if trimmed.is_empty() {
+        default_url.trim().trim_end_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    };
+    reject_cloud_metadata_url(&clean)?;
+    let parsed = Url::parse(&clean).context("Invalid base URL")?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("Base URL must not contain a query string or fragment");
+    }
+    Ok(clean)
+}
+
+/// Serde helper that treats explicit JSON `null` identically to a missing field for `Default` types.
+pub(crate) fn deserialize_null_default<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = <Option<T> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Returns true iff both URLs parse cleanly and share the exact same scheme, host, and effective port.
 /// Used to prevent test endpoints from sending stored encrypted secrets to an overridden destination host.
 pub fn same_url_origin(a: &str, b: &str) -> bool {
@@ -419,6 +449,17 @@ impl HttpClientFactory {
 
     pub async fn cached_session_invalidate(&self, key: &str) {
         self.session_cache.invalidate(key).await;
+    }
+
+    /// Invalidate a cached session token only if the stored value still matches `expected`,
+    /// preventing concurrent 401 responders from evicting a newly refreshed token.
+    pub async fn cached_session_invalidate_if_matches(&self, key: &str, expected: &str) -> bool {
+        if self.session_cache.get(key).await.as_deref() == Some(expected) {
+            self.session_cache.invalidate(key).await;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn build(&self, allow_insecure_tls: bool, explicit_proxy: Option<&str>) -> Result<Client> {

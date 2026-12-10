@@ -2,11 +2,14 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use backon::{ExponentialBuilder, Retryable};
+use chrono::{DateTime, Utc};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use moka::future::Cache;
 use reqwest::{StatusCode, header::HeaderMap};
+
+use crate::http::is_ssrf_blocked_error;
 
 const MAX_RESPONSE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
@@ -41,11 +44,23 @@ pub fn is_transient_status(status: StatusCode) -> bool {
     )
 }
 
-/// Extract a bounded `Retry-After` duration (numeric seconds) from HTTP response headers.
+/// Extract a bounded `Retry-After` duration (integer/decimal seconds or RFC 2822 HTTP-date).
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        let clamped = secs_f.min(MAX_RETRY_AFTER_SECS as f64);
+        return Some(Duration::from_secs_f64(clamped));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.with_timezone(&Utc) - Utc::now();
+        let secs = delta.num_seconds().clamp(0, MAX_RETRY_AFTER_SECS as i64) as u64;
+        return Some(Duration::from_secs(secs));
     }
     None
 }
@@ -179,5 +194,118 @@ impl HttpResilience {
             .when(TransientError::is_transient)
             .await
             .map_err(TransientError::into_inner)
+    }
+
+    /// Execute an HTTP request with bounded retry on HTTP 429 (`Retry-After`), transient 5xx/408,
+    /// and non-SSRF transport errors, dropping intermediate responses before sleeping so sockets
+    /// are returned to the pool immediately.
+    pub async fn send_with_retry<F>(
+        &self,
+        provider_label: &str,
+        mut make_req: F,
+    ) -> anyhow::Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        let total_attempts = self.retry_max_times.saturating_add(1);
+        for attempt in 0..total_attempts {
+            match make_req().send().await {
+                Ok(res) => {
+                    let status = res.status();
+                    if is_transient_status(status) && attempt + 1 < total_attempts {
+                        let exp_wait = self.backoff_delay(attempt);
+                        let wait = if status == StatusCode::TOO_MANY_REQUESTS {
+                            parse_retry_after(res.headers())
+                                .unwrap_or(exp_wait)
+                                .clamp(
+                                    self.retry_min_delay.min(Duration::from_secs(1)),
+                                    self.retry_max_delay.max(Duration::from_secs(5)),
+                                )
+                        } else {
+                            exp_wait
+                        };
+                        tracing::warn!(
+                            provider = provider_label,
+                            status = status.as_u16(),
+                            attempt = attempt + 1,
+                            wait_ms = wait.as_millis() as u64,
+                            "upstream transient HTTP status; backing off"
+                        );
+                        // Drop response immediately so the HTTP connection is released before sleeping.
+                        drop(res);
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Ok(res);
+                }
+                Err(err) => {
+                    let clean = err.without_url();
+                    if is_ssrf_blocked_error(&clean) {
+                        return Err(anyhow::Error::new(clean)
+                            .context("Blocked outbound request targeting restricted address"));
+                    }
+                    if attempt + 1 >= total_attempts {
+                        return Err(clean)
+                            .with_context(|| format!("{provider_label} HTTP request failed"));
+                    }
+                    let wait = self.backoff_delay(attempt);
+                    tracing::warn!(
+                        provider = provider_label,
+                        attempt = attempt + 1,
+                        wait_ms = wait.as_millis() as u64,
+                        error = %clean,
+                        "upstream transport error; retrying"
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+        unreachable!("send_with_retry loop returns on final attempt")
+    }
+
+    fn backoff_delay(&self, attempt: usize) -> Duration {
+        let shift = attempt.min(10) as u32;
+        let scaled = self
+            .retry_min_delay
+            .checked_mul(1u32 << shift)
+            .unwrap_or(self.retry_max_delay);
+        scaled.clamp(self.retry_min_delay, self.retry_max_delay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    #[test]
+    fn parse_retry_after_handles_int_float_and_http_date() {
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(3)));
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("1.5"),
+        );
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_secs_f64(1.5))
+        );
+
+        let future_date = (Utc::now() + chrono::Duration::seconds(10)).to_rfc2822();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_str(&future_date).unwrap(),
+        );
+        let parsed = parse_retry_after(&headers).unwrap();
+        assert!(parsed >= Duration::from_secs(7) && parsed <= Duration::from_secs(11));
+
+        let past_date = (Utc::now() - chrono::Duration::seconds(10)).to_rfc2822();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_str(&past_date).unwrap(),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(Duration::ZERO));
     }
 }

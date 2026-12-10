@@ -3,8 +3,8 @@ use marquee_domain::{DownloadClientType, DownloadProtocol, IndexerProtocol, Medi
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::indexers::{
     HttpIndexerClient, IndexerClient, IndexerConfig, ProwlarrClient, SearchQueryParams,
-    build_api_url_with_path, build_client_url, is_prowlarr_proxy_url, normalize_torznab_flag,
-    parse_rss_xml,
+    build_api_url_with_path, build_client_url, indexer_matches_tags, is_prowlarr_proxy_url,
+    normalize_torznab_flag, parse_rss_xml,
 };
 use marquee_integrations::resilience::HttpResilience;
 use secrecy::SecretString;
@@ -354,4 +354,163 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
         "http://seedbox:8080/RPC2"
     );
     assert!(parse_rss_xml("<rss/>", IndexerProtocol::Torznab).is_ok());
+}
+
+#[tokio::test]
+async fn phase_2h2a_regression_indexer_and_prowlarr_hardening() {
+    // 1. Tag routing: untagged items must NOT match tag-restricted indexers; untagged indexers match all.
+    assert!(!indexer_matches_tags(&[], &[(10, "anime"), (99, "prowlarr")]));
+    assert!(indexer_matches_tags(&[], &[(99, "prowlarr")]));
+    assert!(indexer_matches_tags(&[10], &[(10, "anime"), (99, "prowlarr")]));
+
+    // 2. RSS XML: nested <media:group>/<image> elements do not clobber <item> direct fields,
+    // unknown XML entities preserved, base32 infohash decoded, leechers doesn't clobber peers.
+    let xml = r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel><item>
+    <title>Caf&eacute; Anime &amp; Movie</title>
+    <link>https://idx.local/dl/1.torrent</link>
+    <media:group><media:title>Wrong Nested Title</media:title></media:group>
+    <image><title>Channel Logo</title><link>https://idx.local/logo.png</link></image>
+    <torznab:attr name="infohash" value="MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U" />
+    <torznab:attr name="peers" value="50" />
+    <torznab:attr name="leechers" value="8" />
+    <torznab:attr name="seeders" value="-5" />
+  </item></channel></rss>"#;
+    let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Caf&eacute; Anime & Movie");
+    assert_eq!(items[0].download_url, "https://idx.local/dl/1.torrent");
+    assert_eq!(items[0].peers, Some(50));
+    assert_eq!(items[0].seeders, None);
+    assert_eq!(
+        items[0].info_hash.as_deref(),
+        Some("6162636465666768696a6b6c6d6e6f7071727374")
+    );
+
+    // 3. Stage 3 TV fallback preserves TV categories even when configured cats include movies,
+    // and Stage 1 201 without IDs falls back to Stage 3.
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="201" description="Unsupported" />"#),
+        )
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Frieren S01E05"))
+        .and(query_param("cat", "5070"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item><title>Frieren S01E05</title><link>https://idx.local/5.torrent</link></item></channel></rss>"#,
+        ))
+        .mount(&srv)
+        .await;
+
+    let idx_cfg = IndexerConfig {
+        id: "tv-only-cats".to_string(),
+        name: "TV".to_string(),
+        protocol: IndexerProtocol::Torznab,
+        base_url: format!("{}?foo=bar", srv.uri()),
+        api_path: None,
+        api_key: Some(SecretString::new("secret123".into())),
+        categories: vec![2000, 5070],
+        rate_limit_per_min: None,
+        additional_params: Some("passkey=supersecret&free=1".to_string()),
+        retention_days: None,
+        allow_insecure_tls: false,
+    };
+    let dbg = format!("{idx_cfg:?}");
+    assert!(!dbg.contains("supersecret"));
+    assert!(!dbg.contains("secret123"));
+    assert_eq!(
+        build_api_url_with_path("https://idx.local?foo=bar", Some("/api")),
+        "https://idx.local/api?foo=bar"
+    );
+
+    let tv_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            base_url: srv.uri(),
+            additional_params: None,
+            ..idx_cfg
+        },
+    );
+    let hits = tv_client
+        .search(&SearchQueryParams {
+            query: Some("Frieren".to_string()),
+            media_type: Some(MediaType::Anime),
+            season: Some(1),
+            episode: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Frieren S01E05");
+
+    // 4. Prowlarr nested subCategories, host:port without IPv6 brackets, metadata rejection, and empty base URL check
+    let psrv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"appName":"Prowlarr"})))
+        .mount(&psrv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&psrv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 3,
+                "name": "NestedCat",
+                "protocol": "torrent",
+                "capabilities": {
+                    "categories": [
+                        { "id": 5000, "subCategories": [{ "id": 5070 }] }
+                    ]
+                }
+            }
+        ])))
+        .mount(&psrv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&psrv)
+        .await;
+
+    let prowlarr = ProwlarrClient::new(
+        HttpClientFactory::new_default(),
+        psrv.uri(),
+        SecretString::new("pkey".into()),
+        false,
+    )
+    .unwrap();
+    let snap = prowlarr.fetch_snapshot().await.unwrap();
+    assert_eq!(snap.indexers[0].categories, vec![5000, 5070]);
+
+    assert_eq!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "qbit:9090" })]
+        )
+        .unwrap(),
+        "http://qbit:9090"
+    );
+    assert!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "169.254.169.254" })]
+        )
+        .is_err()
+    );
+    assert!(!is_prowlarr_proxy_url("/12/api", ""));
 }
