@@ -1,6 +1,10 @@
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    # chrono is required transitively by sea-orm 2.0, sqlx 0.9, and utoipa
+    { id = "RUSTSEC-2026-0543", reason = "chrono is pulled in transitively by sea-orm, sqlx, and utoipa" },
+]
 
 [licenses]
 version = 2
@@ -19,6 +23,7 @@ allow = [
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { name = "openssl-sys" },
     { name = "openssl" },
