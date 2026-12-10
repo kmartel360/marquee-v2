@@ -29,9 +29,10 @@ pub use acquisition::{
     BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary, DownloadClientView,
     EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest, IndexerView,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
-    JOB_RSS_SYNC, PendingDelayedGrabView, QueueEntryView, RemotePathMappingView, RssSyncSummary,
-    SaveDownloadClientInput, SaveIndexerInput, SaveRemotePathMappingInput, SweepSummary,
-    TargetSearchResult, TrackedDownloadView,
+    JOB_RSS_SYNC, PendingDelayedGrabView, ProwlarrConfigView, ProwlarrSyncSummary,
+    ProwlarrTestResult, QueueEntryView, RemotePathMappingView, RssSyncSummary,
+    SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
+    SaveRemotePathMappingInput, SweepSummary, TargetSearchResult, TrackedDownloadView,
 };
 pub use auth::{
     ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,

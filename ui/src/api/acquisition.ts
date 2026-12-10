@@ -45,6 +45,13 @@ export type BlocklistEntryResponse = Schema<'BlocklistEntryResponse'>;
 export type BlocklistPage = Schema<'Paginated_BlocklistEntryResponse'>;
 export type AddBlocklistBody = Schema<'AddBlocklistBody'>;
 export type DeletedCountResponse = Schema<'DeletedCountResponse'>;
+export type TestDownloadClientConfigBody = Schema<'TestDownloadClientConfigBody'>;
+export type TestIndexerConfigBody = Schema<'TestIndexerConfigBody'>;
+export type ProwlarrConfigResponse = Schema<'ProwlarrConfigResponse'>;
+export type SaveProwlarrConfigBody = Schema<'SaveProwlarrConfigBody'>;
+export type ProwlarrActionBody = Schema<'ProwlarrActionBody'>;
+export type ProwlarrTestResponse = Schema<'ProwlarrTestResponse'>;
+export type ProwlarrSyncResponse = Schema<'ProwlarrSyncResponse'>;
 
 export type RemoveQueueItemOptions = NonNullable<
   QueryParams<Operation<'/api/v1/downloads/queue/{client_id}/{external_id}', 'delete'>>
@@ -78,6 +85,34 @@ export async function deleteIndexer(id: string): Promise<void> {
 /** Tests a saved indexer and returns its discovered capabilities. */
 export function testIndexer(id: string): Promise<IndexerCapabilities> {
   return api.post('/api/v1/indexers/{id}/test', { path: { id } });
+}
+
+/** Tests an unsaved (or currently-being-edited) indexer and returns discovered capabilities. */
+export function testIndexerConfig(body: TestIndexerConfigBody): Promise<IndexerCapabilities> {
+  return api.post('/api/v1/indexers/test', { body });
+}
+
+/** Resets consecutive failure counters and backoff timer on an indexer. */
+export function resetIndexerHealth(id: string): Promise<IndexerResponse> {
+  return api.post('/api/v1/indexers/{id}/reset-health', { path: { id } });
+}
+
+// ── Prowlarr sync ────────────────────────────────────────────────────────
+
+export function getProwlarrConfig(): Promise<ProwlarrConfigResponse> {
+  return api.get('/api/v1/indexers/prowlarr');
+}
+
+export function saveProwlarrConfig(body: SaveProwlarrConfigBody): Promise<ProwlarrConfigResponse> {
+  return api.put('/api/v1/indexers/prowlarr', { body });
+}
+
+export function testProwlarr(body: ProwlarrActionBody = {}): Promise<ProwlarrTestResponse> {
+  return api.post('/api/v1/indexers/prowlarr/test', { body });
+}
+
+export function syncProwlarr(body: ProwlarrActionBody = {}): Promise<ProwlarrSyncResponse> {
+  return api.post('/api/v1/indexers/prowlarr/sync', { body, timeoutMs: 120_000 });
 }
 
 /**
@@ -144,6 +179,11 @@ export async function deleteDownloadClient(id: string): Promise<void> {
 
 export function testDownloadClient(id: string): Promise<ClientTestResult> {
   return api.post('/api/v1/downloads/clients/{id}/test', { path: { id } });
+}
+
+/** Tests an unsaved (or currently-being-edited) download client connection. */
+export function testDownloadClientConfig(body: TestDownloadClientConfigBody): Promise<ClientTestResult> {
+  return api.post('/api/v1/downloads/clients/test', { body });
 }
 
 // ── Remote path mappings ─────────────────────────────────────────────────

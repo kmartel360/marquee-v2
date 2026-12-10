@@ -37,13 +37,14 @@ use marquee_integrations::http::{
 };
 use marquee_integrations::indexers::{
     HttpIndexerClient, IndexerCapabilities, IndexerClient, IndexerConfig, IndexerError,
+    ProwlarrClient,
 };
 use marquee_integrations::resilience::HttpResilience;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
 };
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -242,6 +243,63 @@ pub struct ActivityHistoryView {
     pub download_client_name: Option<String>,
     pub details: Value,
     pub created_at: DateTime<Utc>,
+}
+
+const KEY_PROWLARR_CONFIG: &str = "prowlarr.config";
+const KEY_PROWLARR_API_KEY: &str = "prowlarr.api_key";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct ProwlarrConfigStored {
+    pub base_url: String,
+    #[serde(default = "default_true_flag")]
+    pub sync_indexers: bool,
+    #[serde(default)]
+    pub sync_download_clients: bool,
+    #[serde(default)]
+    pub tag_filter: String,
+    #[serde(default)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrConfigView {
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub sync_indexers: bool,
+    pub sync_download_clients: bool,
+    pub tag_filter: String,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveProwlarrConfigInput {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub sync_indexers: bool,
+    pub sync_download_clients: bool,
+    pub tag_filter: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrTestResult {
+    pub ok: bool,
+    pub app_name: Option<String>,
+    pub version: Option<String>,
+    pub indexer_count: usize,
+    pub download_client_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrSyncSummary {
+    pub indexers_created: usize,
+    pub indexers_updated: usize,
+    pub download_clients_created: usize,
+    pub download_clients_updated: usize,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -550,6 +608,79 @@ impl AcquisitionService {
             .await;
 
         Ok(result)
+    }
+
+    /// Test an unsaved (or currently-being-edited) download client connection before saving.
+    pub async fn test_download_client_config(
+        &self,
+        existing_id: Option<DownloadClientId>,
+        client_type: DownloadClientType,
+        base_url: &str,
+        username: Option<String>,
+        secret: Option<String>,
+        ignore_tls_errors: bool,
+    ) -> Result<ClientTestResult, CoreError> {
+        let trimmed_url = base_url.trim();
+        if trimmed_url.is_empty() {
+            return Err(CoreError::validation(
+                "Base URL / path is required",
+                Some("base_url"),
+            ));
+        }
+        if !is_blackhole(client_type) {
+            validate_base_url(trimmed_url, "base_url")
+                .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
+        }
+        let resolved_secret = match secret.filter(|s| !s.trim().is_empty()) {
+            Some(s) => Some(s),
+            None => match existing_id {
+                Some(id) => {
+                    if let Some(row) = download_clients::Entity::find_by_id(id.as_i64())
+                        .one(self.db.read().conn())
+                        .await?
+                    {
+                        match row.secret_enc.as_deref() {
+                            Some(enc) => Some(
+                                self.secret_key
+                                    .decrypt_with_aad(enc, &aad_download_client(row.id))?
+                                    .expose_secret()
+                                    .to_string(),
+                            ),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            },
+        };
+        let conn = ClientConnection {
+            client_type,
+            base_url: trimmed_url.to_string(),
+            username: username.filter(|u| !u.trim().is_empty()),
+            secret: resolved_secret,
+            ignore_tls_errors,
+            completed_path: None,
+        };
+        let client = build_download_client(
+            self.http_factory.clone(),
+            "test".to_string(),
+            client_type.as_str().to_string(),
+            conn,
+        );
+        match client.test().await {
+            Ok(mut test_res) => {
+                test_res.message = redact_urls_in_text(&test_res.message);
+                Ok(test_res)
+            }
+            Err(err) => Ok(ClientTestResult {
+                ok: false,
+                client_type,
+                version: None,
+                message: redact_urls_in_text(&err.to_string()),
+            }),
+        }
     }
 
     pub async fn list_remote_path_mappings(&self) -> Result<Vec<RemotePathMappingView>, CoreError> {
@@ -925,6 +1056,356 @@ impl AcquisitionService {
                 )))
             }
         }
+    }
+
+    /// Test an unsaved (or currently-being-edited) indexer connection and return its capabilities.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn test_indexer_config(
+        &self,
+        existing_id: Option<IndexerId>,
+        protocol: IndexerProtocol,
+        base_url: &str,
+        api_path: Option<String>,
+        api_key: Option<String>,
+        allow_insecure_tls: bool,
+        additional_params: Option<String>,
+    ) -> Result<IndexerCapabilities, CoreError> {
+        let trimmed_url = base_url.trim();
+        validate_base_url(trimmed_url, "base_url")
+            .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
+        let resolved_key = match api_key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => Some(SecretString::new(k.into())),
+            None => match existing_id {
+                Some(id) => {
+                    if let Some(row) = indexers::Entity::find_by_id(id.as_i64())
+                        .one(self.db.read().conn())
+                        .await?
+                    {
+                        match row.api_key_enc.as_deref() {
+                            Some(enc) => Some(
+                                self.secret_key
+                                    .decrypt_with_aad(enc, &aad_indexer(row.id))?,
+                            ),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            },
+        };
+        let cfg = IndexerConfig {
+            id: "test".to_string(),
+            name: "test".to_string(),
+            protocol,
+            base_url: trimmed_url.to_string(),
+            api_path: Some(
+                api_path
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "/api".to_string()),
+            ),
+            api_key: resolved_key,
+            categories: Vec::new(),
+            rate_limit_per_min: Some(60),
+            additional_params,
+            retention_days: None,
+            allow_insecure_tls,
+        };
+        let client = HttpIndexerClient::new(
+            self.http_factory.clone(),
+            self.http_resilience.clone(),
+            cfg,
+        );
+        client.capabilities().await.map_err(|err| {
+            let redacted = redact_urls_in_text(&err.to_string());
+            CoreError::BadRequest(format!("Indexer capability test failed: {redacted}"))
+        })
+    }
+
+    pub async fn reset_indexer_health(&self, id: IndexerId) -> Result<IndexerView, CoreError> {
+        let now = Utc::now().fixed_offset();
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let Some(existing) = indexers::Entity::find_by_id(id.as_i64()).one(tx).await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Indexer {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let mut active: indexers::ActiveModel = existing.into();
+                    active.consecutive_failures = Set(0);
+                    active.last_error = Set(None);
+                    active.backoff_until = Set(None);
+                    active.updated_at = Set(now);
+                    active.update(tx).await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+        self.get_indexer(id).await
+    }
+
+    pub async fn get_prowlarr_config(&self) -> Result<ProwlarrConfigView, CoreError> {
+        let stored: ProwlarrConfigStored = self
+            .config_store
+            .get_json::<ProwlarrConfigStored>(KEY_PROWLARR_CONFIG)
+            .await?
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let has_api_key = self
+            .config_store
+            .get_secret(KEY_PROWLARR_API_KEY)
+            .await?
+            .is_some_and(|s| !s.expose_secret().trim().is_empty());
+        Ok(ProwlarrConfigView {
+            base_url: stored.base_url,
+            has_api_key,
+            sync_indexers: stored.sync_indexers,
+            sync_download_clients: stored.sync_download_clients,
+            tag_filter: stored.tag_filter,
+            last_synced_at: stored.last_synced_at,
+        })
+    }
+
+    pub async fn save_prowlarr_config(
+        &self,
+        input: SaveProwlarrConfigInput,
+    ) -> Result<ProwlarrConfigView, CoreError> {
+        let url = input.base_url.trim().to_string();
+        if !url.is_empty() {
+            validate_base_url(&url, "base_url")
+                .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
+        }
+        let existing: ProwlarrConfigStored = self
+            .config_store
+            .get_json::<ProwlarrConfigStored>(KEY_PROWLARR_CONFIG)
+            .await?
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let stored = ProwlarrConfigStored {
+            base_url: url,
+            sync_indexers: input.sync_indexers,
+            sync_download_clients: input.sync_download_clients,
+            tag_filter: input.tag_filter.trim().to_string(),
+            last_synced_at: existing.last_synced_at,
+        };
+        self.config_store
+            .set_json(KEY_PROWLARR_CONFIG, &stored, 1)
+            .await?;
+        if let Some(key) = input.api_key.filter(|k| !k.trim().is_empty()) {
+            let secret = SecretString::new(key.trim().to_string().into());
+            self.config_store
+                .set_secret(KEY_PROWLARR_API_KEY, &secret, 1)
+                .await?;
+        }
+        self.get_prowlarr_config().await
+    }
+
+    async fn resolve_prowlarr_client(
+        &self,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<(ProwlarrClient, String, SecretString), CoreError> {
+        let stored: ProwlarrConfigStored = self
+            .config_store
+            .get_json::<ProwlarrConfigStored>(KEY_PROWLARR_CONFIG)
+            .await?
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let resolved_url = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or(stored.base_url);
+        if resolved_url.is_empty() {
+            return Err(CoreError::validation(
+                "Prowlarr Base URL is required",
+                Some("base_url"),
+            ));
+        }
+        let secret = match api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => SecretString::new(k.to_string().into()),
+            None => self
+                .config_store
+                .get_secret(KEY_PROWLARR_API_KEY)
+                .await?
+                .filter(|s| !s.expose_secret().trim().is_empty())
+                .ok_or_else(|| {
+                    CoreError::validation("Prowlarr API key is required", Some("api_key"))
+                })?,
+        };
+        let client = ProwlarrClient::new(
+            self.http_factory.clone(),
+            &resolved_url,
+            secret.clone(),
+            false,
+        )
+        .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?
+        .with_resilience(self.http_resilience.clone());
+        Ok((client, resolved_url, secret))
+    }
+
+    pub async fn test_prowlarr_connection(
+        &self,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<ProwlarrTestResult, CoreError> {
+        let (client, _, _) = self.resolve_prowlarr_client(base_url, api_key).await?;
+        let snapshot = client.fetch_snapshot().await.map_err(|e| {
+            CoreError::BadRequest(format!(
+                "Prowlarr connection failed: {}",
+                redact_urls_in_text(&e.to_string())
+            ))
+        })?;
+        Ok(ProwlarrTestResult {
+            ok: true,
+            app_name: snapshot.status.app_name,
+            version: snapshot.status.version,
+            indexer_count: snapshot.indexers.len(),
+            download_client_count: snapshot.download_clients.len(),
+        })
+    }
+
+    pub async fn sync_prowlarr(
+        &self,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        sync_indexers: Option<bool>,
+        sync_download_clients: Option<bool>,
+    ) -> Result<ProwlarrSyncSummary, CoreError> {
+        let (client, _, prowlarr_key) = self.resolve_prowlarr_client(base_url, api_key).await?;
+        let mut stored: ProwlarrConfigStored = self
+            .config_store
+            .get_json::<ProwlarrConfigStored>(KEY_PROWLARR_CONFIG)
+            .await?
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let do_indexers = sync_indexers.unwrap_or(stored.sync_indexers);
+        let do_clients = sync_download_clients.unwrap_or(stored.sync_download_clients);
+
+        let snapshot = client.fetch_snapshot().await.map_err(|e| {
+            CoreError::BadRequest(format!(
+                "Prowlarr sync failed: {}",
+                redact_urls_in_text(&e.to_string())
+            ))
+        })?;
+
+        let mut summary = ProwlarrSyncSummary {
+            indexers_created: 0,
+            indexers_updated: 0,
+            download_clients_created: 0,
+            download_clients_updated: 0,
+            warnings: snapshot.warnings,
+        };
+
+        if do_indexers {
+            let existing = self.list_indexers().await?;
+            for remote in snapshot.indexers {
+                let matched = existing.iter().find(|e| {
+                    e.base_url.eq_ignore_ascii_case(&remote.proxy_url)
+                        || e.name.eq_ignore_ascii_case(&remote.name)
+                });
+                let input = SaveIndexerInput {
+                    name: remote.name.clone(),
+                    protocol: remote.protocol,
+                    base_url: remote.proxy_url.clone(),
+                    api_path: Some("/api".to_string()),
+                    api_key: Some(prowlarr_key.expose_secret().to_string()),
+                    categories: remote.categories,
+                    enabled: remote.enabled,
+                    enable_rss: true,
+                    enable_interactive_search: true,
+                    enable_automatic_search: true,
+                    priority: remote.priority,
+                    rate_limit_per_min: 30,
+                    minimum_seeders: remote.minimum_seeders,
+                    download_client_id: matched.and_then(|m| m.download_client_id),
+                    additional_params: None,
+                    retention_days: None,
+                    allow_insecure_tls: false,
+                    use_proxy: false,
+                    seed_ratio_limit: matched.and_then(|m| m.seed_ratio_limit),
+                    seed_time_limit_mins: matched.and_then(|m| m.seed_time_limit_mins),
+                    season_pack_seed_time_mins: matched.and_then(|m| m.season_pack_seed_time_mins),
+                    freeleech_mode: matched
+                        .map(|m| m.freeleech_mode)
+                        .unwrap_or(FreeleechMode::None),
+                    skip_stalled_strikes: matched.is_some_and(|m| m.skip_stalled_strikes),
+                };
+                if let Some(m) = matched {
+                    match self.update_indexer(m.id, input).await {
+                        Ok(_) => summary.indexers_updated += 1,
+                        Err(e) => summary
+                            .warnings
+                            .push(format!("Failed updating '{}': {e}", remote.name)),
+                    }
+                } else {
+                    match self.create_indexer(input).await {
+                        Ok(_) => summary.indexers_created += 1,
+                        Err(e) => summary
+                            .warnings
+                            .push(format!("Failed creating '{}': {e}", remote.name)),
+                    }
+                }
+            }
+        }
+
+        if do_clients {
+            let existing = self.list_download_clients().await?;
+            for remote in snapshot.download_clients {
+                let matched = existing
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&remote.name));
+                let secret = if remote.secret_was_masked {
+                    None
+                } else {
+                    remote.secret.map(|s| s.expose_secret().to_string())
+                };
+                let input = SaveDownloadClientInput {
+                    name: remote.name.clone(),
+                    client_type: remote.client_type,
+                    base_url: remote.base_url,
+                    username: remote.username,
+                    secret,
+                    category_movies: Some(remote.movie_category),
+                    category_tv: Some(remote.tv_category),
+                    category_anime: Some(remote.anime_category),
+                    priority: remote.priority,
+                    enabled: remote.enabled,
+                    remove_completed: true,
+                    remove_failed: true,
+                    add_paused: remote.add_paused,
+                    ignore_tls_errors: false,
+                    seed_relocate_path: None,
+                };
+                if let Some(m) = matched {
+                    match self.update_download_client(m.id, input).await {
+                        Ok(_) => summary.download_clients_updated += 1,
+                        Err(e) => summary
+                            .warnings
+                            .push(format!("Failed updating client '{}': {e}", remote.name)),
+                    }
+                } else {
+                    match self.create_download_client(input).await {
+                        Ok(_) => summary.download_clients_created += 1,
+                        Err(e) => summary
+                            .warnings
+                            .push(format!("Failed creating client '{}': {e}", remote.name)),
+                    }
+                }
+            }
+        }
+
+        stored.last_synced_at = Some(Utc::now());
+        let _ = self
+            .config_store
+            .set_json(KEY_PROWLARR_CONFIG, &stored, 1)
+            .await;
+
+        Ok(summary)
     }
 
     pub async fn list_blocklist(

@@ -1,17 +1,36 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { CheckCircle2, FlaskConical, Loader2, Pencil, Play, Plus, Trash2 } from 'lucide-vue-next';
+import {
+  CheckCircle2,
+  FlaskConical,
+  Loader2,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+} from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import IndexerFormModal from '@/components/settings/IndexerFormModal.vue';
 import {
   deleteIndexer,
+  getProwlarrConfig,
+  listDownloadClients,
   listIndexers,
+  resetIndexerHealth,
   runRssSync,
   runSearchSweep,
+  saveProwlarrConfig,
+  syncProwlarr,
   testIndexer,
+  testProwlarr,
+  type DownloadClientResponse,
   type IndexerResponse,
+  type ProwlarrConfigResponse,
 } from '@/api/acquisition';
 import {
   createDelayProfile,
@@ -27,14 +46,28 @@ import {
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
 
-const activeTab = ref<'indexers' | 'release' | 'delay'>('indexers');
+const activeTab = ref<'indexers' | 'prowlarr' | 'release' | 'delay'>('indexers');
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
 
 const indexers = ref<IndexerResponse[]>([]);
+const downloadClients = ref<DownloadClientResponse[]>([]);
 const releaseProfiles = ref<ReleaseProfileResponse[]>([]);
 const delayProfiles = ref<DelayProfileResponse[]>([]);
+
+// Prowlarr sync state
+const prowlarrConfig = ref<ProwlarrConfigResponse | null>(null);
+const prowlarrForm = reactive({
+  base_url: 'http://prowlarr:9696',
+  api_key: '',
+  sync_indexers: true,
+  sync_download_clients: false,
+  tag_filter: '',
+});
+const savingProwlarr = ref(false);
+const testingProwlarr = ref(false);
+const syncingProwlarr = ref(false);
 
 const testingId = ref<string | null>(null);
 const idxModalOpen = ref(false);
@@ -62,6 +95,7 @@ const deleting = ref(false);
 
 const tabs = computed(() => [
   { id: 'indexers', label: 'Indexers', count: indexers.value.length },
+  { id: 'prowlarr', label: 'Prowlarr Sync' },
   { id: 'release', label: 'Release Profiles', count: releaseProfiles.value.length },
   { id: 'delay', label: 'Delay Profiles', count: delayProfiles.value.length },
 ]);
@@ -70,18 +104,102 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [idx, rp, dp] = await Promise.all([
+    const [idx, rp, dp, clients, prow] = await Promise.all([
       listIndexers(),
       listReleaseProfiles(),
       listDelayProfiles(),
+      listDownloadClients().catch(() => [] as DownloadClientResponse[]),
+      getProwlarrConfig().catch(() => null),
     ]);
     indexers.value = idx;
     releaseProfiles.value = rp;
     delayProfiles.value = dp;
+    downloadClients.value = clients;
+    if (prow) {
+      prowlarrConfig.value = prow;
+      if (prow.base_url) prowlarrForm.base_url = prow.base_url;
+      prowlarrForm.sync_indexers = prow.sync_indexers;
+      prowlarrForm.sync_download_clients = prow.sync_download_clients;
+      prowlarrForm.tag_filter = prow.tag_filter;
+    }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load indexer settings.';
   } finally {
     loading.value = false;
+  }
+}
+
+async function handleResetHealth(i: IndexerResponse): Promise<void> {
+  testingId.value = String(i.id);
+  error.value = '';
+  feedback.value = '';
+  try {
+    await resetIndexerHealth(String(i.id));
+    feedback.value = `Reset health counters for "${i.name}".`;
+    await loadAll();
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : `Failed to reset health for "${i.name}".`;
+  } finally {
+    testingId.value = null;
+  }
+}
+
+async function handleSaveProwlarr(): Promise<void> {
+  savingProwlarr.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const saved = await saveProwlarrConfig({
+      base_url: prowlarrForm.base_url.trim(),
+      api_key: prowlarrForm.api_key.trim() || null,
+      sync_indexers: prowlarrForm.sync_indexers,
+      sync_download_clients: prowlarrForm.sync_download_clients,
+      tag_filter: prowlarrForm.tag_filter.trim(),
+    });
+    prowlarrConfig.value = saved;
+    prowlarrForm.api_key = '';
+    feedback.value = 'Saved Prowlarr configuration.';
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to save Prowlarr configuration.';
+  } finally {
+    savingProwlarr.value = false;
+  }
+}
+
+async function handleTestProwlarr(): Promise<void> {
+  testingProwlarr.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const res = await testProwlarr({
+      base_url: prowlarrForm.base_url.trim() || null,
+      api_key: prowlarrForm.api_key.trim() || null,
+    });
+    feedback.value = `Connected to ${res.app_name || 'Prowlarr'} ${res.version || ''} (${res.indexer_count} indexers, ${res.download_client_count} download clients).`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Prowlarr connection test failed.';
+  } finally {
+    testingProwlarr.value = false;
+  }
+}
+
+async function handleSyncProwlarr(): Promise<void> {
+  syncingProwlarr.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const res = await syncProwlarr({
+      base_url: prowlarrForm.base_url.trim() || null,
+      api_key: prowlarrForm.api_key.trim() || null,
+      sync_indexers: prowlarrForm.sync_indexers,
+      sync_download_clients: prowlarrForm.sync_download_clients,
+    });
+    feedback.value = `Prowlarr synced: +${res.indexers_created} new / ${res.indexers_updated} updated indexers, +${res.download_clients_created} new / ${res.download_clients_updated} updated clients.`;
+    await loadAll();
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Prowlarr sync failed.';
+  } finally {
+    syncingProwlarr.value = false;
   }
 }
 
@@ -277,10 +395,28 @@ onMounted(() => void loadAll());
               </span>
             </div>
             <div class="font-mono text-xs text-muted break-all">{{ idx.base_url }}</div>
+            <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted">
+              <span>Priority {{ idx.priority }}</span>
+              <span v-if="idx.avg_response_ms">· {{ idx.avg_response_ms }}ms avg</span>
+              <span v-if="idx.consecutive_failures > 0" class="text-warn">
+                · {{ idx.consecutive_failures }} consecutive failure(s)
+              </span>
+            </div>
             <div v-if="idx.last_error" class="font-mono text-[11px] text-err break-words">{{ idx.last_error }}</div>
           </div>
 
           <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              v-if="idx.consecutive_failures > 0 || idx.last_error || idx.backoff_until"
+              type="button"
+              class="btn btn-sm"
+              title="Reset health & backoff"
+              :disabled="testingId === String(idx.id)"
+              @click="handleResetHealth(idx)"
+            >
+              <RotateCcw class="h-3.5 w-3.5" />
+              <span>Reset</span>
+            </button>
             <button
               type="button"
               class="btn btn-sm"
@@ -300,6 +436,69 @@ onMounted(() => void loadAll());
               @click="deleteTarget = { kind: 'indexer', id: String(idx.id), label: idx.name }"
             >
               <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section v-else-if="activeTab === 'prowlarr'" class="space-y-4">
+      <div class="plate">
+        <div class="plate-header">
+          <span class="micro-label">PROWLARR INTEGRATION &amp; ONE-CLICK SYNC</span>
+          <span v-if="prowlarrConfig?.has_api_key" class="chip text-ok">API KEY SAVED</span>
+        </div>
+        <div class="plate-body space-y-4">
+          <p class="text-xs text-muted">
+            Connect your Prowlarr instance to automatically import and keep your Torznab/Newznab indexers (and optionally download clients) synced into Marquee.
+          </p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="block space-y-1">
+              <span class="micro-label">Prowlarr Base URL</span>
+              <input
+                v-model="prowlarrForm.base_url"
+                type="url"
+                placeholder="http://prowlarr:9696"
+                class="field font-mono text-base sm:text-sm"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">
+                API Key {{ prowlarrConfig?.has_api_key ? '(leave blank to keep saved)' : '' }}
+              </span>
+              <input
+                v-model="prowlarrForm.api_key"
+                type="password"
+                autocomplete="off"
+                class="field font-mono text-base sm:text-sm"
+              />
+            </label>
+          </div>
+          <div class="flex flex-wrap gap-4">
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="prowlarrForm.sync_indexers" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Sync Indexers</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="prowlarrForm.sync_download_clients" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Sync Download Clients</span>
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            <button type="button" class="btn btn-sm" :disabled="savingProwlarr" @click="handleSaveProwlarr">
+              <Loader2 v-if="savingProwlarr" class="h-3.5 w-3.5 animate-spin" />
+              <Save v-else class="h-3.5 w-3.5" />
+              <span>Save Config</span>
+            </button>
+            <button type="button" class="btn btn-sm" :disabled="testingProwlarr" @click="handleTestProwlarr">
+              <Loader2 v-if="testingProwlarr" class="h-3.5 w-3.5 animate-spin" />
+              <FlaskConical v-else class="h-3.5 w-3.5" />
+              <span>Test Connection</span>
+            </button>
+            <button type="button" class="btn btn-sm btn-primary" :disabled="syncingProwlarr" @click="handleSyncProwlarr">
+              <Loader2 v-if="syncingProwlarr" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              <span>Sync from Prowlarr</span>
             </button>
           </div>
         </div>
@@ -367,6 +566,7 @@ onMounted(() => void loadAll());
     <IndexerFormModal
       :open="idxModalOpen"
       :editing="idxEditing"
+      :download-clients="downloadClients"
       @close="idxModalOpen = false"
       @saved="loadAll()"
     />

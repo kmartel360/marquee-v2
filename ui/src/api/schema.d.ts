@@ -372,6 +372,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downloads/clients/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_download_client_config"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads/clients/{id}": {
         parameters: {
             query?: never;
@@ -724,6 +740,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/prowlarr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_prowlarr_config"];
+        put: operations["save_prowlarr_config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/prowlarr/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_prowlarr"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/indexers/prowlarr/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_prowlarr"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/rss-sync": {
         parameters: {
             query?: never;
@@ -772,6 +836,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/indexers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_indexer_config"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/indexers/{id}": {
         parameters: {
             query?: never;
@@ -786,6 +866,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_indexer"];
+        trace?: never;
+    };
+    "/api/v1/indexers/{id}/reset-health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["reset_indexer_health"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/indexers/{id}/test": {
@@ -4055,6 +4151,35 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        ProwlarrActionBody: {
+            api_key?: string | null;
+            base_url?: string | null;
+            sync_download_clients?: boolean | null;
+            sync_indexers?: boolean | null;
+        };
+        ProwlarrConfigResponse: {
+            base_url: string;
+            has_api_key: boolean;
+            /** Format: date-time */
+            last_synced_at?: string | null;
+            sync_download_clients: boolean;
+            sync_indexers: boolean;
+            tag_filter: string;
+        };
+        ProwlarrSyncResponse: {
+            download_clients_created: number;
+            download_clients_updated: number;
+            indexers_created: number;
+            indexers_updated: number;
+            warnings: string[];
+        };
+        ProwlarrTestResponse: {
+            app_name?: string | null;
+            download_client_count: number;
+            indexer_count: number;
+            ok: boolean;
+            version?: string | null;
+        };
         /** @example 1 */
         QualityDefinitionId: string;
         QualityDefinitionResponse: {
@@ -4355,6 +4480,13 @@ export interface components {
             name: string;
             repo_url: string;
         };
+        SaveProwlarrConfigBody: {
+            api_key?: string | null;
+            base_url: string;
+            sync_download_clients?: boolean;
+            sync_indexers?: boolean;
+            tag_filter?: string;
+        };
         SaveQualityProfileBody: {
             /** Format: int32 */
             cutoff_format_score?: number;
@@ -4581,6 +4713,23 @@ export interface components {
             query_used: string;
             releases: components["schemas"]["EvaluatedReleaseResponse"][];
             version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        TestDownloadClientConfigBody: {
+            base_url: string;
+            client_type: components["schemas"]["DownloadClientType"];
+            id?: components["schemas"]["DownloadClientId"] | null;
+            ignore_tls_errors?: boolean;
+            secret?: string | null;
+            username?: string | null;
+        };
+        TestIndexerConfigBody: {
+            additional_params?: string | null;
+            allow_insecure_tls?: boolean;
+            api_key?: string | null;
+            api_path?: string | null;
+            base_url: string;
+            id?: components["schemas"]["IndexerId"] | null;
+            protocol: components["schemas"]["IndexerProtocol"];
         };
         TestTmdbBody: {
             api_key?: string | null;
@@ -5805,6 +5954,30 @@ export interface operations {
             };
         };
     };
+    test_download_client_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestDownloadClientConfigBody"];
+            };
+        };
+        responses: {
+            /** @description Unsaved download client test result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientTestResult"];
+                };
+            };
+        };
+    };
     get_download_client: {
         parameters: {
             query?: never;
@@ -6626,6 +6799,98 @@ export interface operations {
             };
         };
     };
+    get_prowlarr_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Prowlarr sync configuration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProwlarrConfigResponse"];
+                };
+            };
+        };
+    };
+    save_prowlarr_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveProwlarrConfigBody"];
+            };
+        };
+        responses: {
+            /** @description Updated Prowlarr sync configuration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProwlarrConfigResponse"];
+                };
+            };
+        };
+    };
+    sync_prowlarr: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProwlarrActionBody"];
+            };
+        };
+        responses: {
+            /** @description Prowlarr sync summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProwlarrSyncResponse"];
+                };
+            };
+        };
+    };
+    test_prowlarr: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProwlarrActionBody"];
+            };
+        };
+        responses: {
+            /** @description Prowlarr connection test result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProwlarrTestResponse"];
+                };
+            };
+        };
+    };
     trigger_rss_sync: {
         parameters: {
             query?: never;
@@ -6686,6 +6951,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    test_indexer_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestIndexerConfigBody"];
+            };
+        };
+        responses: {
+            /** @description Unsaved indexer capability test result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerCapabilities"];
                 };
             };
         };
@@ -6760,6 +7049,29 @@ export interface operations {
         };
         responses: {
             /** @description Indexer updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexerResponse"];
+                };
+            };
+        };
+    };
+    reset_indexer_health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Indexer ID */
+                id: components["schemas"]["IndexerId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Indexer health reset */
             200: {
                 headers: {
                     [name: string]: unknown;

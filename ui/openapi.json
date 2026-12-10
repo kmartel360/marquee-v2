@@ -1293,6 +1293,47 @@
         ]
       }
     },
+    "/api/v1/downloads/clients/test": {
+      "post": {
+        "tags": [
+          "Downloads"
+        ],
+        "operationId": "test_download_client_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestDownloadClientConfigBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Unsaved download client test result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientTestResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/downloads/clients/{id}": {
       "get": {
         "tags": [
@@ -2752,6 +2793,158 @@
         ]
       }
     },
+    "/api/v1/indexers/prowlarr": {
+      "get": {
+        "tags": [
+          "Indexers"
+        ],
+        "operationId": "get_prowlarr_config",
+        "responses": {
+          "200": {
+            "description": "Prowlarr sync configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProwlarrConfigResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Indexers"
+        ],
+        "operationId": "save_prowlarr_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveProwlarrConfigBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated Prowlarr sync configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProwlarrConfigResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/indexers/prowlarr/sync": {
+      "post": {
+        "tags": [
+          "Indexers"
+        ],
+        "operationId": "sync_prowlarr",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProwlarrActionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Prowlarr sync summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProwlarrSyncResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/indexers/prowlarr/test": {
+      "post": {
+        "tags": [
+          "Indexers"
+        ],
+        "operationId": "test_prowlarr",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProwlarrActionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Prowlarr connection test result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProwlarrTestResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/indexers/rss-sync": {
       "post": {
         "tags": [
@@ -2837,6 +3030,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/indexers/test": {
+      "post": {
+        "tags": [
+          "Indexers"
+        ],
+        "operationId": "test_indexer_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestIndexerConfigBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Unsaved indexer capability test result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerCapabilities"
                 }
               }
             }
@@ -2968,6 +3202,48 @@
         "responses": {
           "200": {
             "description": "Indexer updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/indexers/{id}/reset-health": {
+      "post": {
+        "tags": [
+          "Indexers"
+        ],
+        "operationId": "reset_indexer_health",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Indexer ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IndexerId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Indexer health reset",
             "content": {
               "application/json": {
                 "schema": {
@@ -16212,6 +16488,136 @@
           }
         }
       },
+      "ProwlarrActionBody": {
+        "type": "object",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sync_download_clients": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sync_indexers": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "ProwlarrConfigResponse": {
+        "type": "object",
+        "required": [
+          "base_url",
+          "has_api_key",
+          "sync_indexers",
+          "sync_download_clients",
+          "tag_filter"
+        ],
+        "properties": {
+          "base_url": {
+            "type": "string"
+          },
+          "has_api_key": {
+            "type": "boolean"
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "sync_download_clients": {
+            "type": "boolean"
+          },
+          "sync_indexers": {
+            "type": "boolean"
+          },
+          "tag_filter": {
+            "type": "string"
+          }
+        }
+      },
+      "ProwlarrSyncResponse": {
+        "type": "object",
+        "required": [
+          "indexers_created",
+          "indexers_updated",
+          "download_clients_created",
+          "download_clients_updated",
+          "warnings"
+        ],
+        "properties": {
+          "download_clients_created": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "download_clients_updated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexers_created": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexers_updated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProwlarrTestResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "indexer_count",
+          "download_client_count"
+        ],
+        "properties": {
+          "app_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "download_client_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexer_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "QualityDefinitionId": {
         "type": "string",
         "example": "1"
@@ -17292,6 +17698,32 @@
           }
         }
       },
+      "SaveProwlarrConfigBody": {
+        "type": "object",
+        "required": [
+          "base_url"
+        ],
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "sync_download_clients": {
+            "type": "boolean"
+          },
+          "sync_indexers": {
+            "type": "boolean"
+          },
+          "tag_filter": {
+            "type": "string"
+          }
+        }
+      },
       "SaveQualityProfileBody": {
         "type": "object",
         "required": [
@@ -18089,6 +18521,92 @@
           },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "TestDownloadClientConfigBody": {
+        "type": "object",
+        "required": [
+          "client_type",
+          "base_url"
+        ],
+        "properties": {
+          "base_url": {
+            "type": "string"
+          },
+          "client_type": {
+            "$ref": "#/components/schemas/DownloadClientType"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DownloadClientId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ignore_tls_errors": {
+            "type": "boolean"
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TestIndexerConfigBody": {
+        "type": "object",
+        "required": [
+          "protocol",
+          "base_url"
+        ],
+        "properties": {
+          "additional_params": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IndexerId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/IndexerProtocol"
           }
         }
       },

@@ -16,8 +16,9 @@ use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
     DownloadClientView, EnqueueJobRequest, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest,
     IndexerView, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_RSS_SYNC,
-    PendingDelayedGrabView, QueueEntryView, RemotePathMappingView, SaveDownloadClientInput,
-    SaveIndexerInput, SaveRemotePathMappingInput, TargetSearchResult, TrackedDownloadView,
+    PendingDelayedGrabView, ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult,
+    QueueEntryView, RemotePathMappingView, SaveDownloadClientInput, SaveIndexerInput,
+    SaveProwlarrConfigInput, SaveRemotePathMappingInput, TargetSearchResult, TrackedDownloadView,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::quality::MatchedFormat;
@@ -1517,15 +1518,303 @@ async fn clear_blocklist(
     Ok(Json(DeletedCountResponse { deleted }))
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TestDownloadClientConfigBody {
+    pub id: Option<DownloadClientId>,
+    pub client_type: DownloadClientType,
+    pub base_url: String,
+    pub username: Option<String>,
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub ignore_tls_errors: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TestIndexerConfigBody {
+    pub id: Option<IndexerId>,
+    pub protocol: IndexerProtocol,
+    pub base_url: String,
+    pub api_path: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+    pub additional_params: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProwlarrConfigResponse {
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub sync_indexers: bool,
+    pub sync_download_clients: bool,
+    pub tag_filter: String,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+impl From<ProwlarrConfigView> for ProwlarrConfigResponse {
+    fn from(v: ProwlarrConfigView) -> Self {
+        Self {
+            base_url: v.base_url,
+            has_api_key: v.has_api_key,
+            sync_indexers: v.sync_indexers,
+            sync_download_clients: v.sync_download_clients,
+            tag_filter: v.tag_filter,
+            last_synced_at: v.last_synced_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SaveProwlarrConfigBody {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_indexers: bool,
+    #[serde(default)]
+    pub sync_download_clients: bool,
+    #[serde(default)]
+    pub tag_filter: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ProwlarrActionBody {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub sync_indexers: Option<bool>,
+    pub sync_download_clients: Option<bool>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProwlarrTestResponse {
+    pub ok: bool,
+    pub app_name: Option<String>,
+    pub version: Option<String>,
+    pub indexer_count: usize,
+    pub download_client_count: usize,
+}
+
+impl From<ProwlarrTestResult> for ProwlarrTestResponse {
+    fn from(v: ProwlarrTestResult) -> Self {
+        Self {
+            ok: v.ok,
+            app_name: v.app_name,
+            version: v.version,
+            indexer_count: v.indexer_count,
+            download_client_count: v.download_client_count,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProwlarrSyncResponse {
+    pub indexers_created: usize,
+    pub indexers_updated: usize,
+    pub download_clients_created: usize,
+    pub download_clients_updated: usize,
+    pub warnings: Vec<String>,
+}
+
+impl From<ProwlarrSyncSummary> for ProwlarrSyncResponse {
+    fn from(v: ProwlarrSyncSummary) -> Self {
+        Self {
+            indexers_created: v.indexers_created,
+            indexers_updated: v.indexers_updated,
+            download_clients_created: v.download_clients_created,
+            download_clients_updated: v.download_clients_updated,
+            warnings: v.warnings,
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/downloads/clients/test",
+    tag = "Downloads",
+    request_body = TestDownloadClientConfigBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Unsaved download client test result", body = ClientTestResult))
+)]
+async fn test_download_client_config(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<TestDownloadClientConfigBody>,
+) -> Result<Json<ClientTestResult>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .acquisition
+        .test_download_client_config(
+            body.id,
+            body.client_type,
+            &body.base_url,
+            body.username,
+            body.secret,
+            body.ignore_tls_errors,
+        )
+        .await?;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    post,
+    path = "/indexers/test",
+    tag = "Indexers",
+    request_body = TestIndexerConfigBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Unsaved indexer capability test result", body = IndexerCapabilities))
+)]
+async fn test_indexer_config(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<TestIndexerConfigBody>,
+) -> Result<Json<IndexerCapabilities>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let caps = state
+        .runtime
+        .acquisition
+        .test_indexer_config(
+            body.id,
+            body.protocol,
+            &body.base_url,
+            body.api_path,
+            body.api_key,
+            body.allow_insecure_tls,
+            body.additional_params,
+        )
+        .await?;
+    Ok(Json(caps))
+}
+
+#[utoipa::path(
+    post,
+    path = "/indexers/{id}/reset-health",
+    tag = "Indexers",
+    params(("id" = IndexerId, Path, description = "Indexer ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Indexer health reset", body = IndexerResponse))
+)]
+async fn reset_indexer_health(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<IndexerResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let updated = state
+        .runtime
+        .acquisition
+        .reset_indexer_health(IndexerId::new(id))
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/indexers/prowlarr",
+    tag = "Indexers",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Prowlarr sync configuration", body = ProwlarrConfigResponse))
+)]
+async fn get_prowlarr_config(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<ProwlarrConfigResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let cfg = state.runtime.acquisition.get_prowlarr_config().await?;
+    Ok(Json(cfg.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/indexers/prowlarr",
+    tag = "Indexers",
+    request_body = SaveProwlarrConfigBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Updated Prowlarr sync configuration", body = ProwlarrConfigResponse))
+)]
+async fn save_prowlarr_config(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<SaveProwlarrConfigBody>,
+) -> Result<Json<ProwlarrConfigResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let cfg = state
+        .runtime
+        .acquisition
+        .save_prowlarr_config(SaveProwlarrConfigInput {
+            base_url: body.base_url,
+            api_key: body.api_key,
+            sync_indexers: body.sync_indexers,
+            sync_download_clients: body.sync_download_clients,
+            tag_filter: body.tag_filter,
+        })
+        .await?;
+    Ok(Json(cfg.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/indexers/prowlarr/test",
+    tag = "Indexers",
+    request_body = ProwlarrActionBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Prowlarr connection test result", body = ProwlarrTestResponse))
+)]
+async fn test_prowlarr(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<ProwlarrActionBody>,
+) -> Result<Json<ProwlarrTestResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .acquisition
+        .test_prowlarr_connection(body.base_url.as_deref(), body.api_key.as_deref())
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/indexers/prowlarr/sync",
+    tag = "Indexers",
+    request_body = ProwlarrActionBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Prowlarr sync summary", body = ProwlarrSyncResponse))
+)]
+async fn sync_prowlarr(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<ProwlarrActionBody>,
+) -> Result<Json<ProwlarrSyncResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let summary = state
+        .runtime
+        .acquisition
+        .sync_prowlarr(
+            body.base_url.as_deref(),
+            body.api_key.as_deref(),
+            body.sync_indexers,
+            body.sync_download_clients,
+        )
+        .await?;
+    Ok(Json(summary.into()))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_indexers, create_indexer))
+        .routes(routes!(test_indexer_config))
+        .routes(routes!(get_prowlarr_config, save_prowlarr_config))
+        .routes(routes!(test_prowlarr))
+        .routes(routes!(sync_prowlarr))
         .routes(routes!(search_indexers))
         .routes(routes!(trigger_rss_sync))
         .routes(routes!(trigger_missing_sweep))
         .routes(routes!(get_indexer, update_indexer, delete_indexer))
         .routes(routes!(test_indexer))
+        .routes(routes!(reset_indexer_health))
         .routes(routes!(list_download_clients, create_download_client))
+        .routes(routes!(test_download_client_config))
         .routes(routes!(
             get_download_client,
             update_download_client,

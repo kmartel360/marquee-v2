@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, Trash2 } from 'lucide-vue-next';
+import { CheckCircle2, FlaskConical, FolderSearch, Loader2, Pencil, Plus, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import DownloadClientFormModal from '@/components/settings/DownloadClientFormModal.vue';
 import {
@@ -30,6 +31,7 @@ const clientEditing = ref<DownloadClientResponse | null>(null);
 
 const mappingForm = reactive({ host: '', remote_path: '', local_path: '' });
 const savingMapping = ref(false);
+const showMappingBrowser = ref(false);
 
 const deleteTarget = ref<{ kind: 'client' | 'mapping'; id: string; label: string } | null>(null);
 const deleting = ref(false);
@@ -198,8 +200,19 @@ onMounted(() => void loadAll());
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <input v-model="mappingForm.host" type="text" class="field font-mono text-base sm:text-sm" placeholder="Host (e.g. qbittorrent)" required />
           <input v-model="mappingForm.remote_path" type="text" class="field font-mono text-base sm:text-sm" placeholder="Remote path (/downloads)" required />
-          <input v-model="mappingForm.local_path" type="text" class="field font-mono text-base sm:text-sm" placeholder="Local path (/data/torrents)" required />
+          <div class="flex gap-1.5">
+            <input v-model="mappingForm.local_path" type="text" class="field flex-1 font-mono text-base sm:text-sm" placeholder="Local path (/data/torrents)" required />
+            <button type="button" class="btn btn-sm shrink-0" title="Browse local path" @click="showMappingBrowser = !showMappingBrowser">
+              <FolderSearch class="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
+        <FolderBrowser
+          v-if="showMappingBrowser"
+          :initial-path="mappingForm.local_path || '/'"
+          @select="(p) => { mappingForm.local_path = p; showMappingBrowser = false; }"
+          @cancel="showMappingBrowser = false"
+        />
         <div class="flex justify-end">
           <button type="submit" class="btn btn-primary btn-sm" :disabled="savingMapping">
             <Plus class="h-3.5 w-3.5" />

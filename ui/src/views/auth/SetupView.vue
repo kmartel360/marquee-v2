@@ -768,6 +768,7 @@ onMounted(() => {
     />
     <IndexerFormModal
       :open="indexerModalOpen"
+      :download-clients="clients"
       @close="indexerModalOpen = false"
       @saved="loadWizardResources()"
     />
