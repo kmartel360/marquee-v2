@@ -5,14 +5,21 @@ pub mod config_store;
 pub mod crypto;
 pub mod error;
 pub mod events;
+pub mod external_auth;
+pub mod iam;
 pub mod importer;
 pub mod jobs;
 pub mod libraries;
 pub mod media_fs;
+pub mod media_servers;
+pub mod notifications;
 pub mod outbox;
 pub mod quality;
+pub mod read_models;
 pub mod runtime;
 pub mod scanner;
+pub mod settings;
+pub mod system;
 pub mod tags;
 pub mod targets;
 
@@ -40,6 +47,15 @@ pub use config_store::ConfigStore;
 pub use crypto::{SecretKey, SecretKeySource};
 pub use error::CoreError;
 pub use events::{DomainEvent, EventBus};
+pub use external_auth::{
+    AuthProvidersSummary, ExternalAuthService, OidcStartResponse, PlexLoginPinResponse,
+    PlexLoginPollResponse,
+};
+pub use iam::{
+    AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
+    JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, PermissionOverrideInput, RoleView, SaveRoleInput,
+    SessionView, UpdateUserInput, UserIdentityView, UserView,
+};
 pub use importer::{
     ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_RECYCLE_BIN_CLEANUP,
     OrganizeApplyReport, OrganizePreviewItem,
@@ -56,8 +72,17 @@ pub use media_fs::{
     CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
     OUTBOX_TOPIC_NOTIFICATION_DISPATCH, RecycleBinCleanupSummary, TransferMode, TransferOutcome,
 };
+pub use media_servers::{
+    MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,
+    SaveMediaServerInput,
+};
+pub use notifications::{
+    NotificationChannelView, NotificationDispatchOutcome, NotificationOutboxHandler,
+    NotificationService, SaveNotificationChannelInput,
+};
 pub use outbox::{
     LoggingOutboxHandler, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput, OutboxHandler,
+    RoutingOutboxHandler,
 };
 pub use quality::{
     CustomFormatView, DelayProfileView, JOB_RECOMPUTE_PROFILE_CUTOFFS, PreferredProtocol,
@@ -66,10 +91,29 @@ pub use quality::{
     SaveQualityProfileInput, SaveReleaseProfileInput, SyncApplySummary,
     UpdateQualityDefinitionInput,
 };
+pub use read_models::{
+    BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
+    DashboardSummary, DiscoverEntryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
+    ReadModelService, SaveVirtualLibraryInput, ScrubberBucket, SortDirection, VirtualLibraryRules,
+    VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
+};
 pub use runtime::AppRuntime;
 pub use scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, LibraryScanReport, ScanOptions, ScannerService,
     TargetScanReport, UnmatchedFile,
+};
+pub use settings::{
+    AuthSecrets, AuthSettings, AuthSettingsView, AutomationSettings, CONFIG_KEY_AUTH,
+    CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
+    CONFIG_KEY_METADATA_SECRETS, ForwardAuthConfig, GeneralSettings, JOB_ANIME_MAPPING_SYNC,
+    JellyfinAuthConfig, MetadataSecrets, MetadataSettings, MetadataSettingsView, OidcPublicConfig,
+    PlexAuthConfig, SettingsService, TvMazeTestOutcome, UpdateAuthSettingsInput,
+    UpdateMetadataSettingsInput,
+};
+pub use system::{
+    BackupEntryView, BackupRestoreSummary, DiskSpaceView, FsBrowseResult, FsEntryView,
+    HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView, LogTailView,
+    SystemDiagnosticsView, SystemService, SystemStatusView,
 };
 pub use tags::{TagService, TagSummary};
 pub use targets::{

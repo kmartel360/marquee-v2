@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,16 +24,27 @@ use crate::acquisition::{
 use crate::auth::AuthService;
 use crate::catalog::CatalogService;
 use crate::config_store::ConfigStore;
-use crate::crypto::SecretKey;
+use crate::crypto::{SecretKey, SecretKeySource};
 use crate::events::EventBus;
+use crate::external_auth::ExternalAuthService;
+use crate::iam::{
+    AuditLogPruningJobHandler, IamService, JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP,
+    SessionCleanupJobHandler,
+};
 use crate::importer::{ImportService, JOB_RECYCLE_BIN_CLEANUP, RecycleBinCleanupJobHandler};
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
-use crate::outbox::OutboxDispatcher;
+use crate::media_fs::{OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH};
+use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
+use crate::notifications::{NotificationOutboxHandler, NotificationService};
+use crate::outbox::{OutboxDispatcher, OutboxHandler, RoutingOutboxHandler};
 use crate::quality::{JOB_RECOMPUTE_PROFILE_CUTOFFS, QualityService};
+use crate::read_models::ReadModelService;
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, LibraryScanJobHandler, ScannerService,
 };
+use crate::settings::{AnimeMappingSyncJobHandler, JOB_ANIME_MAPPING_SYNC, SettingsService};
+use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
 use crate::tags::TagService;
 use crate::targets::TargetService;
 
@@ -74,6 +86,13 @@ pub struct AppRuntime {
     pub scanner: ScannerService,
     pub importer: ImportService,
     pub acquisition: AcquisitionService,
+    pub media_servers: MediaServerService,
+    pub notifications: NotificationService,
+    pub settings: SettingsService,
+    pub system: SystemService,
+    pub read_models: ReadModelService,
+    pub iam: IamService,
+    pub external_auth: ExternalAuthService,
     pub http_factory: HttpClientFactory,
     pub http_resilience: HttpResilience,
     pub jobs: JobEngine,
@@ -95,6 +114,27 @@ impl AppRuntime {
         secret_key: Arc<SecretKey>,
         http_factory: HttpClientFactory,
     ) -> Self {
+        let data_dir = std::env::var("MARQUEE_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("./data"));
+        let source = secret_key.source;
+        Self::with_options(
+            db,
+            secret_key,
+            source,
+            http_factory,
+            data_dir,
+        )
+    }
+
+    pub fn with_options(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+    ) -> Self {
+        let started_at = Utc::now();
         let tasks = TaskTracker::new();
         let events = EventBus::new();
         let config_store = ConfigStore::new(db.clone(), secret_key.clone());
@@ -133,6 +173,27 @@ impl AppRuntime {
             http_factory.clone(),
             http_resilience.clone(),
         );
+        let media_servers =
+            MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone());
+        let notifications =
+            NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone());
+        let settings = SettingsService::new(config_store.clone(), http_factory.clone());
+        let system = SystemService::new(
+            db.clone(),
+            settings.clone(),
+            started_at,
+            secret_key_source,
+            data_dir,
+        );
+        let read_models =
+            ReadModelService::new(db.clone(), settings.clone(), http_factory.clone());
+        let iam = IamService::new(db.clone(), auth.clone());
+        let external_auth = ExternalAuthService::new(
+            db.clone(),
+            auth.clone(),
+            settings.clone(),
+            http_factory.clone(),
+        );
 
         jobs.register_handler_sync(
             JOB_RECOMPUTE_PROFILE_CUTOFFS,
@@ -151,6 +212,10 @@ impl AppRuntime {
             JOB_PROCESS_DELAYED_GRABS,
             Arc::new(ProcessDelayedGrabsJobHandler),
         );
+        jobs.register_handler_sync(JOB_ANIME_MAPPING_SYNC, Arc::new(AnimeMappingSyncJobHandler));
+        jobs.register_handler_sync(JOB_CONFIG_BACKUP, Arc::new(ConfigBackupJobHandler));
+        jobs.register_handler_sync(JOB_SESSION_CLEANUP, Arc::new(SessionCleanupJobHandler));
+        jobs.register_handler_sync(JOB_AUDIT_LOG_PRUNING, Arc::new(AuditLogPruningJobHandler));
 
         Self {
             db,
@@ -165,6 +230,13 @@ impl AppRuntime {
             scanner,
             importer,
             acquisition,
+            media_servers,
+            notifications,
+            settings,
+            system,
+            read_models,
+            iam,
+            external_auth,
             http_factory,
             http_resilience,
             jobs,
@@ -173,8 +245,24 @@ impl AppRuntime {
             shutdown: CancellationToken::new(),
             tasks,
             ffprobe_semaphore,
-            started_at: Utc::now(),
+            started_at,
         }
+    }
+
+    /// Build the default topic-routing `OutboxHandler` wired to `MediaServerService`
+    /// and `NotificationService`.
+    pub fn default_outbox_handler(&self) -> Arc<dyn OutboxHandler> {
+        Arc::new(
+            RoutingOutboxHandler::new()
+                .register(
+                    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                    Arc::new(MediaServerOutboxHandler::new(self.media_servers.clone())),
+                )
+                .register(
+                    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+                    Arc::new(NotificationOutboxHandler::new(self.notifications.clone())),
+                ),
+        )
     }
 
     /// Initiate cooperative shutdown and wait up to `drain_timeout` for background

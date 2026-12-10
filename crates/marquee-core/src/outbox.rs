@@ -56,6 +56,35 @@ impl OutboxHandler for LoggingOutboxHandler {
     }
 }
 
+/// Routes outbox events by topic name to registered `OutboxHandler` implementations.
+#[derive(Default)]
+pub struct RoutingOutboxHandler {
+    handlers: HashMap<String, Arc<dyn OutboxHandler>>,
+}
+
+impl RoutingOutboxHandler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(mut self, topic: impl Into<String>, handler: Arc<dyn OutboxHandler>) -> Self {
+        self.handlers.insert(topic.into(), handler);
+        self
+    }
+}
+
+#[async_trait]
+impl OutboxHandler for RoutingOutboxHandler {
+    async fn dispatch(&self, topic: &str, payload: &Value) -> Result<(), anyhow::Error> {
+        if let Some(handler) = self.handlers.get(topic) {
+            handler.dispatch(topic, payload).await
+        } else {
+            tracing::debug!(topic = %topic, "unhandled outbox topic; ignoring");
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OutboxDispatcher {
     db: DbPools,

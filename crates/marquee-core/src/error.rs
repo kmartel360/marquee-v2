@@ -24,6 +24,9 @@ pub enum CoreError {
     #[error("{0}")]
     Conflict(String),
 
+    #[error("{0}")]
+    External(String),
+
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }

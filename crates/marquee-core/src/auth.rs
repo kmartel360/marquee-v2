@@ -930,6 +930,80 @@ impl AuthService {
             .await?;
         Ok(affected)
     }
+
+    pub async fn hash_password_for_user(&self, password: &str) -> Result<String, CoreError> {
+        if password.len() < 8 {
+            return Err(CoreError::validation(
+                "Password must be at least 8 characters",
+                Some("password"),
+            ));
+        }
+        self.hash_password_offloaded(password).await
+    }
+
+    /// Issue a new session for an already-authenticated user (e.g. OIDC, Plex, Jellyfin, Forward-Auth).
+    pub async fn issue_session_for_user(
+        &self,
+        user_id: UserId,
+        provider: &str,
+        ip: Option<String>,
+        ua: Option<String>,
+        lifetime_days: Option<i64>,
+    ) -> Result<(AuthPrincipal, String), CoreError> {
+        let raw_token = generate_opaque_token();
+        let token_hash = sha256_hex(&raw_token);
+        let session_id = SessionId::new_v4();
+        let now = Utc::now();
+        let days = lifetime_days.unwrap_or(SESSION_LIFETIME_DAYS).clamp(1, 365);
+        let expires_at = now + chrono::Duration::days(days);
+        let provider_owned = provider.to_string();
+        let uid_str = user_id.to_string();
+
+        let principal = self
+            .db
+            .write_tx(|tx| {
+                let token_hash = token_hash.clone();
+                let ip = ip.clone();
+                let ua = ua.clone();
+                let provider = provider_owned.clone();
+                let uid_str = uid_str.clone();
+                Box::pin(async move {
+                    let user = users::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("User {user_id} not found")))?;
+                    if user.disabled {
+                        return Err(CoreError::Unauthorized("Account is disabled".to_string()));
+                    }
+                    let principal = load_principal_conn(tx, &user).await?;
+                    sessions::ActiveModel {
+                        id: Set(session_id.to_string()),
+                        user_id: Set(user.id.clone()),
+                        token_hash: Set(token_hash),
+                        ip_address: Set(ip.clone()),
+                        user_agent: Set(ua.clone()),
+                        expires_at: Set(expires_at.fixed_offset()),
+                        created_at: Set(now.fixed_offset()),
+                    }
+                    .insert(tx)
+                    .await?;
+                    record_audit_tx(
+                        tx,
+                        Some(&user.id),
+                        "auth.login",
+                        Some(&provider),
+                        ip.as_deref(),
+                        ua.as_deref(),
+                        None,
+                    )
+                    .await?;
+                    Ok::<AuthPrincipal, CoreError>(principal)
+                })
+            })
+            .await?;
+
+        Ok((principal, raw_token))
+    }
 }
 
 pub async fn ensure_not_last_admin(
@@ -991,7 +1065,7 @@ pub async fn ensure_not_last_admin(
     Ok(())
 }
 
-async fn load_principal_conn<C: ConnectionTrait>(
+pub(crate) async fn load_principal_conn<C: ConnectionTrait>(
     conn: &C,
     user: &users::Model,
 ) -> Result<AuthPrincipal, CoreError> {
@@ -1071,7 +1145,7 @@ async fn load_principal_conn<C: ConnectionTrait>(
     })
 }
 
-async fn record_audit_tx(
+pub(crate) async fn record_audit_tx(
     tx: &DatabaseTransaction,
     user_id: Option<&str>,
     event_type: &str,

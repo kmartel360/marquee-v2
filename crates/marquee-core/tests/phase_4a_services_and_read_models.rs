@@ -1,0 +1,946 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use serde_json::json;
+use tempfile::TempDir;
+use wiremock::matchers::{header_exists, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use marquee_core::{
+    AppRuntime, AuditLogFilter, AutomationSettings, BrowseSortField, CreateLibraryInput,
+    CreateUserInput, CreateVersionTargetInput, GeneralSettings, ImportFileRequest, ImportMode,
+    LibraryBrowseQuery, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+    OutboxDispatcher, OutboxEventInput, PermissionOverrideInput, SaveMediaServerInput,
+    SaveNotificationChannelInput, SaveQualityProfileInput, SaveRoleInput, SaveVirtualLibraryInput,
+    SecretKey, SetupRequest, SortDirection, UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
+    UpdateUserInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
+    VirtualLibraryRules, WantedFilter,
+};
+use marquee_db::DbPools;
+use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::quality::QualityTierConfig;
+use marquee_domain::{
+    EpisodeOrdering, ExternalIdProvider, MediaServerType, MediaType, MinimumAvailability,
+    MonitorPreset, NotificationChannelType, PermissionEffect, ProfileMode, ScanProfileMode,
+    SeriesType, SourceKind, VirtualMediaType,
+};
+use marquee_integrations::{
+    ChannelPublicConfig, ChannelSecretConfig, HttpClientFactory, PathMapping,
+};
+
+async fn boot_runtime() -> (AppRuntime, TempDir) {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("phase4a.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect_and_migrate");
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let http = HttpClientFactory::new_default();
+    let runtime = AppRuntime::with_options(
+        db,
+        key.clone(),
+        key.source,
+        http,
+        dir.path().to_path_buf(),
+    );
+    let mut cfg = MediaManagementConfig::preset_trash();
+    cfg.use_ffprobe = false;
+    runtime
+        .importer
+        .update_media_management_config(cfg)
+        .await
+        .expect("disable ffprobe");
+    (runtime, dir)
+}
+
+#[tokio::test]
+async fn media_server_and_notification_crud_and_outbox_delivery() {
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // Mock Jellyfin system info + libraries + refresh endpoint
+    Mock::given(method("GET"))
+        .and(path("/System/Info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ServerName": "Test Jellyfin",
+            "Version": "10.10.0"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/Library/VirtualFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ItemId": "lib-1",
+                "Name": "Movies",
+                "CollectionType": "movies",
+                "Locations": ["/media/movies"]
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/Library/Media/Updated"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Mock generic webhook notification endpoint with HMAC signature header
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .and(header_exists("X-Marquee-Signature-256"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2) // 1 test + 1 outbox grab dispatch
+        .mount(&mock)
+        .await;
+
+    // 1. Media server CRUD + test
+    let srv = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Primary Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: mock.uri(),
+                api_token: Some("jf-super-secret-token".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![PathMapping {
+                    local_prefix: "/data/movies".to_string(),
+                    remote_prefix: "/media/movies".to_string(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("create media server");
+    assert!(srv.has_api_token);
+
+    let test_res = runtime
+        .media_servers
+        .test_connection(srv.id)
+        .await
+        .expect("test media server");
+    assert_eq!(test_res.server_name, "Test Jellyfin");
+
+    let refreshed_view = runtime.media_servers.get(srv.id).await.expect("get server");
+    assert_eq!(refreshed_view.last_status.as_deref(), Some("ok"));
+    assert_eq!(refreshed_view.server_name.as_deref(), Some("Test Jellyfin"));
+
+    // 2. Notification channel CRUD + secret preservation on partial update + test
+    let chan = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Ops Webhook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some(format!("{}/hook", mock.uri())),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig {
+                signing_secret: Some("hmac-secret-123".to_string()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("create notification channel");
+    assert!(chan.has_signing_secret);
+
+    // Partial update with secrets: None must preserve signing_secret
+    let updated_chan = runtime
+        .notifications
+        .update(
+            chan.id,
+            SaveNotificationChannelInput {
+                name: "Ops Webhook v2".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some(format!("{}/hook", mock.uri())),
+                    ..Default::default()
+                },
+                secrets: None,
+            },
+        )
+        .await
+        .expect("update notification channel");
+    assert!(updated_chan.has_signing_secret);
+
+    runtime
+        .notifications
+        .test_channel(chan.id)
+        .await
+        .expect("test webhook channel");
+
+    // 3. Enqueue both outbox topics and process via default_outbox_handler()
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: Some("lib:1:/data/movies/Dune".to_string()),
+                        payload: json!({
+                            "path": "/data/movies/Dune",
+                            "event": "import",
+                        }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                        dedup_key: None,
+                        payload: json!({
+                            "event": "on_grab",
+                            "title": "Dune (2021)",
+                            "release_title": "Dune.2021.2160p.REMUX-FraMeSToR",
+                            "quality": "Remux-2160p",
+                        }),
+                    },
+                )
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("enqueue outbox");
+
+    let handler = runtime.default_outbox_handler();
+    let summary = runtime
+        .outbox
+        .process_batch(&*handler)
+        .await
+        .expect("process outbox");
+    assert_eq!(summary.sent, 2);
+    assert_eq!(summary.retried, 0);
+}
+
+#[tokio::test]
+async fn settings_and_system_backups_and_logs() {
+    let (runtime, dir) = boot_runtime().await;
+
+    // 1. General + Automation + Metadata settings (encrypted secrets)
+    let general = runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Marquee Lab".to_string(),
+            public_url: "https://marquee.example.com".to_string(),
+            timezone: "America/Toronto".to_string(),
+            language: "en".to_string(),
+            log_level: "debug".to_string(),
+            analytics_enabled: false,
+        })
+        .await
+        .expect("update general");
+    assert_eq!(general.instance_name, "Marquee Lab");
+
+    let auto = runtime
+        .settings
+        .update_automation(AutomationSettings {
+            rss_sync_interval_minutes: 20,
+            ..Default::default()
+        })
+        .await
+        .expect("update automation");
+    assert_eq!(auto.rss_sync_interval_minutes, 20);
+
+    let meta = runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: Default::default(),
+            tmdb_api_key: Some("tmdb-secret-key".to_string()),
+            tvdb_api_key: Some("tvdb-secret-key".to_string()),
+            tvdb_pin: None,
+        })
+        .await
+        .expect("update metadata");
+    assert!(meta.has_tmdb_api_key);
+    assert!(meta.has_tvdb_api_key);
+    assert!(!meta.has_tvdb_pin);
+
+    // 2. System status, health, diagnostics, fs browse
+    let status = runtime.system.status().await;
+    assert_eq!(status.database_backend, "sqlite");
+
+    let health = runtime.system.health().await.expect("health");
+    assert!(!health.is_empty());
+
+    let diag = runtime.system.diagnostics().await.expect("diagnostics");
+    assert_eq!(diag.database_backend, "sqlite");
+
+    let browse = runtime
+        .system
+        .browse_fs(Some(dir.path().to_str().unwrap()), true)
+        .await
+        .expect("browse_fs");
+    assert!(!browse.entries.is_empty());
+
+    // 3. Backups create/list/restore/delete
+    let backup = runtime
+        .system
+        .create_backup(Some("pre-upgrade"))
+        .await
+        .expect("create backup");
+    assert!(backup.filename.contains("pre-upgrade"));
+    assert!(backup.size_bytes > 0);
+
+    let backups = runtime.system.list_backups().await.expect("list backups");
+    assert_eq!(backups.len(), 1);
+
+    // Overwrite general setting then restore from backup
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Changed".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("overwrite general");
+
+    let restored = runtime
+        .system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore backup");
+    assert!(restored.settings_restored >= 3);
+
+    runtime
+        .system
+        .delete_backup(&backup.filename)
+        .await
+        .expect("delete backup");
+    assert!(runtime.system.list_backups().await.unwrap().is_empty());
+
+    // 4. Logs tail with URL secret redaction
+    let log_dir = runtime.system.log_dir().to_path_buf();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        log_dir.join("marquee.log"),
+        "INFO starting up\nERROR failed fetching https://indexer.example/api?apikey=supersecret123\n",
+    )
+    .unwrap();
+    let tail = runtime
+        .system
+        .tail_logs(None, 50, Some("ERROR"))
+        .await
+        .expect("tail logs");
+    assert_eq!(tail.lines.len(), 1);
+    assert!(!tail.lines[0].contains("supersecret123"));
+}
+
+#[tokio::test]
+async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
+    let (runtime, dir) = boot_runtime().await;
+
+    let root_dir = dir.path().join("movies");
+    let tv_root_dir = dir.path().join("tv");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    std::fs::create_dir_all(&tv_root_dir).unwrap();
+
+    let profile = runtime
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "HD-1080p".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "HDTV-720p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .expect("create quality profile");
+
+    let lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Main Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(profile.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![root_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create library");
+    let rf_id = lib.root_folders[0].id;
+
+    // Movie A: missing monitored
+    let movie_a = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Arrival".to_string(),
+            year: Some(2016),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(116),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: Some(
+                (Utc::now().date_naive() + Duration::days(2))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            ),
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "329865".to_string())],
+            aliases: vec![],
+            genres: vec!["Sci-Fi".to_string()],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie A");
+
+    let target_a = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_a.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Arrival (2016)".to_string(),
+            quality_profile_id: Some(profile.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .expect("create target A");
+
+    // Movie B: has 720p file (cutoff unmet vs Bluray-1080p)
+    let movie_b = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Blade Runner 2049".to_string(),
+            year: Some(2017),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(164),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "335984".to_string())],
+            aliases: vec![],
+            genres: vec!["Sci-Fi".to_string()],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert movie B");
+
+    let target_b = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie_b.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Default".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: Some(profile.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .expect("create target B");
+
+    let src_file = dir.path().join("Blade.Runner.2049.2017.720p.HDTV.x264.mkv");
+    std::fs::write(&src_file, vec![0u8; 4096]).unwrap();
+    runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_file,
+            version_target_id: target_b.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Blade.Runner.2049.2017.720p.HDTV.x264".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .expect("import movie B");
+
+    // Series C: 1 past aired missing episode + 1 upcoming episode in 3 days
+    let series_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(profile.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![tv_root_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create series lib");
+
+    let series_c = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: Some("Apple TV+".to_string()),
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "95396".to_string())],
+            aliases: vec![],
+            genres: vec!["Thriller".to_string()],
+            synced_now: true,
+        })
+        .await
+        .expect("upsert series C");
+
+    let yesterday = (Utc::now().date_naive() - Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let in_three_days = (Utc::now().date_naive() + Duration::days(3))
+        .format("%Y-%m-%d")
+        .to_string();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_c.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some(yesterday.clone()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Good News About Hell".to_string()),
+                        overview: None,
+                        air_date: Some(yesterday),
+                        air_timestamp: None,
+                        runtime_mins: Some(55),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Half Loop".to_string()),
+                        overview: None,
+                        air_date: Some(in_three_days),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                ],
+            }],
+            Some(&runtime.quality),
+        )
+        .await
+        .expect("sync episodes");
+
+    let _target_c = runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: series_c.id,
+            library_id: series_lib.id,
+            root_folder_id: series_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Severance".to_string(),
+            quality_profile_id: Some(profile.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .expect("create target C");
+
+    // 1. Dashboard summary
+    let dash = runtime.read_models.dashboard().await.expect("dashboard");
+    assert_eq!(dash.total_movies, 2);
+    assert_eq!(dash.total_series, 1);
+    assert_eq!(dash.missing_monitored_movies, 1);
+    assert_eq!(dash.missing_monitored_episodes, 2);
+    assert_eq!(dash.cutoff_unmet_targets, 1);
+    assert!(dash.upcoming.len() >= 2); // Arrival digital release + Severance S01E02
+
+    // 2. Browse with facets + scrubber
+    let browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            sort_by: BrowseSortField::SortTitle,
+            sort_dir: SortDirection::Asc,
+            include_facets: true,
+            include_scrubber: true,
+            ..Default::default()
+        })
+        .await
+        .expect("browse");
+    assert_eq!(browse.total, 3);
+    assert_eq!(browse.items[0].version_target_id, target_a.summary.id);
+    assert!(browse.facets.is_some());
+    assert_eq!(browse.scrubber.as_ref().unwrap().len(), 3); // A, B, S
+
+    // 3. Virtual library CRUD & evaluation
+    let vl = runtime
+        .read_models
+        .create_virtual_library(SaveVirtualLibraryInput {
+            name: "Missing Movies".to_string(),
+            media_type: VirtualMediaType::Movie,
+            rules: VirtualLibraryRules {
+                has_file: Some(false),
+                ..Default::default()
+            },
+            enabled: true,
+        })
+        .await
+        .expect("create virtual library");
+
+    let vl_browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            virtual_library_id: Some(vl.id),
+            ..Default::default()
+        })
+        .await
+        .expect("browse virtual library");
+    assert_eq!(vl_browse.total, 1);
+    assert_eq!(vl_browse.items[0].title, "Arrival");
+
+    // 4. Wanted missing & cutoff
+    let missing = runtime
+        .read_models
+        .wanted_missing(WantedFilter::default())
+        .await
+        .expect("wanted missing");
+    // Arrival (movie) + Severance S01E01 (aired yesterday; S01E02 is unreleased)
+    assert_eq!(missing.total, 2);
+
+    let cutoff = runtime
+        .read_models
+        .wanted_cutoff(WantedFilter::default())
+        .await
+        .expect("wanted cutoff");
+    assert_eq!(cutoff.total, 1);
+    assert_eq!(cutoff.items[0].title, "Blade Runner 2049");
+
+    // 5. Calendar & .ics feed
+    let start = Utc::now().date_naive() - Duration::days(2);
+    let end = Utc::now().date_naive() + Duration::days(5);
+    let ics = runtime
+        .read_models
+        .calendar_ics(start, end, false)
+        .await
+        .expect("calendar ics");
+    assert!(ics.contains("BEGIN:VCALENDAR"));
+    assert!(ics.contains("Severance S01E02"));
+    assert!(ics.contains("Arrival"));
+    assert!(ics.contains("END:VCALENDAR"));
+}
+
+#[tokio::test]
+async fn iam_last_admin_guard_roles_and_external_auth_flows() {
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // 1. Setup initial Admin
+    let (admin, _admin_token) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    // Last-admin lockout protection
+    assert!(
+        runtime
+            .iam
+            .delete_user(admin.user_id, Some(admin.user_id))
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .iam
+            .update_user(
+                admin.user_id,
+                UpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: None,
+                    role_ids: None,
+                    disabled: Some(true),
+                },
+                Some(admin.user_id),
+            )
+            .await
+            .is_err()
+    );
+
+    // 2. Custom role + second user + permission overrides
+    let custom_role = runtime
+        .iam
+        .create_role(SaveRoleInput {
+            name: "Curator".to_string(),
+            description: Some("Can view and manage library".to_string()),
+            permissions: vec!["library.view".to_string(), "library.manage".to_string()],
+        })
+        .await
+        .expect("create role");
+
+    let curator = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "curator".to_string(),
+                email: Some("curator@example.com".to_string()),
+                password: Some("CuratorPass123!".to_string()),
+                role_ids: vec![custom_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+        )
+        .await
+        .expect("create user");
+    assert!(curator.permissions.contains("library.manage"));
+
+    let updated_curator = runtime
+        .iam
+        .set_user_permission_overrides(
+            curator.id,
+            vec![PermissionOverrideInput {
+                permission: "library.manage".to_string(),
+                effect: PermissionEffect::Deny,
+            }],
+            Some(admin.user_id),
+        )
+        .await
+        .expect("set overrides");
+    assert!(!updated_curator.permissions.contains("library.manage"));
+
+    // 3. Configure external auth providers (Forward-Auth, Jellyfin, OIDC)
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.jellyfin.enabled = true;
+    auth_cfg.jellyfin.server_url = mock.uri();
+    auth_cfg.jellyfin.auto_provision = true;
+    auth_cfg.oidc.enabled = true;
+    auth_cfg.oidc.issuer_url = mock.uri();
+    auth_cfg.oidc.client_id = "marquee-client".to_string();
+    auth_cfg.oidc.auto_provision = true;
+
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: Some("oidc-secret".to_string()),
+        })
+        .await
+        .expect("update auth settings");
+
+    // 3a. Forward-Auth auto-provision + session validation
+    let (fa_principal, fa_token) = runtime
+        .external_auth
+        .authenticate_forward_auth("alice", Some("alice@example.com"), None, None)
+        .await
+        .expect("forward auth login");
+    assert_eq!(fa_principal.username, "alice");
+    let verified = runtime
+        .auth
+        .authenticate_session(&fa_token)
+        .await
+        .expect("verify forward auth session");
+    assert_eq!(verified.user_id, fa_principal.user_id);
+
+    // 3b. Jellyfin login against wiremock
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "User": { "Id": "jf-user-99", "Name": "bob_jf" },
+            "AccessToken": "jf-tok"
+        })))
+        .mount(&mock)
+        .await;
+
+    let (jf_principal, _jf_token) = runtime
+        .external_auth
+        .jellyfin_login("bob_jf", "pass", None, None)
+        .await
+        .expect("jellyfin login");
+    assert_eq!(jf_principal.username, "bob_jf");
+
+    // 3c. OIDC PKCE flow against wiremock
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "authorization_endpoint": format!("{}/authorize", mock.uri()),
+            "token_endpoint": format!("{}/token", mock.uri()),
+            "userinfo_endpoint": format!("{}/userinfo", mock.uri())
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "oidc-access-123"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "sub-carol-42",
+            "preferred_username": "carol",
+            "email": "carol@example.com"
+        })))
+        .mount(&mock)
+        .await;
+
+    let oidc_start = runtime
+        .external_auth
+        .oidc_start("https://marquee.example.com/api/v1/auth/oidc/callback")
+        .await
+        .expect("oidc start");
+    assert!(oidc_start.authorize_url.contains("code_challenge_method=S256"));
+
+    let (oidc_principal, _oidc_token) = runtime
+        .external_auth
+        .oidc_callback(&oidc_start.state, "auth-code-xyz", None, None)
+        .await
+        .expect("oidc callback");
+    assert_eq!(oidc_principal.username, "carol");
+
+    // 4. Audit logs recorded & admin recovery works
+    let audit = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter::default())
+        .await
+        .expect("audit logs");
+    assert!(audit.total >= 4);
+
+    runtime
+        .external_auth
+        .recover_admin_password("admin", "RecoveredPass999!")
+        .await
+        .expect("recover admin");
+    let (recovered_admin, _) = runtime
+        .auth
+        .login_local("admin", "RecoveredPass999!", None, None)
+        .await
+        .expect("login with recovered password");
+    assert_eq!(recovered_admin.user_id, admin.user_id);
+}

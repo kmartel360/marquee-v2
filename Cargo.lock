@@ -2108,6 +2108,7 @@ dependencies = [
  "marquee-integrations",
  "moka",
  "rand 0.10.5",
+ "reqwest",
  "sea-orm",
  "secrecy",
  "serde",

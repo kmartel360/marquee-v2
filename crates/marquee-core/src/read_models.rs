@@ -1,0 +1,1668 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::str::FromStr;
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, sea_query::OnConflict,
+};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+
+use marquee_db::{
+    DbPools,
+    entities::{
+        activity_history, episodes, genres, http_metadata_cache, libraries, media_external_ids,
+        media_item_genres, media_items, movie_details, tracked_downloads, version_target_episodes,
+        version_target_tags, version_targets, virtual_libraries,
+    },
+};
+use marquee_domain::{
+    ActivityEventType, ActivityHistoryId, EpisodeId, ExternalIdProvider, GenreId, LibraryId,
+    MediaItemId, MediaType, QualityProfileId, TagId, VersionTargetId, VirtualLibraryId,
+    VirtualMediaType,
+};
+use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text};
+use marquee_integrations::metadata::{TmdbClient, TmdbDiscoverEntry, TmdbPreferences};
+
+use crate::error::{CoreError, is_unique_violation};
+use crate::settings::SettingsService;
+
+const DISCOVER_CACHE_TTL_SECS: i64 = 1800;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardRecentActivity {
+    pub id: ActivityHistoryId,
+    pub event_type: ActivityEventType,
+    pub media_item_id: Option<MediaItemId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub title: Option<String>,
+    pub quality_tier: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardSummary {
+    pub total_libraries: u64,
+    pub total_movies: u64,
+    pub total_series: u64,
+    pub total_anime: u64,
+    pub total_targets: u64,
+    pub total_files: i64,
+    pub total_size_bytes: i64,
+    pub missing_monitored_movies: u64,
+    pub missing_monitored_episodes: u64,
+    pub cutoff_unmet_targets: u64,
+    pub active_downloads: u64,
+    pub recent_activity: Vec<DashboardRecentActivity>,
+    pub upcoming: Vec<CalendarEntryView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VirtualLibraryRules {
+    #[serde(default)]
+    pub library_ids: Vec<LibraryId>,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+    #[serde(default)]
+    pub genre_ids: Vec<GenreId>,
+    #[serde(default)]
+    pub quality_profile_ids: Vec<QualityProfileId>,
+    #[serde(default)]
+    pub monitored: Option<bool>,
+    #[serde(default)]
+    pub has_file: Option<bool>,
+    #[serde(default)]
+    pub cutoff_met: Option<bool>,
+    #[serde(default)]
+    pub resolutions: Vec<String>,
+    #[serde(default)]
+    pub hdr_formats: Vec<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub year_min: Option<i32>,
+    #[serde(default)]
+    pub year_max: Option<i32>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualLibraryView {
+    pub id: VirtualLibraryId,
+    pub name: String,
+    pub media_type: VirtualMediaType,
+    pub rules: VirtualLibraryRules,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveVirtualLibraryInput {
+    pub name: String,
+    #[serde(default = "default_virtual_media_type")]
+    pub media_type: VirtualMediaType,
+    #[serde(default)]
+    pub rules: VirtualLibraryRules,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_virtual_media_type() -> VirtualMediaType {
+    VirtualMediaType::Any
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseSortField {
+    #[default]
+    SortTitle,
+    Year,
+    Added,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    #[default]
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LibraryBrowseQuery {
+    pub library_id: Option<LibraryId>,
+    pub virtual_library_id: Option<VirtualLibraryId>,
+    pub media_type: Option<MediaType>,
+    pub search: Option<String>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    pub cutoff_met: Option<bool>,
+    pub status: Option<String>,
+    pub genre_id: Option<GenreId>,
+    pub tag_id: Option<TagId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub resolution: Option<String>,
+    pub hdr: Option<String>,
+    pub year_min: Option<i32>,
+    pub year_max: Option<i32>,
+    pub starts_with: Option<String>,
+    #[serde(default)]
+    pub sort_by: BrowseSortField,
+    #[serde(default)]
+    pub sort_dir: SortDirection,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+    #[serde(default)]
+    pub include_facets: bool,
+    #[serde(default)]
+    pub include_scrubber: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowseTargetCard {
+    pub version_target_id: VersionTargetId,
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub sort_title: String,
+    pub year: Option<i32>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub label: String,
+    pub monitored: bool,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub file_count: i32,
+    pub total_size_bytes: i64,
+    pub monitored_episode_count: i32,
+    pub available_episode_count: i32,
+    pub missing_monitored_count: i32,
+    pub best_resolution: Option<String>,
+    pub best_hdr: Option<String>,
+    pub cutoff_met: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FacetBucket {
+    pub value: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowseFacets {
+    pub media_types: Vec<FacetBucket>,
+    pub resolutions: Vec<FacetBucket>,
+    pub hdr_formats: Vec<FacetBucket>,
+    pub statuses: Vec<FacetBucket>,
+    pub monitored_count: u64,
+    pub unmonitored_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrubberBucket {
+    pub letter: String,
+    pub count: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryBrowseResponse {
+    pub items: Vec<BrowseTargetCard>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facets: Option<BrowseFacets>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrubber: Option<Vec<ScrubberBucket>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WantedFilter {
+    pub library_id: Option<LibraryId>,
+    pub media_type: Option<MediaType>,
+    #[serde(default)]
+    pub include_unreleased: bool,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WantedItemView {
+    pub version_target_id: VersionTargetId,
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub episode_id: Option<EpisodeId>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub episode_title: Option<String>,
+    pub air_date: Option<String>,
+    pub best_resolution: Option<String>,
+    pub cutoff_met: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WantedPageResponse {
+    pub items: Vec<WantedItemView>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEntryView {
+    pub event_kind: String,
+    pub date: String,
+    pub media_item_id: MediaItemId,
+    pub version_target_id: VersionTargetId,
+    pub library_id: LibraryId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub poster_url: Option<String>,
+    pub episode_id: Option<EpisodeId>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub episode_title: Option<String>,
+    pub monitored: bool,
+    pub has_file: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverEntryView {
+    #[serde(flatten)]
+    pub entry: TmdbDiscoverEntry,
+    pub in_library: bool,
+    pub media_item_id: Option<MediaItemId>,
+}
+
+#[derive(Clone)]
+pub struct ReadModelService {
+    db: DbPools,
+    settings: SettingsService,
+    http: HttpClientFactory,
+}
+
+impl ReadModelService {
+    pub fn new(db: DbPools, settings: SettingsService, http: HttpClientFactory) -> Self {
+        Self { db, settings, http }
+    }
+
+    pub async fn dashboard(&self) -> Result<DashboardSummary, CoreError> {
+        let conn = self.db.read().conn();
+
+        let total_libraries = libraries::Entity::find().count(conn).await?;
+        let all_items = media_items::Entity::find().all(conn).await?;
+        let item_map: HashMap<i64, media_items::Model> =
+            all_items.into_iter().map(|m| (m.id, m)).collect();
+
+        let mut total_movies = 0u64;
+        let mut total_series = 0u64;
+        let mut total_anime = 0u64;
+        for m in item_map.values() {
+            match m.media_type.as_str() {
+                "movie" => total_movies += 1,
+                "series" => total_series += 1,
+                "anime" => total_anime += 1,
+                _ => {}
+            }
+        }
+
+        let all_targets = version_targets::Entity::find().all(conn).await?;
+        let total_targets = all_targets.len() as u64;
+        let mut total_files = 0i64;
+        let mut total_size_bytes = 0i64;
+        let mut missing_monitored_movies = 0u64;
+        let mut missing_monitored_episodes = 0u64;
+        let mut cutoff_unmet_targets = 0u64;
+
+        for t in &all_targets {
+            total_files += i64::from(t.file_count);
+            total_size_bytes += t.total_size_bytes;
+            if t.monitored {
+                if let Some(item) = item_map.get(&t.media_item_id) {
+                    if item.media_type == "movie" {
+                        if t.file_count == 0 {
+                            missing_monitored_movies += 1;
+                        }
+                    } else if t.missing_monitored_count > 0 {
+                        missing_monitored_episodes += t.missing_monitored_count as u64;
+                    }
+                }
+                if t.file_count > 0 && !t.cutoff_met {
+                    cutoff_unmet_targets += 1;
+                }
+            }
+        }
+
+        let active_downloads = tracked_downloads::Entity::find().count(conn).await?;
+
+        let recent_rows = activity_history::Entity::find()
+            .order_by_desc(activity_history::Column::CreatedAt)
+            .limit(10)
+            .all(conn)
+            .await?;
+
+        let recent_activity = recent_rows
+            .into_iter()
+            .map(|r| {
+                let title = r
+                    .media_item_id
+                    .and_then(|mid| item_map.get(&mid))
+                    .map(|m| m.title.clone())
+                    .or_else(|| {
+                        (!r.source_title.is_empty()).then_some(r.source_title)
+                    });
+                DashboardRecentActivity {
+                    id: ActivityHistoryId::new(r.id),
+                    event_type: ActivityEventType::from_str(&r.event_type)
+                        .unwrap_or(ActivityEventType::Imported),
+                    media_item_id: r.media_item_id.map(MediaItemId::new),
+                    version_target_id: r.version_target_id.map(VersionTargetId::new),
+                    title,
+                    quality_tier: r.quality,
+                    created_at: r.created_at.with_timezone(&Utc),
+                }
+            })
+            .collect();
+
+        let today = Utc::now().date_naive();
+        let next_week = today + Duration::days(7);
+        let upcoming = self.calendar(today, next_week, false).await?;
+
+        Ok(DashboardSummary {
+            total_libraries,
+            total_movies,
+            total_series,
+            total_anime,
+            total_targets,
+            total_files,
+            total_size_bytes,
+            missing_monitored_movies,
+            missing_monitored_episodes,
+            cutoff_unmet_targets,
+            active_downloads,
+            recent_activity,
+            upcoming,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Virtual Libraries CRUD
+    // -----------------------------------------------------------------------
+
+    fn vl_to_view(row: virtual_libraries::Model) -> VirtualLibraryView {
+        let media_type =
+            VirtualMediaType::from_str(&row.media_type).unwrap_or(VirtualMediaType::Any);
+        let rules: VirtualLibraryRules =
+            serde_json::from_str(&row.rules_json).unwrap_or_default();
+        VirtualLibraryView {
+            id: VirtualLibraryId::new(row.id),
+            name: row.name,
+            media_type,
+            rules,
+            enabled: row.enabled,
+            created_at: row.created_at.with_timezone(&Utc),
+            updated_at: row.updated_at.with_timezone(&Utc),
+        }
+    }
+
+    pub async fn list_virtual_libraries(&self) -> Result<Vec<VirtualLibraryView>, CoreError> {
+        let rows = virtual_libraries::Entity::find()
+            .order_by_asc(virtual_libraries::Column::Name)
+            .all(self.db.read().conn())
+            .await?;
+        Ok(rows.into_iter().map(Self::vl_to_view).collect())
+    }
+
+    pub async fn get_virtual_library(
+        &self,
+        id: VirtualLibraryId,
+    ) -> Result<VirtualLibraryView, CoreError> {
+        let row = virtual_libraries::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("Virtual library {id} not found")))?;
+        Ok(Self::vl_to_view(row))
+    }
+
+    pub async fn create_virtual_library(
+        &self,
+        input: SaveVirtualLibraryInput,
+    ) -> Result<VirtualLibraryView, CoreError> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() || name.len() > 128 {
+            return Err(CoreError::validation(
+                "Virtual library name must be between 1 and 128 characters",
+                Some("name"),
+            ));
+        }
+        let rules_json = serde_json::to_string(&input.rules).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Failed serializing virtual library rules: {e}"))
+        })?;
+        let now = Utc::now().fixed_offset();
+        let saved = self
+            .db
+            .write_tx(|tx| {
+                let name = name.clone();
+                let rules_json = rules_json.clone();
+                Box::pin(async move {
+                    let row = virtual_libraries::ActiveModel {
+                        name: Set(name),
+                        media_type: Set(input.media_type.as_str().to_string()),
+                        rules_json: Set(rules_json),
+                        enabled: Set(input.enabled),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(
+                                "A virtual library with this name already exists".into(),
+                            )
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+                    Ok::<_, CoreError>(row)
+                })
+            })
+            .await?;
+        Ok(Self::vl_to_view(saved))
+    }
+
+    pub async fn update_virtual_library(
+        &self,
+        id: VirtualLibraryId,
+        input: SaveVirtualLibraryInput,
+    ) -> Result<VirtualLibraryView, CoreError> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() || name.len() > 128 {
+            return Err(CoreError::validation(
+                "Virtual library name must be between 1 and 128 characters",
+                Some("name"),
+            ));
+        }
+        let rules_json = serde_json::to_string(&input.rules).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Failed serializing virtual library rules: {e}"))
+        })?;
+        let now = Utc::now().fixed_offset();
+        let saved = self
+            .db
+            .write_tx(|tx| {
+                let name = name.clone();
+                let rules_json = rules_json.clone();
+                Box::pin(async move {
+                    let existing = virtual_libraries::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("Virtual library {id} not found"))
+                        })?;
+                    let mut am: virtual_libraries::ActiveModel = existing.into();
+                    am.name = Set(name);
+                    am.media_type = Set(input.media_type.as_str().to_string());
+                    am.rules_json = Set(rules_json);
+                    am.enabled = Set(input.enabled);
+                    am.updated_at = Set(now);
+                    let row = am.update(tx).await.map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(
+                                "A virtual library with this name already exists".into(),
+                            )
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+                    Ok::<_, CoreError>(row)
+                })
+            })
+            .await?;
+        Ok(Self::vl_to_view(saved))
+    }
+
+    pub async fn delete_virtual_library(&self, id: VirtualLibraryId) -> Result<(), CoreError> {
+        let deleted = self
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let res = virtual_libraries::Entity::delete_by_id(id.as_i64())
+                        .exec(tx)
+                        .await?;
+                    Ok::<u64, CoreError>(res.rows_affected)
+                })
+            })
+            .await?;
+        if deleted == 0 {
+            return Err(CoreError::NotFound(format!(
+                "Virtual library {id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Library Browse (with Virtual Library rules, Facets, Scrubber, Pagination)
+    // -----------------------------------------------------------------------
+
+    pub async fn browse(
+        &self,
+        query: LibraryBrowseQuery,
+    ) -> Result<LibraryBrowseResponse, CoreError> {
+        let conn = self.db.read().conn();
+
+        let vl = if let Some(vl_id) = query.virtual_library_id {
+            Some(self.get_virtual_library(vl_id).await?)
+        } else {
+            None
+        };
+
+        let mut target_q = version_targets::Entity::find();
+        if let Some(lib_id) = query.library_id {
+            target_q = target_q.filter(version_targets::Column::LibraryId.eq(lib_id.as_i64()));
+        }
+        if let Some(ref v) = vl
+            && !v.rules.library_ids.is_empty()
+        {
+            let ids: Vec<i64> = v.rules.library_ids.iter().map(|i| i.as_i64()).collect();
+            target_q = target_q.filter(version_targets::Column::LibraryId.is_in(ids));
+        }
+
+        let effective_monitored = query
+            .monitored
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.monitored));
+        if let Some(m) = effective_monitored {
+            target_q = target_q.filter(version_targets::Column::Monitored.eq(m));
+        }
+
+        let effective_cutoff = query
+            .cutoff_met
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.cutoff_met));
+        if let Some(cm) = effective_cutoff {
+            target_q = target_q.filter(version_targets::Column::CutoffMet.eq(cm));
+        }
+
+        let effective_has_file = query
+            .has_file
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.has_file));
+        if let Some(hf) = effective_has_file {
+            if hf {
+                target_q = target_q.filter(version_targets::Column::FileCount.gt(0));
+            } else {
+                target_q = target_q.filter(version_targets::Column::FileCount.eq(0));
+            }
+        }
+
+        if let Some(qp_id) = query.quality_profile_id {
+            target_q =
+                target_q.filter(version_targets::Column::QualityProfileId.eq(qp_id.as_i64()));
+        } else if let Some(ref v) = vl
+            && !v.rules.quality_profile_ids.is_empty()
+        {
+            let ids: Vec<i64> = v
+                .rules
+                .quality_profile_ids
+                .iter()
+                .map(|i| i.as_i64())
+                .collect();
+            target_q = target_q.filter(version_targets::Column::QualityProfileId.is_in(ids));
+        }
+
+        // Optional tag filter
+        let mut required_tag_ids: Vec<i64> = Vec::new();
+        if let Some(tid) = query.tag_id {
+            required_tag_ids.push(tid.as_i64());
+        }
+        if let Some(ref v) = vl {
+            for tid in &v.rules.tag_ids {
+                if !required_tag_ids.contains(&tid.as_i64()) {
+                    required_tag_ids.push(tid.as_i64());
+                }
+            }
+        }
+        if !required_tag_ids.is_empty() {
+            let tag_rows = version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::TagId.is_in(required_tag_ids))
+                .all(conn)
+                .await?;
+            let allowed_target_ids: Vec<i64> =
+                tag_rows.into_iter().map(|r| r.version_target_id).collect();
+            if allowed_target_ids.is_empty() {
+                return Ok(empty_browse_response(&query));
+            }
+            target_q = target_q.filter(version_targets::Column::Id.is_in(allowed_target_ids));
+        }
+
+        let target_rows = target_q.all(conn).await?;
+        if target_rows.is_empty() {
+            return Ok(empty_browse_response(&query));
+        }
+
+        let item_ids: Vec<i64> = target_rows
+            .iter()
+            .map(|t| t.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let items = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(item_ids.clone()))
+            .all(conn)
+            .await?;
+        let item_map: HashMap<i64, media_items::Model> =
+            items.into_iter().map(|m| (m.id, m)).collect();
+
+        // Optional genre filter
+        let mut required_genre_ids: Vec<i64> = Vec::new();
+        if let Some(gid) = query.genre_id {
+            required_genre_ids.push(gid.as_i64());
+        }
+        if let Some(ref v) = vl {
+            for gid in &v.rules.genre_ids {
+                if !required_genre_ids.contains(&gid.as_i64()) {
+                    required_genre_ids.push(gid.as_i64());
+                }
+            }
+        }
+        let genre_allowed_items: Option<HashSet<i64>> = if !required_genre_ids.is_empty() {
+            let rows = media_item_genres::Entity::find()
+                .filter(media_item_genres::Column::GenreId.is_in(required_genre_ids))
+                .filter(media_item_genres::Column::MediaItemId.is_in(item_ids))
+                .all(conn)
+                .await?;
+            Some(rows.into_iter().map(|r| r.media_item_id).collect())
+        } else {
+            None
+        };
+
+        let effective_media_type = query.media_type.or_else(|| {
+            vl.as_ref().and_then(|v| match v.media_type {
+                VirtualMediaType::Any => None,
+                VirtualMediaType::Movie => Some(MediaType::Movie),
+                VirtualMediaType::Series => Some(MediaType::Series),
+                VirtualMediaType::Anime => Some(MediaType::Anime),
+            })
+        });
+        let search_lower = query
+            .search
+            .as_deref()
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.search.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let status_filter = query
+            .status
+            .as_deref()
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.status.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let res_filter = query
+            .resolution
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let hdr_filter = query
+            .hdr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let vl_resolutions: Vec<String> = vl
+            .as_ref()
+            .map(|v| {
+                v.rules
+                    .resolutions
+                    .iter()
+                    .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let vl_hdrs: Vec<String> = vl
+            .as_ref()
+            .map(|v| {
+                v.rules
+                    .hdr_formats
+                    .iter()
+                    .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let year_min = query
+            .year_min
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.year_min));
+        let year_max = query
+            .year_max
+            .or_else(|| vl.as_ref().and_then(|v| v.rules.year_max));
+        let starts_with = query
+            .starts_with
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase());
+
+        let mut cards: Vec<BrowseTargetCard> = Vec::new();
+        for t in target_rows {
+            let Some(item) = item_map.get(&t.media_item_id) else {
+                continue;
+            };
+            if let Some(ref allowed) = genre_allowed_items
+                && !allowed.contains(&item.id)
+            {
+                continue;
+            }
+            let item_mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
+            if let Some(mt) = effective_media_type
+                && item_mt != mt
+            {
+                continue;
+            }
+            if let Some(ref q) = search_lower
+                && !item.title.to_lowercase().contains(q)
+                && !item.sort_title.to_lowercase().contains(q)
+            {
+                continue;
+            }
+            if let Some(ref st) = status_filter
+                && item.status.to_lowercase() != *st
+            {
+                continue;
+            }
+            if let Some(ref rf) = res_filter
+                && t.best_resolution
+                    .as_deref()
+                    .is_none_or(|r| r.to_lowercase() != *rf)
+            {
+                continue;
+            }
+            if !vl_resolutions.is_empty()
+                && t.best_resolution
+                    .as_deref()
+                    .is_none_or(|r| !vl_resolutions.contains(&r.to_lowercase()))
+            {
+                continue;
+            }
+            if let Some(ref hf) = hdr_filter
+                && t.best_hdr
+                    .as_deref()
+                    .is_none_or(|h| h.to_lowercase() != *hf)
+            {
+                continue;
+            }
+            if !vl_hdrs.is_empty()
+                && t.best_hdr
+                    .as_deref()
+                    .is_none_or(|h| !vl_hdrs.contains(&h.to_lowercase()))
+            {
+                continue;
+            }
+            if let Some(ymin) = year_min
+                && item.year.is_none_or(|y| y < ymin)
+            {
+                continue;
+            }
+            if let Some(ymax) = year_max
+                && item.year.is_none_or(|y| y > ymax)
+            {
+                continue;
+            }
+
+            cards.push(BrowseTargetCard {
+                version_target_id: VersionTargetId::new(t.id),
+                media_item_id: MediaItemId::new(item.id),
+                library_id: LibraryId::new(t.library_id),
+                media_type: item_mt,
+                title: item.title.clone(),
+                sort_title: item.sort_title.clone(),
+                year: item.year,
+                status: item.status.clone(),
+                poster_url: item.poster_url.clone(),
+                label: t.label,
+                monitored: t.monitored,
+                quality_profile_id: t.quality_profile_id.map(QualityProfileId::new),
+                file_count: t.file_count,
+                total_size_bytes: t.total_size_bytes,
+                monitored_episode_count: t.monitored_episode_count,
+                available_episode_count: t.available_episode_count,
+                missing_monitored_count: t.missing_monitored_count,
+                best_resolution: t.best_resolution,
+                best_hdr: t.best_hdr,
+                cutoff_met: t.cutoff_met,
+                created_at: t.created_at.with_timezone(&Utc),
+            });
+        }
+
+        // Sort deterministically
+        cards.sort_by(|a, b| {
+            let ord = match query.sort_by {
+                BrowseSortField::SortTitle => a
+                    .sort_title
+                    .to_lowercase()
+                    .cmp(&b.sort_title.to_lowercase())
+                    .then_with(|| a.version_target_id.cmp(&b.version_target_id)),
+                BrowseSortField::Year => a
+                    .year
+                    .cmp(&b.year)
+                    .then_with(|| a.sort_title.to_lowercase().cmp(&b.sort_title.to_lowercase())),
+                BrowseSortField::Added => a
+                    .created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.version_target_id.cmp(&b.version_target_id)),
+                BrowseSortField::Size => a
+                    .total_size_bytes
+                    .cmp(&b.total_size_bytes)
+                    .then_with(|| a.version_target_id.cmp(&b.version_target_id)),
+            };
+            match query.sort_dir {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
+            }
+        });
+
+        let facets = if query.include_facets {
+            Some(compute_facets(&cards))
+        } else {
+            None
+        };
+
+        let scrubber = if query.include_scrubber {
+            Some(compute_scrubber(&cards))
+        } else {
+            None
+        };
+
+        if let Some(ref sw) = starts_with {
+            cards.retain(|c| scrubber_letter(&c.sort_title) == *sw);
+        }
+
+        let total = cards.len() as u64;
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+        let offset = ((page - 1) * page_size) as usize;
+        let page_items: Vec<BrowseTargetCard> = cards
+            .into_iter()
+            .skip(offset)
+            .take(page_size as usize)
+            .collect();
+        let has_more = (offset as u64 + page_items.len() as u64) < total;
+
+        Ok(LibraryBrowseResponse {
+            items: page_items,
+            total,
+            page,
+            page_size,
+            has_more,
+            facets,
+            scrubber,
+        })
+    }
+
+    pub async fn list_genres(&self) -> Result<Vec<(GenreId, String)>, CoreError> {
+        let rows = genres::Entity::find()
+            .order_by_asc(genres::Column::Name)
+            .all(self.db.read().conn())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|g| (GenreId::new(g.id), g.name))
+            .collect())
+    }
+
+    // -----------------------------------------------------------------------
+    // Wanted (Missing & Cutoff Unmet)
+    // -----------------------------------------------------------------------
+
+    pub async fn wanted_missing(
+        &self,
+        filter: WantedFilter,
+    ) -> Result<WantedPageResponse, CoreError> {
+        let conn = self.db.read().conn();
+        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+
+        let mut target_q =
+            version_targets::Entity::find().filter(version_targets::Column::Monitored.eq(true));
+        if let Some(lib_id) = filter.library_id {
+            target_q = target_q.filter(version_targets::Column::LibraryId.eq(lib_id.as_i64()));
+        }
+        let targets = target_q.all(conn).await?;
+        if targets.is_empty() {
+            return Ok(empty_wanted_response(&filter));
+        }
+
+        let item_ids: Vec<i64> = targets
+            .iter()
+            .map(|t| t.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let items = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(item_ids))
+            .all(conn)
+            .await?;
+        let item_map: HashMap<i64, media_items::Model> =
+            items.into_iter().map(|m| (m.id, m)).collect();
+
+        let mut results: Vec<WantedItemView> = Vec::new();
+        let mut episodic_target_ids: Vec<i64> = Vec::new();
+        let mut target_map: HashMap<i64, version_targets::Model> = HashMap::new();
+
+        for t in targets {
+            let Some(item) = item_map.get(&t.media_item_id) else {
+                continue;
+            };
+            let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
+            if let Some(req_mt) = filter.media_type
+                && mt != req_mt
+            {
+                continue;
+            }
+            if mt == MediaType::Movie {
+                if t.file_count == 0 {
+                    results.push(WantedItemView {
+                        version_target_id: VersionTargetId::new(t.id),
+                        media_item_id: MediaItemId::new(item.id),
+                        library_id: LibraryId::new(t.library_id),
+                        media_type: mt,
+                        title: item.title.clone(),
+                        year: item.year,
+                        poster_url: item.poster_url.clone(),
+                        episode_id: None,
+                        season_number: None,
+                        episode_number: None,
+                        episode_title: None,
+                        air_date: None,
+                        best_resolution: t.best_resolution.clone(),
+                        cutoff_met: t.cutoff_met,
+                    });
+                }
+            } else if t.missing_monitored_count > 0 {
+                episodic_target_ids.push(t.id);
+                target_map.insert(t.id, t);
+            }
+        }
+
+        if !episodic_target_ids.is_empty() {
+            let vte_rows = version_target_episodes::Entity::find()
+                .filter(
+                    version_target_episodes::Column::VersionTargetId.is_in(episodic_target_ids),
+                )
+                .filter(version_target_episodes::Column::Monitored.eq(true))
+                .filter(version_target_episodes::Column::HasFile.eq(false))
+                .all(conn)
+                .await?;
+            let ep_ids: Vec<i64> = vte_rows
+                .iter()
+                .map(|r| r.episode_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if !ep_ids.is_empty() {
+                let eps = episodes::Entity::find()
+                    .filter(episodes::Column::Id.is_in(ep_ids))
+                    .all(conn)
+                    .await?;
+                let ep_map: HashMap<i64, episodes::Model> =
+                    eps.into_iter().map(|e| (e.id, e)).collect();
+
+                for vte in vte_rows {
+                    let (Some(target), Some(ep)) = (
+                        target_map.get(&vte.version_target_id),
+                        ep_map.get(&vte.episode_id),
+                    ) else {
+                        continue;
+                    };
+                    if !filter.include_unreleased
+                        && ep.air_date.as_deref().is_some_and(|d| d > today.as_str())
+                    {
+                        continue;
+                    }
+                    let Some(item) = item_map.get(&target.media_item_id) else {
+                        continue;
+                    };
+                    let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Series);
+                    results.push(WantedItemView {
+                        version_target_id: VersionTargetId::new(target.id),
+                        media_item_id: MediaItemId::new(item.id),
+                        library_id: LibraryId::new(target.library_id),
+                        media_type: mt,
+                        title: item.title.clone(),
+                        year: item.year,
+                        poster_url: item.poster_url.clone(),
+                        episode_id: Some(EpisodeId::new(ep.id)),
+                        season_number: Some(ep.season_number),
+                        episode_number: Some(ep.episode_number),
+                        episode_title: ep.title.clone(),
+                        air_date: ep.air_date.clone(),
+                        best_resolution: target.best_resolution.clone(),
+                        cutoff_met: vte.cutoff_met,
+                    });
+                }
+            }
+        }
+
+        results.sort_by(|a, b| {
+            b.air_date
+                .cmp(&a.air_date)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a.season_number.cmp(&b.season_number))
+                .then_with(|| a.episode_number.cmp(&b.episode_number))
+        });
+
+        Ok(paginate_wanted(results, &filter))
+    }
+
+    pub async fn wanted_cutoff(
+        &self,
+        filter: WantedFilter,
+    ) -> Result<WantedPageResponse, CoreError> {
+        let conn = self.db.read().conn();
+
+        let mut target_q = version_targets::Entity::find()
+            .filter(version_targets::Column::Monitored.eq(true))
+            .filter(version_targets::Column::FileCount.gt(0))
+            .filter(version_targets::Column::CutoffMet.eq(false));
+        if let Some(lib_id) = filter.library_id {
+            target_q = target_q.filter(version_targets::Column::LibraryId.eq(lib_id.as_i64()));
+        }
+        let targets = target_q.all(conn).await?;
+        if targets.is_empty() {
+            return Ok(empty_wanted_response(&filter));
+        }
+
+        let item_ids: Vec<i64> = targets
+            .iter()
+            .map(|t| t.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let items = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(item_ids))
+            .all(conn)
+            .await?;
+        let item_map: HashMap<i64, media_items::Model> =
+            items.into_iter().map(|m| (m.id, m)).collect();
+
+        let mut results: Vec<WantedItemView> = Vec::new();
+        let mut episodic_target_ids: Vec<i64> = Vec::new();
+        let mut target_map: HashMap<i64, version_targets::Model> = HashMap::new();
+
+        for t in targets {
+            let Some(item) = item_map.get(&t.media_item_id) else {
+                continue;
+            };
+            let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
+            if let Some(req_mt) = filter.media_type
+                && mt != req_mt
+            {
+                continue;
+            }
+            if mt == MediaType::Movie {
+                results.push(WantedItemView {
+                    version_target_id: VersionTargetId::new(t.id),
+                    media_item_id: MediaItemId::new(item.id),
+                    library_id: LibraryId::new(t.library_id),
+                    media_type: mt,
+                    title: item.title.clone(),
+                    year: item.year,
+                    poster_url: item.poster_url.clone(),
+                    episode_id: None,
+                    season_number: None,
+                    episode_number: None,
+                    episode_title: None,
+                    air_date: None,
+                    best_resolution: t.best_resolution.clone(),
+                    cutoff_met: false,
+                });
+            } else {
+                episodic_target_ids.push(t.id);
+                target_map.insert(t.id, t);
+            }
+        }
+
+        if !episodic_target_ids.is_empty() {
+            let vte_rows = version_target_episodes::Entity::find()
+                .filter(
+                    version_target_episodes::Column::VersionTargetId.is_in(episodic_target_ids),
+                )
+                .filter(version_target_episodes::Column::Monitored.eq(true))
+                .filter(version_target_episodes::Column::HasFile.eq(true))
+                .filter(version_target_episodes::Column::CutoffMet.eq(false))
+                .all(conn)
+                .await?;
+            let ep_ids: Vec<i64> = vte_rows
+                .iter()
+                .map(|r| r.episode_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if !ep_ids.is_empty() {
+                let eps = episodes::Entity::find()
+                    .filter(episodes::Column::Id.is_in(ep_ids))
+                    .all(conn)
+                    .await?;
+                let ep_map: HashMap<i64, episodes::Model> =
+                    eps.into_iter().map(|e| (e.id, e)).collect();
+                for vte in vte_rows {
+                    let (Some(target), Some(ep)) = (
+                        target_map.get(&vte.version_target_id),
+                        ep_map.get(&vte.episode_id),
+                    ) else {
+                        continue;
+                    };
+                    let Some(item) = item_map.get(&target.media_item_id) else {
+                        continue;
+                    };
+                    let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Series);
+                    results.push(WantedItemView {
+                        version_target_id: VersionTargetId::new(target.id),
+                        media_item_id: MediaItemId::new(item.id),
+                        library_id: LibraryId::new(target.library_id),
+                        media_type: mt,
+                        title: item.title.clone(),
+                        year: item.year,
+                        poster_url: item.poster_url.clone(),
+                        episode_id: Some(EpisodeId::new(ep.id)),
+                        season_number: Some(ep.season_number),
+                        episode_number: Some(ep.episode_number),
+                        episode_title: ep.title.clone(),
+                        air_date: ep.air_date.clone(),
+                        best_resolution: target.best_resolution.clone(),
+                        cutoff_met: false,
+                    });
+                }
+            }
+        }
+
+        results.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.season_number.cmp(&b.season_number))
+                .then_with(|| a.episode_number.cmp(&b.episode_number))
+        });
+
+        Ok(paginate_wanted(results, &filter))
+    }
+
+    // -----------------------------------------------------------------------
+    // Calendar & RFC 5545 .ics Feed
+    // -----------------------------------------------------------------------
+
+    pub async fn calendar(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        include_unmonitored: bool,
+    ) -> Result<Vec<CalendarEntryView>, CoreError> {
+        let conn = self.db.read().conn();
+        let start_s = start.format("%Y-%m-%d").to_string();
+        let end_s = end.format("%Y-%m-%d").to_string();
+
+        let mut target_q = version_targets::Entity::find();
+        if !include_unmonitored {
+            target_q = target_q.filter(version_targets::Column::Monitored.eq(true));
+        }
+        let targets = target_q.all(conn).await?;
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let item_ids: Vec<i64> = targets
+            .iter()
+            .map(|t| t.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let items = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(item_ids.clone()))
+            .all(conn)
+            .await?;
+        let item_map: HashMap<i64, media_items::Model> =
+            items.into_iter().map(|m| (m.id, m)).collect();
+
+        let mut entries: Vec<CalendarEntryView> = Vec::new();
+
+        // 1. Episodes airing in [start, end]
+        let ep_rows = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.is_in(item_ids.clone()))
+            .filter(episodes::Column::AirDate.gte(start_s.clone()))
+            .filter(episodes::Column::AirDate.lte(end_s.clone()))
+            .all(conn)
+            .await?;
+
+        if !ep_rows.is_empty() {
+            let ep_ids: Vec<i64> = ep_rows.iter().map(|e| e.id).collect();
+            let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+            let vte_rows = version_target_episodes::Entity::find()
+                .filter(version_target_episodes::Column::VersionTargetId.is_in(target_ids))
+                .filter(version_target_episodes::Column::EpisodeId.is_in(ep_ids))
+                .all(conn)
+                .await?;
+            let vte_map: HashMap<(i64, i64), version_target_episodes::Model> = vte_rows
+                .into_iter()
+                .map(|r| ((r.version_target_id, r.episode_id), r))
+                .collect();
+
+            let mut targets_by_item: HashMap<i64, Vec<&version_targets::Model>> = HashMap::new();
+            for t in &targets {
+                targets_by_item.entry(t.media_item_id).or_default().push(t);
+            }
+
+            for ep in ep_rows {
+                let Some(air_date) = ep.air_date.clone() else {
+                    continue;
+                };
+                let Some(item) = item_map.get(&ep.media_item_id) else {
+                    continue;
+                };
+                let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Series);
+                if let Some(item_targets) = targets_by_item.get(&ep.media_item_id) {
+                    for t in item_targets {
+                        let vte = vte_map.get(&(t.id, ep.id));
+                        let monitored = vte.map(|v| v.monitored).unwrap_or(t.monitored);
+                        if !include_unmonitored && !monitored {
+                            continue;
+                        }
+                        entries.push(CalendarEntryView {
+                            event_kind: "episode_air".to_string(),
+                            date: air_date.clone(),
+                            media_item_id: MediaItemId::new(item.id),
+                            version_target_id: VersionTargetId::new(t.id),
+                            library_id: LibraryId::new(t.library_id),
+                            media_type: mt,
+                            title: item.title.clone(),
+                            poster_url: item.poster_url.clone(),
+                            episode_id: Some(EpisodeId::new(ep.id)),
+                            season_number: Some(ep.season_number),
+                            episode_number: Some(ep.episode_number),
+                            episode_title: ep.title.clone(),
+                            monitored,
+                            has_file: vte.map(|v| v.has_file).unwrap_or(false),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Movie releases in [start, end]
+        let md_rows = movie_details::Entity::find()
+            .filter(movie_details::Column::MediaItemId.is_in(item_ids))
+            .all(conn)
+            .await?;
+        let md_map: HashMap<i64, movie_details::Model> =
+            md_rows.into_iter().map(|m| (m.media_item_id, m)).collect();
+
+        for t in &targets {
+            let Some(item) = item_map.get(&t.media_item_id) else {
+                continue;
+            };
+            if item.media_type != "movie" {
+                continue;
+            }
+            let Some(md) = md_map.get(&item.id) else {
+                continue;
+            };
+            let candidates = [
+                ("in_cinemas", md.in_cinemas_date.as_deref()),
+                ("digital_release", md.digital_release_date.as_deref()),
+                ("physical_release", md.physical_release_date.as_deref()),
+            ];
+            for (kind, date_opt) in candidates {
+                if let Some(d) = date_opt
+                    && d >= start_s.as_str()
+                    && d <= end_s.as_str()
+                {
+                    entries.push(CalendarEntryView {
+                        event_kind: kind.to_string(),
+                        date: d.to_string(),
+                        media_item_id: MediaItemId::new(item.id),
+                        version_target_id: VersionTargetId::new(t.id),
+                        library_id: LibraryId::new(t.library_id),
+                        media_type: MediaType::Movie,
+                        title: item.title.clone(),
+                        poster_url: item.poster_url.clone(),
+                        episode_id: None,
+                        season_number: None,
+                        episode_number: None,
+                        episode_title: None,
+                        monitored: t.monitored,
+                        has_file: t.file_count > 0,
+                    });
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            a.date
+                .cmp(&b.date)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a.season_number.cmp(&b.season_number))
+                .then_with(|| a.episode_number.cmp(&b.episode_number))
+        });
+
+        Ok(entries)
+    }
+
+    pub async fn calendar_ics(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        include_unmonitored: bool,
+    ) -> Result<String, CoreError> {
+        let entries = self.calendar(start, end, include_unmonitored).await?;
+        let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let mut out = String::new();
+        out.push_str("BEGIN:VCALENDAR\r\n");
+        out.push_str("VERSION:2.0\r\n");
+        out.push_str("PRODID:-//Marquee//Calendar//EN\r\n");
+        out.push_str("X-WR-CALNAME:Marquee Calendar\r\n");
+
+        for entry in entries {
+            let Ok(date) = NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d") else {
+                continue;
+            };
+            let dtstart = date.format("%Y%m%d").to_string();
+            let dtend = (date + Duration::days(1)).format("%Y%m%d").to_string();
+            let uid = match entry.episode_id {
+                Some(ep_id) => format!(
+                    "marquee-ep-{}-target-{}@marquee",
+                    ep_id.as_i64(),
+                    entry.version_target_id.as_i64()
+                ),
+                None => format!(
+                    "marquee-movie-{}-{}-target-{}@marquee",
+                    entry.media_item_id.as_i64(),
+                    entry.event_kind,
+                    entry.version_target_id.as_i64()
+                ),
+            };
+            let summary = match (entry.season_number, entry.episode_number) {
+                (Some(s), Some(e)) => {
+                    let ep_t = entry
+                        .episode_title
+                        .as_deref()
+                        .map(|t| format!(" - {t}"))
+                        .unwrap_or_default();
+                    format!("{} S{:02}E{:02}{}", entry.title, s, e, ep_t)
+                }
+                _ => format!("{} ({})", entry.title, entry.event_kind.replace('_', " ")),
+            };
+            out.push_str("BEGIN:VEVENT\r\n");
+            out.push_str(&format!("UID:{uid}\r\n"));
+            out.push_str(&format!("DTSTAMP:{dtstamp}\r\n"));
+            out.push_str(&format!("DTSTART;VALUE=DATE:{dtstart}\r\n"));
+            out.push_str(&format!("DTEND;VALUE=DATE:{dtend}\r\n"));
+            out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&summary)));
+            out.push_str("END:VEVENT\r\n");
+        }
+
+        out.push_str("END:VCALENDAR\r\n");
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Discover (TMDB Shelves + Library Cross-Reference + DB Cache)
+    // -----------------------------------------------------------------------
+
+    pub async fn discover_shelf(
+        &self,
+        shelf: &str,
+        page: u32,
+    ) -> Result<Vec<DiscoverEntryView>, CoreError> {
+        let page = page.max(1);
+        let cache_key = format!("tmdb:discover:{shelf}:p{page}");
+        let now = Utc::now().fixed_offset();
+
+        let entries: Vec<TmdbDiscoverEntry> = if let Some(cached) =
+            http_metadata_cache::Entity::find_by_id(&cache_key)
+                .one(self.db.read().conn())
+                .await?
+            && cached.expires_at > now
+            && let Ok(parsed) = serde_json::from_str::<Vec<TmdbDiscoverEntry>>(&cached.payload_json)
+        {
+            parsed
+        } else {
+            let meta = self.settings.get_metadata().await?;
+            let secrets = self.settings.get_metadata_secrets().await?;
+            let api_key = secrets.tmdb_api_key.clone().ok_or_else(|| {
+                CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
+            })?;
+            let prefs = TmdbPreferences {
+                language: meta.settings.language,
+                region: meta.settings.region,
+                include_adult: meta.settings.include_adult,
+            };
+            let client = TmdbClient::new(self.http.clone(), "", SecretString::from(api_key), prefs)
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))?;
+            let fetched = client
+                .fetch_discover_shelf(shelf, page)
+                .await
+                .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+            if let Ok(payload_json) = serde_json::to_string(&fetched) {
+                let expires_at = (Utc::now() + Duration::seconds(DISCOVER_CACHE_TTL_SECS)).fixed_offset();
+                let key_clone = cache_key.clone();
+                let _ = self
+                    .db
+                    .write_tx(|tx| {
+                        let key = key_clone.clone();
+                        let json_str = payload_json.clone();
+                        Box::pin(async move {
+                            let model = http_metadata_cache::ActiveModel {
+                                cache_key: Set(key),
+                                etag: Set(None),
+                                payload_json: Set(json_str),
+                                expires_at: Set(expires_at),
+                                updated_at: Set(now),
+                            };
+                            http_metadata_cache::Entity::insert(model)
+                                .on_conflict(
+                                    OnConflict::column(http_metadata_cache::Column::CacheKey)
+                                        .update_columns([
+                                            http_metadata_cache::Column::PayloadJson,
+                                            http_metadata_cache::Column::ExpiresAt,
+                                            http_metadata_cache::Column::UpdatedAt,
+                                        ])
+                                        .to_owned(),
+                                )
+                                .exec_without_returning(tx)
+                                .await?;
+                            Ok::<(), CoreError>(())
+                        })
+                    })
+                    .await;
+            }
+            fetched
+        };
+
+        // Cross-reference against local catalog external IDs
+        let tmdb_ids: Vec<String> = entries.iter().map(|e| e.tmdb_id.to_string()).collect();
+        let mut local_map: HashMap<(String, String), i64> = HashMap::new();
+        if !tmdb_ids.is_empty() {
+            let ext_rows = media_external_ids::Entity::find()
+                .filter(media_external_ids::Column::Provider.is_in([
+                    ExternalIdProvider::TmdbMovie.as_str(),
+                    ExternalIdProvider::TmdbTv.as_str(),
+                ]))
+                .filter(media_external_ids::Column::ExternalId.is_in(tmdb_ids))
+                .all(self.db.read().conn())
+                .await?;
+            for r in ext_rows {
+                local_map.insert((r.provider, r.external_id), r.media_item_id);
+            }
+        }
+
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let provider = if entry.media_type == "tv" {
+                    ExternalIdProvider::TmdbTv.as_str()
+                } else {
+                    ExternalIdProvider::TmdbMovie.as_str()
+                };
+                let mid = local_map
+                    .get(&(provider.to_string(), entry.tmdb_id.to_string()))
+                    .copied()
+                    .map(MediaItemId::new);
+                DiscoverEntryView {
+                    entry,
+                    in_library: mid.is_some(),
+                    media_item_id: mid,
+                }
+            })
+            .collect())
+    }
+}
+
+fn empty_browse_response(query: &LibraryBrowseQuery) -> LibraryBrowseResponse {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+    LibraryBrowseResponse {
+        items: Vec::new(),
+        total: 0,
+        page,
+        page_size,
+        has_more: false,
+        facets: query.include_facets.then(|| BrowseFacets {
+            media_types: Vec::new(),
+            resolutions: Vec::new(),
+            hdr_formats: Vec::new(),
+            statuses: Vec::new(),
+            monitored_count: 0,
+            unmonitored_count: 0,
+        }),
+        scrubber: query.include_scrubber.then(Vec::new),
+    }
+}
+
+fn empty_wanted_response(filter: &WantedFilter) -> WantedPageResponse {
+    let page = filter.page.unwrap_or(1).max(1);
+    let page_size = filter.page_size.unwrap_or(50).clamp(1, 200);
+    WantedPageResponse {
+        items: Vec::new(),
+        total: 0,
+        page,
+        page_size,
+        has_more: false,
+    }
+}
+
+fn paginate_wanted(items: Vec<WantedItemView>, filter: &WantedFilter) -> WantedPageResponse {
+    let total = items.len() as u64;
+    let page = filter.page.unwrap_or(1).max(1);
+    let page_size = filter.page_size.unwrap_or(50).clamp(1, 200);
+    let offset = ((page - 1) * page_size) as usize;
+    let page_items: Vec<WantedItemView> = items
+        .into_iter()
+        .skip(offset)
+        .take(page_size as usize)
+        .collect();
+    let has_more = (offset as u64 + page_items.len() as u64) < total;
+    WantedPageResponse {
+        items: page_items,
+        total,
+        page,
+        page_size,
+        has_more,
+    }
+}
+
+fn compute_facets(cards: &[BrowseTargetCard]) -> BrowseFacets {
+    let mut media_types: BTreeMap<String, u64> = BTreeMap::new();
+    let mut resolutions: BTreeMap<String, u64> = BTreeMap::new();
+    let mut hdr_formats: BTreeMap<String, u64> = BTreeMap::new();
+    let mut statuses: BTreeMap<String, u64> = BTreeMap::new();
+    let mut monitored_count = 0u64;
+    let mut unmonitored_count = 0u64;
+
+    for c in cards {
+        *media_types
+            .entry(c.media_type.as_str().to_string())
+            .or_insert(0) += 1;
+        if let Some(ref r) = c.best_resolution {
+            *resolutions.entry(r.clone()).or_insert(0) += 1;
+        }
+        if let Some(ref h) = c.best_hdr {
+            *hdr_formats.entry(h.clone()).or_insert(0) += 1;
+        }
+        *statuses.entry(c.status.clone()).or_insert(0) += 1;
+        if c.monitored {
+            monitored_count += 1;
+        } else {
+            unmonitored_count += 1;
+        }
+    }
+
+    let to_vec = |m: BTreeMap<String, u64>| -> Vec<FacetBucket> {
+        m.into_iter()
+            .map(|(value, count)| FacetBucket { value, count })
+            .collect()
+    };
+
+    BrowseFacets {
+        media_types: to_vec(media_types),
+        resolutions: to_vec(resolutions),
+        hdr_formats: to_vec(hdr_formats),
+        statuses: to_vec(statuses),
+        monitored_count,
+        unmonitored_count,
+    }
+}
+
+fn scrubber_letter(sort_title: &str) -> String {
+    match sort_title.trim().chars().next() {
+        Some(ch) if ch.is_ascii_alphabetic() => ch.to_ascii_uppercase().to_string(),
+        _ => "#".to_string(),
+    }
+}
+
+fn compute_scrubber(cards: &[BrowseTargetCard]) -> Vec<ScrubberBucket> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for c in cards {
+        *counts.entry(scrubber_letter(&c.sort_title)).or_insert(0) += 1;
+    }
+    let mut buckets = Vec::with_capacity(counts.len());
+    let mut offset = 0u64;
+    if let Some(hash_count) = counts.remove("#") {
+        buckets.push(ScrubberBucket {
+            letter: "#".to_string(),
+            count: hash_count,
+            offset,
+        });
+        offset += hash_count;
+    }
+    for (letter, count) in counts {
+        buckets.push(ScrubberBucket {
+            letter,
+            count,
+            offset,
+        });
+        offset += count;
+    }
+    buckets
+}
+
+fn ics_escape(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\n', "\\n")
+        .replace('\r', "")
+}
