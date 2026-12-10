@@ -5,6 +5,7 @@ pub mod media_servers;
 pub mod mediainfo;
 pub mod metadata;
 pub mod notifications;
+pub mod quality_sync;
 pub mod resilience;
 
 pub use downloads::{
@@ -44,5 +45,13 @@ pub use metadata::{
 pub use notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload, hmac_sha256_hex,
+};
+pub use quality_sync::{
+    BadGroupsFeedOverrides, BadGroupsFetchResult, CatalogKind, CatalogProfileEntry,
+    ParsedRawPayload, QualitySyncClient, QualitySyncResult, SeaDexClient, SeaDexEntry,
+    SeaDexRelease, SyncedCustomFormat, SyncedQualityProfile, extract_groups_from_custom_body,
+    extract_groups_from_dictionarry_yaml, extract_groups_from_trash_json, fetch_bad_groups_feed,
+    map_arr_numeric_field, map_trash_implementation, match_release_to_seadex, slug_from_url,
+    slugify,
 };
 pub use resilience::{HttpResilience, TransientError, is_transient_status};
