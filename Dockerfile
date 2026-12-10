@@ -81,7 +81,7 @@ VOLUME ["/config"]
 EXPOSE 9898
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:9898/healthz || exit 1
+    CMD curl -fsS "http://127.0.0.1:${MARQUEE_BIND##*:}/healthz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["serve"]
