@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use marquee_domain::parser::make_sort_title;
+use marquee_domain::quality::QualityProfile;
 use marquee_domain::{
     AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,
     LibraryId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId,
@@ -10,7 +12,7 @@ use marquee_domain::{
 use marquee_integrations::metadata::{
     AnimeCourAiring, FribbEntry, ShowEpisodeKey, XemEpisodeMapping, correlate_anime_episodes,
 };
-use sea_orm::sea_query::{Expr, ExprTrait, Func, OnConflict, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr, OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
@@ -18,18 +20,19 @@ use sea_orm::{
 use serde::Serialize;
 
 use marquee_db::entities::{
-    anime_id_mappings, collection_parts, collections, episodes, genres, media_aliases,
-    media_external_ids, media_item_genres, media_items, movie_details, seasons, series_details,
-    version_target_episodes, version_targets,
+    anime_id_mappings, collection_parts, collections, episodes, genres, libraries, media_aliases,
+    media_external_ids, media_item_genres, media_items, movie_details, root_folders, seasons,
+    series_details, version_target_episodes, version_targets,
 };
-use marquee_db::rollups::recompute_target_rollups;
+use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
 use marquee_db::{DbPools, PageRequest, Paginated};
 
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
-use crate::quality::{QualityService, profile_view_to_domain};
+use crate::quality::{QualityService, load_compiled_ruleset_from_db};
 
-const FRIBB_INSERT_CHUNK_SIZE: usize = 100;
+const FRIBB_INSERT_CHUNK_SIZE: usize = 1000;
+const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExternalIdView {
@@ -343,8 +346,8 @@ pub(crate) fn evaluate_monitor_preset(
                 return ts > now;
             }
             if let Some(date_str) = air_date.map(str::trim).filter(|s| !s.is_empty()) {
-                let today = now.format("%Y-%m-%d").to_string();
-                return date_str > today.as_str();
+                return NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                    .is_ok_and(|d| d >= now.date_naive());
             }
             true
         }
@@ -565,6 +568,20 @@ impl CatalogService {
                             .one(tx)
                             .await?
                             .ok_or_else(|| CoreError::NotFound("Media item vanished".to_string()))?;
+                        if existing.media_type != input.media_type.as_str() {
+                            let target_count = version_targets::Entity::find()
+                                .filter(version_targets::Column::MediaItemId.eq(eid))
+                                .count(tx)
+                                .await?;
+                            if target_count > 0 {
+                                return Err(CoreError::Conflict(format!(
+                                    "Cannot change media_type from '{}' to '{}' while {} version target(s) exist",
+                                    existing.media_type,
+                                    input.media_type.as_str(),
+                                    target_count
+                                )));
+                            }
+                        }
                         let mut active: media_items::ActiveModel = existing.into();
                         active.media_type = Set(input.media_type.as_str().to_string());
                         active.title = Set(title);
@@ -665,24 +682,9 @@ impl CatalogService {
         seasons_in: Vec<UpsertSeasonInput>,
         quality: Option<&QualityService>,
     ) -> Result<EpisodeSyncSummary, CoreError> {
-        let mut profiles_by_id = HashMap::new();
-        let ruleset = if let Some(qs) = quality {
-            let targets = version_targets::Entity::find()
-                .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
-                .all(self.db.read().conn())
-                .await?;
-            let unique_pids: BTreeSet<i64> = targets
-                .into_iter()
-                .filter_map(|t| t.quality_profile_id)
-                .collect();
-            for pid in unique_pids {
-                if let Ok(view) = qs.get_profile(QualityProfileId::new(pid)).await {
-                    profiles_by_id.insert(pid, profile_view_to_domain(&view));
-                }
-            }
-            Some(qs.compiled_ruleset().await?)
-        } else {
-            None
+        let preloaded_ruleset = match quality {
+            Some(qs) => Some(qs.compiled_ruleset().await?),
+            None => None,
         };
 
         let now_utc = Utc::now();
@@ -690,8 +692,7 @@ impl CatalogService {
             .db
             .write_tx(|tx| {
                 let seasons_in = seasons_in.clone();
-                let profiles_by_id = profiles_by_id.clone();
-                let ruleset = ruleset.clone();
+                let preloaded_ruleset = preloaded_ruleset.clone();
                 Box::pin(async move {
                     let Some(item) = media_items::Entity::find_by_id(media_item_id.as_i64())
                         .one(tx)
@@ -709,24 +710,43 @@ impl CatalogService {
                         ));
                     }
 
+                    let existing_seasons = seasons::Entity::find()
+                        .filter(seasons::Column::MediaItemId.eq(media_item_id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    let mut season_by_num: HashMap<i32, seasons::Model> = existing_seasons
+                        .into_iter()
+                        .map(|s| (s.season_number, s))
+                        .collect();
+
+                    let existing_episodes = episodes::Entity::find()
+                        .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    let mut episode_by_key: HashMap<(i32, i32), episodes::Model> = existing_episodes
+                        .into_iter()
+                        .map(|e| ((e.season_number, e.episode_number), e))
+                        .collect();
+
                     let mut seasons_upserted = 0usize;
                     let mut episodes_upserted = 0usize;
+                    let mut new_episodes: Vec<episodes::ActiveModel> = Vec::new();
+                    let mut queued_new_ep_keys: BTreeSet<(i32, i32)> = BTreeSet::new();
 
                     for season_in in seasons_in {
-                        let season_row = if let Some(existing_s) = seasons::Entity::find()
-                            .filter(seasons::Column::MediaItemId.eq(media_item_id.as_i64()))
-                            .filter(seasons::Column::SeasonNumber.eq(season_in.season_number))
-                            .one(tx)
-                            .await?
+                        let season_row = if let Some(existing_s) =
+                            season_by_num.remove(&season_in.season_number)
                         {
                             let mut active: seasons::ActiveModel = existing_s.into();
                             active.name = Set(clean_opt_len(season_in.name, 255));
                             active.overview = Set(season_in.overview);
                             active.poster_url = Set(season_in.poster_url);
                             active.air_date = Set(clean_opt_len(season_in.air_date, 32));
-                            active.update(tx).await?
+                            let updated = active.update(tx).await?;
+                            season_by_num.insert(updated.season_number, updated.clone());
+                            updated
                         } else {
-                            seasons::ActiveModel {
+                            let inserted = seasons::ActiveModel {
                                 media_item_id: Set(media_item_id.as_i64()),
                                 season_number: Set(season_in.season_number),
                                 name: Set(clean_opt_len(season_in.name, 255)),
@@ -736,19 +756,16 @@ impl CatalogService {
                                 ..Default::default()
                             }
                             .insert(tx)
-                            .await?
+                            .await?;
+                            season_by_num.insert(inserted.season_number, inserted.clone());
+                            inserted
                         };
                         seasons_upserted += 1;
 
                         for ep_in in season_in.episodes {
-                            let existing_ep = episodes::Entity::find()
-                                .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
-                                .filter(episodes::Column::SeasonNumber.eq(season_in.season_number))
-                                .filter(episodes::Column::EpisodeNumber.eq(ep_in.episode_number))
-                                .one(tx)
-                                .await?;
                             let air_ts = ep_in.air_timestamp.map(|ts| ts.fixed_offset());
-                            if let Some(ep) = existing_ep {
+                            let ep_key = (season_in.season_number, ep_in.episode_number);
+                            if let Some(ep) = episode_by_key.remove(&ep_key) {
                                 let mut active: episodes::ActiveModel = ep.into();
                                 active.season_id = Set(season_row.id);
                                 active.absolute_number = Set(ep_in.absolute_number);
@@ -760,9 +777,11 @@ impl CatalogService {
                                 active.air_date = Set(clean_opt_len(ep_in.air_date, 32));
                                 active.air_timestamp = Set(air_ts);
                                 active.runtime_mins = Set(ep_in.runtime_mins);
-                                active.update(tx).await?;
-                            } else {
-                                episodes::ActiveModel {
+                                let updated = active.update(tx).await?;
+                                episode_by_key.insert(ep_key, updated);
+                                episodes_upserted += 1;
+                            } else if queued_new_ep_keys.insert(ep_key) {
+                                new_episodes.push(episodes::ActiveModel {
                                     media_item_id: Set(media_item_id.as_i64()),
                                     season_id: Set(season_row.id),
                                     season_number: Set(season_in.season_number),
@@ -777,11 +796,17 @@ impl CatalogService {
                                     air_timestamp: Set(air_ts),
                                     runtime_mins: Set(ep_in.runtime_mins),
                                     ..Default::default()
-                                }
-                                .insert(tx)
-                                .await?;
+                                });
+                                episodes_upserted += 1;
                             }
-                            episodes_upserted += 1;
+                        }
+                    }
+
+                    if !new_episodes.is_empty() {
+                        for chunk in new_episodes.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                            episodes::Entity::insert_many(chunk.to_vec())
+                                .exec(tx)
+                                .await?;
                         }
                     }
 
@@ -800,6 +825,15 @@ impl CatalogService {
                         .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
                         .all(tx)
                         .await?;
+
+                    let ruleset = if let Some(rs) = preloaded_ruleset {
+                        Some(rs)
+                    } else if targets.iter().any(|t| t.quality_profile_id.is_some()) {
+                        Some(Arc::new(load_compiled_ruleset_from_db(tx).await?))
+                    } else {
+                        None
+                    };
+                    let mut profiles_cache: HashMap<i64, Option<QualityProfile>> = HashMap::new();
 
                     let mut target_episodes_added = 0usize;
                     let mut targets_recomputed = 0usize;
@@ -820,6 +854,7 @@ impl CatalogService {
                             .parse::<MonitorPreset>()
                             .unwrap_or(MonitorPreset::All);
 
+                        let mut new_vtes: Vec<version_target_episodes::ActiveModel> = Vec::new();
                         for ep in &all_episodes {
                             if existing_vte_ids.contains(&ep.id) {
                                 continue;
@@ -834,21 +869,38 @@ impl CatalogService {
                                 latest_season,
                                 now_utc,
                             );
-                            version_target_episodes::ActiveModel {
+                            new_vtes.push(version_target_episodes::ActiveModel {
                                 version_target_id: Set(target.id),
                                 episode_id: Set(ep.id),
                                 monitored: Set(monitored),
                                 has_file: Set(false),
                                 cutoff_met: Set(false),
+                            });
+                        }
+                        if !new_vtes.is_empty() {
+                            target_episodes_added += new_vtes.len();
+                            for chunk in new_vtes.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                                version_target_episodes::Entity::insert_many(chunk.to_vec())
+                                    .exec(tx)
+                                    .await?;
                             }
-                            .insert(tx)
-                            .await?;
-                            target_episodes_added += 1;
                         }
 
-                        let profile_opt = target
-                            .quality_profile_id
-                            .and_then(|pid| profiles_by_id.get(&pid));
+                        let profile_opt = if let Some(pid) = target.quality_profile_id {
+                            if let Some(cached) = profiles_cache.get(&pid) {
+                                cached.as_ref()
+                            } else {
+                                let loaded = load_domain_quality_profile_in_tx(
+                                    tx,
+                                    QualityProfileId::new(pid),
+                                )
+                                .await?;
+                                profiles_cache.insert(pid, loaded);
+                                profiles_cache.get(&pid).and_then(|o| o.as_ref())
+                            }
+                        } else {
+                            None
+                        };
                         recompute_target_rollups(
                             tx,
                             VersionTargetId::new(target.id),
@@ -1040,8 +1092,8 @@ impl CatalogService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let sanitized = sanitize_like_literal(&search.to_ascii_lowercase());
-            let pattern = format!("%{sanitized}%");
+            let escaped = escape_like_literal(&search.to_lowercase());
+            let pattern = format!("%{escaped}%");
             let alias_subquery = Query::select()
                 .column(media_aliases::Column::MediaItemId)
                 .from(media_aliases::Entity)
@@ -1049,18 +1101,18 @@ impl CatalogService {
                     Expr::expr(Func::lower(Expr::col(
                         media_aliases::Column::NormalizedAlias,
                     )))
-                    .like(&pattern),
+                    .like(LikeExpr::new(&pattern).escape('\\')),
                 )
                 .to_owned();
             cond = cond.add(
                 Condition::any()
                     .add(
                         Expr::expr(Func::lower(Expr::col(media_items::Column::Title)))
-                            .like(&pattern),
+                            .like(LikeExpr::new(&pattern).escape('\\')),
                     )
                     .add(
                         Expr::expr(Func::lower(Expr::col(media_items::Column::SortTitle)))
-                            .like(&pattern),
+                            .like(LikeExpr::new(&pattern).escape('\\')),
                     )
                     .add(media_items::Column::Id.in_subquery(alias_subquery)),
             );
@@ -1071,7 +1123,7 @@ impl CatalogService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let lower_genre = genre.to_ascii_lowercase();
+            let lower_genre = genre.to_lowercase();
             let genre_subquery = Query::select()
                 .column(media_item_genres::Column::MediaItemId)
                 .from(media_item_genres::Entity)
@@ -1212,6 +1264,7 @@ impl CatalogService {
                         .await?;
 
                     let mut seen_parts = BTreeSet::new();
+                    let mut matched_item_ids: BTreeSet<i64> = BTreeSet::new();
                     for part in input.parts {
                         if part.tmdb_movie_id <= 0 || !seen_parts.insert(part.tmdb_movie_id) {
                             continue;
@@ -1221,6 +1274,9 @@ impl CatalogService {
                             continue;
                         }
                         let matched_item_id = tmdb_to_item.get(&part.tmdb_movie_id).copied();
+                        if let Some(mid) = matched_item_id {
+                            matched_item_ids.insert(mid);
+                        }
                         collection_parts::ActiveModel {
                             collection_id: Set(cid),
                             tmdb_movie_id: Set(part.tmdb_movie_id),
@@ -1232,11 +1288,26 @@ impl CatalogService {
                         }
                         .insert(tx)
                         .await?;
+                    }
 
-                        if let Some(item_id) = matched_item_id {
+                    let mut clear_stale = media_items::Entity::update_many()
+                        .col_expr(
+                            media_items::Column::CollectionId,
+                            Expr::value(Option::<i64>::None),
+                        )
+                        .filter(media_items::Column::CollectionId.eq(cid));
+                    if !matched_item_ids.is_empty() {
+                        let keep: Vec<i64> = matched_item_ids.iter().copied().collect();
+                        clear_stale = clear_stale.filter(media_items::Column::Id.is_not_in(keep));
+                    }
+                    clear_stale.exec(tx).await?;
+
+                    if !matched_item_ids.is_empty() {
+                        let matched_vec: Vec<i64> = matched_item_ids.into_iter().collect();
+                        for chunk in matched_vec.chunks(CATALOG_BATCH_CHUNK_SIZE) {
                             media_items::Entity::update_many()
-                                .col_expr(media_items::Column::CollectionId, Expr::value(cid))
-                                .filter(media_items::Column::Id.eq(item_id))
+                                .col_expr(media_items::Column::CollectionId, Expr::value(Some(cid)))
+                                .filter(media_items::Column::Id.is_in(chunk.to_vec()))
                                 .exec(tx)
                                 .await?;
                         }
@@ -1328,6 +1399,56 @@ impl CatalogService {
                             id.as_i64()
                         )));
                     };
+                    let eff_lib_id = match input.library_id {
+                        Some(lid_opt) => lid_opt.map(LibraryId::as_i64),
+                        None => existing.library_id,
+                    };
+                    let eff_rf_id = match input.root_folder_id {
+                        Some(rfid_opt) => rfid_opt.map(RootFolderId::as_i64),
+                        None => existing.root_folder_id,
+                    };
+                    if let Some(lid) = eff_lib_id {
+                        let Some(lib) = libraries::Entity::find_by_id(lid).one(tx).await? else {
+                            return Err(CoreError::validation(
+                                format!("Referenced library {lid} does not exist"),
+                                Some("library_id"),
+                            ));
+                        };
+                        if lib.media_type != MediaType::Movie.as_str() {
+                            return Err(CoreError::validation(
+                                format!(
+                                    "Collection library must have media_type 'movie', got '{}'",
+                                    lib.media_type
+                                ),
+                                Some("library_id"),
+                            ));
+                        }
+                    }
+                    if let Some(rfid) = eff_rf_id {
+                        let Some(rf) = root_folders::Entity::find_by_id(rfid).one(tx).await?
+                        else {
+                            return Err(CoreError::validation(
+                                format!("Referenced root folder {rfid} does not exist"),
+                                Some("root_folder_id"),
+                            ));
+                        };
+                        match eff_lib_id {
+                            Some(lid) if rf.library_id != lid => {
+                                return Err(CoreError::validation(
+                                    "Collection root_folder_id does not belong to the configured library",
+                                    Some("root_folder_id"),
+                                ));
+                            }
+                            None => {
+                                return Err(CoreError::validation(
+                                    "Collection root_folder_id requires library_id to be set",
+                                    Some("root_folder_id"),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
                     let mut active: collections::ActiveModel = existing.into();
                     if let Some(m) = input.monitored {
                         active.monitored = Set(m);
@@ -1369,25 +1490,27 @@ impl CatalogService {
     pub async fn replace_fribb_mappings(&self, entries: &[FribbEntry]) -> Result<usize, CoreError> {
         let now = Utc::now().fixed_offset();
         let total = entries.len();
-        self.db
-            .write_tx(|tx| {
-                let entries = entries.to_vec();
-                Box::pin(async move {
-                    anime_id_mappings::Entity::delete_many()
-                        .filter(anime_id_mappings::Column::Source.eq("fribb"))
-                        .exec(tx)
-                        .await?;
+        let max_old_id = anime_id_mappings::Entity::find()
+            .filter(anime_id_mappings::Column::Source.eq("fribb"))
+            .order_by_desc(anime_id_mappings::Column::Id)
+            .one(self.db.read().conn())
+            .await?
+            .map(|r| r.id);
 
-                    for chunk in entries.chunks(FRIBB_INSERT_CHUNK_SIZE) {
+        for chunk in entries.chunks(FRIBB_INSERT_CHUNK_SIZE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write_tx(|tx| {
+                    Box::pin(async move {
                         let models: Vec<anime_id_mappings::ActiveModel> = chunk
-                            .iter()
+                            .into_iter()
                             .map(|e| anime_id_mappings::ActiveModel {
                                 anilist_id: Set(e.anilist_id),
                                 anidb_id: Set(e.anidb_id),
                                 mal_id: Set(e.mal_id),
                                 tmdb_id: Set(e.tmdb_id),
                                 tvdb_id: Set(e.tvdb_id),
-                                imdb_id: Set(clean_opt_len(e.imdb_id.clone(), 32)),
+                                imdb_id: Set(clean_opt_len(e.imdb_id, 32)),
                                 media_type: Set(e.media_type.chars().take(32).collect()),
                                 season_tmdb: Set(e.season_tmdb),
                                 season_tvdb: Set(e.season_tvdb),
@@ -1399,11 +1522,26 @@ impl CatalogService {
                         anime_id_mappings::Entity::insert_many(models)
                             .exec(tx)
                             .await?;
-                    }
-                    Ok::<_, CoreError>(())
+                        Ok::<_, CoreError>(())
+                    })
                 })
-            })
-            .await?;
+                .await?;
+        }
+
+        if let Some(old_max) = max_old_id {
+            self.db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        anime_id_mappings::Entity::delete_many()
+                            .filter(anime_id_mappings::Column::Source.eq("fribb"))
+                            .filter(anime_id_mappings::Column::Id.lte(old_max))
+                            .exec(tx)
+                            .await?;
+                        Ok::<_, CoreError>(())
+                    })
+                })
+                .await?;
+        }
 
         Ok(total)
     }
@@ -1501,10 +1639,19 @@ fn clean_opt_len(raw: Option<String>, max_len: usize) -> Option<String> {
         .map(|s| s.chars().take(max_len).collect())
 }
 
-fn sanitize_like_literal(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !matches!(c, '%' | '_' | '\\' | '\0'))
-        .collect()
+fn escape_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\0' => {}
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn normalize_external_ids(
@@ -1536,7 +1683,7 @@ fn normalize_aliases(raw: &[UpsertAliasInput]) -> Vec<(String, String, Option<St
             continue;
         }
         let alias_capped: String = alias.chars().take(255).collect();
-        let norm: String = alias_capped.to_ascii_lowercase();
+        let norm: String = alias_capped.to_lowercase();
         if !seen.insert(norm.clone()) {
             continue;
         }

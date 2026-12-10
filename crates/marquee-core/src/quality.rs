@@ -18,8 +18,8 @@ use marquee_integrations::http::validate_base_url;
 use marquee_integrations::quality_sync::{CatalogKind, QualitySyncResult};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -281,38 +281,8 @@ impl QualityService {
 
         let epoch = self.ruleset_epoch.load(Ordering::Acquire);
         let rtx = self.db.read().conn().begin().await?;
-        let cfs = custom_formats::Entity::find()
-            .order_by_asc(custom_formats::Column::Id)
-            .all(&rtx)
-            .await?;
-        let rps = release_profiles::Entity::find()
-            .order_by_asc(release_profiles::Column::Id)
-            .all(&rtx)
-            .await?;
-        let rp_tags = release_profile_tags::Entity::find().all(&rtx).await?;
+        let compiled = Arc::new(load_compiled_ruleset_from_db(&rtx).await?);
         rtx.commit().await?;
-
-        let mut rp_tag_map: HashMap<i64, Vec<TagId>> = HashMap::new();
-        for join in rp_tags {
-            rp_tag_map
-                .entry(join.release_profile_id)
-                .or_default()
-                .push(TagId::new(join.tag_id));
-        }
-
-        let domain_cfs: Vec<CustomFormat> = cfs
-            .into_iter()
-            .map(model_to_domain_custom_format)
-            .collect();
-        let domain_rps: Vec<ReleaseProfileRule> = rps
-            .into_iter()
-            .map(|m| {
-                let tag_ids = rp_tag_map.remove(&m.id).unwrap_or_default();
-                model_to_domain_release_profile(m, tag_ids)
-            })
-            .collect();
-
-        let compiled = Arc::new(CompiledRuleset::compile(&domain_cfs, &domain_rps));
         if self.ruleset_epoch.load(Ordering::Acquire) == epoch {
             let mut guard = self
                 .ruleset_cache
@@ -421,12 +391,13 @@ impl QualityService {
         preset: &str,
     ) -> Result<Vec<QualityDefinitionView>, CoreError> {
         let normalized_preset = match preset.trim().to_ascii_lowercase().as_str() {
-            "minimal" => "minimal",
             "balanced" => "balanced",
-            "remux" => "remux",
+            "compact" | "space_saver" => "compact",
+            "relaxed" | "dictionarry" | "permissive" => "relaxed",
+            "trash" => "trash",
             _ => {
                 return Err(CoreError::validation(
-                    "size limit preset must be 'minimal', 'balanced', or 'remux'",
+                    "size limit preset must be 'balanced', 'compact', 'relaxed', or 'trash'",
                     Some("preset"),
                 ));
             }
@@ -1623,6 +1594,42 @@ impl QualityService {
             .await?;
         Ok(Some(res.job_id))
     }
+}
+
+pub(crate) async fn load_compiled_ruleset_from_db<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<CompiledRuleset, sea_orm::DbErr> {
+    let cfs = custom_formats::Entity::find()
+        .order_by_asc(custom_formats::Column::Id)
+        .all(conn)
+        .await?;
+    let rps = release_profiles::Entity::find()
+        .order_by_asc(release_profiles::Column::Id)
+        .all(conn)
+        .await?;
+    let rp_tags = release_profile_tags::Entity::find().all(conn).await?;
+
+    let mut rp_tag_map: HashMap<i64, Vec<TagId>> = HashMap::new();
+    for join in rp_tags {
+        rp_tag_map
+            .entry(join.release_profile_id)
+            .or_default()
+            .push(TagId::new(join.tag_id));
+    }
+
+    let domain_cfs: Vec<CustomFormat> = cfs
+        .into_iter()
+        .map(model_to_domain_custom_format)
+        .collect();
+    let domain_rps: Vec<ReleaseProfileRule> = rps
+        .into_iter()
+        .map(|m| {
+            let tag_ids = rp_tag_map.remove(&m.id).unwrap_or_default();
+            model_to_domain_release_profile(m, tag_ids)
+        })
+        .collect();
+
+    Ok(CompiledRuleset::compile(&domain_cfs, &domain_rps))
 }
 
 pub fn profile_view_to_domain(view: &QualityProfileView) -> QualityProfile {

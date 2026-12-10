@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use marquee_domain::quality::{CompiledRuleset, QualityProfile};
+use marquee_domain::quality::QualityProfile;
 use marquee_domain::{
     EpisodeId, ExternalIdProvider, ImportExclusionId, LibraryId, MediaFileId, MediaItemId,
     MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, SourceKind,
@@ -20,13 +20,19 @@ use marquee_db::entities::{
     media_file_episodes, media_files, media_items, root_folders, tags, version_target_episodes,
     version_target_tags, version_targets,
 };
-use marquee_db::rollups::recompute_target_rollups;
+use marquee_db::rollups::{
+    load_domain_quality_profile_in_tx, recompute_target_rollups,
+    recompute_target_rollups_with_options,
+};
 use marquee_db::{DbPools, PageRequest, Paginated};
 
 use crate::catalog::evaluate_monitor_preset;
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
-use crate::quality::{QualityService, profile_view_to_domain};
+use crate::quality::QualityService;
+
+const MAX_BATCH_INPUT: usize = 500;
+const CUTOFF_RECOMPUTE_CHUNK_SIZE: usize = 25;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VersionTargetSummary {
@@ -209,18 +215,6 @@ impl TargetService {
         }
     }
 
-    async fn load_eval_context(
-        &self,
-        profile_id: Option<QualityProfileId>,
-    ) -> Result<(Option<QualityProfile>, Arc<CompiledRuleset>), CoreError> {
-        let profile = match profile_id {
-            Some(pid) => Some(self.quality.get_domain_profile(pid).await?),
-            None => None,
-        };
-        let ruleset = self.quality.compiled_ruleset().await?;
-        Ok((profile, ruleset))
-    }
-
     pub async fn create_target(
         &self,
         input: CreateVersionTargetInput,
@@ -229,7 +223,13 @@ impl TargetService {
         let folder_path = validate_folder_path(&input.folder_path)?;
         let edition = clean_opt_len(input.edition, 128);
         let explicit_tags = dedup_tag_ids(input.tag_ids);
-        let (profile, ruleset) = self.load_eval_context(input.quality_profile_id).await?;
+        if explicit_tags.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("tag_ids"),
+            ));
+        }
+        let ruleset = self.quality.compiled_ruleset().await?;
         let now_utc = Utc::now();
         let now = now_utc.fixed_offset();
 
@@ -240,7 +240,6 @@ impl TargetService {
                 let folder_path = folder_path.clone();
                 let edition = edition.clone();
                 let explicit_tags = explicit_tags.clone();
-                let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(item) = media_items::Entity::find_by_id(input.media_item_id.as_i64())
@@ -283,6 +282,18 @@ impl TargetService {
                         return Err(CoreError::validation(
                             "Root folder does not belong to the specified library",
                             Some("root_folder_id"),
+                        ));
+                    }
+                    ensure_folder_within_root(&folder_path, &rf.path)?;
+
+                    let profile = match input.quality_profile_id {
+                        Some(pid) => load_domain_quality_profile_in_tx(tx, pid).await?,
+                        None => None,
+                    };
+                    if input.quality_profile_id.is_some() && profile.is_none() {
+                        return Err(CoreError::validation(
+                            "Referenced library, root folder, or quality profile does not exist",
+                            Some("quality_profile_id"),
                         ));
                     }
 
@@ -342,13 +353,17 @@ impl TargetService {
                         }
                     })?;
 
-                    for tid in all_tag_ids {
-                        version_target_tags::ActiveModel {
+                    let tag_models: Vec<version_target_tags::ActiveModel> = all_tag_ids
+                        .into_iter()
+                        .map(|tid| version_target_tags::ActiveModel {
                             version_target_id: Set(inserted.id),
                             tag_id: Set(tid),
-                        }
-                        .insert(tx)
-                        .await?;
+                        })
+                        .collect();
+                    for chunk in tag_models.chunks(MAX_BATCH_INPUT) {
+                        version_target_tags::Entity::insert_many(chunk.to_vec())
+                            .exec(tx)
+                            .await?;
                     }
 
                     if item.media_type != "movie" {
@@ -361,26 +376,32 @@ impl TargetService {
                             .map(|e| e.season_number)
                             .filter(|&s| s > 0)
                             .max();
-                        for ep in ep_rows {
-                            let ep_mon = evaluate_monitor_preset(
-                                input.monitor_preset,
-                                ep.season_number,
-                                ep.episode_number,
-                                ep.air_date.as_deref(),
-                                ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
-                                false,
-                                latest_season,
-                                now_utc,
-                            );
-                            version_target_episodes::ActiveModel {
-                                version_target_id: Set(inserted.id),
-                                episode_id: Set(ep.id),
-                                monitored: Set(ep_mon),
-                                has_file: Set(false),
-                                cutoff_met: Set(false),
-                            }
-                            .insert(tx)
-                            .await?;
+                        let vte_models: Vec<version_target_episodes::ActiveModel> = ep_rows
+                            .into_iter()
+                            .map(|ep| {
+                                let ep_mon = evaluate_monitor_preset(
+                                    input.monitor_preset,
+                                    ep.season_number,
+                                    ep.episode_number,
+                                    ep.air_date.as_deref(),
+                                    ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+                                    false,
+                                    latest_season,
+                                    now_utc,
+                                );
+                                version_target_episodes::ActiveModel {
+                                    version_target_id: Set(inserted.id),
+                                    episode_id: Set(ep.id),
+                                    monitored: Set(ep_mon),
+                                    has_file: Set(false),
+                                    cutoff_met: Set(false),
+                                }
+                            })
+                            .collect();
+                        for chunk in vte_models.chunks(MAX_BATCH_INPUT) {
+                            version_target_episodes::Entity::insert_many(chunk.to_vec())
+                                .exec(tx)
+                                .await?;
                         }
                     }
 
@@ -501,16 +522,17 @@ impl TargetService {
             .map(validate_folder_path)
             .transpose()?;
         let clean_tags = input.tag_ids.map(dedup_tag_ids);
+        if clean_tags
+            .as_ref()
+            .is_some_and(|t| t.len() > MAX_BATCH_INPUT)
+        {
+            return Err(CoreError::validation(
+                format!("tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("tag_ids"),
+            ));
+        }
 
-        let existing_ro = version_targets::Entity::find_by_id(id.as_i64())
-            .one(self.db.read().conn())
-            .await?
-            .ok_or_else(|| CoreError::NotFound(format!("Version target {} not found", id.as_i64())))?;
-        let effective_pid = match input.quality_profile_id {
-            Some(opt) => opt,
-            None => existing_ro.quality_profile_id.map(QualityProfileId::new),
-        };
-        let (profile, ruleset) = self.load_eval_context(effective_pid).await?;
+        let ruleset = self.quality.compiled_ruleset().await?;
         let now = Utc::now().fixed_offset();
 
         let media_item_id = self
@@ -520,7 +542,6 @@ impl TargetService {
                 let clean_path = clean_path.clone();
                 let clean_tags = clean_tags.clone();
                 let edition = input.edition.clone();
-                let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(existing) = version_targets::Entity::find_by_id(id.as_i64())
@@ -534,27 +555,51 @@ impl TargetService {
                     };
                     let lib_id = existing.library_id;
                     let item_id = existing.media_item_id;
-
-                    if let Some(rfid) = input.root_folder_id {
-                        let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
-                            .one(tx)
-                            .await?
-                        else {
-                            return Err(CoreError::NotFound(format!(
-                                "Root folder {} not found",
-                                rfid.as_i64()
-                            )));
-                        };
-                        if rf.library_id != lib_id {
-                            return Err(CoreError::validation(
-                                "Root folder does not belong to target's library",
-                                Some("root_folder_id"),
-                            ));
-                        }
+                    let eff_rf_id = input
+                        .root_folder_id
+                        .map(RootFolderId::as_i64)
+                        .unwrap_or(existing.root_folder_id);
+                    let Some(rf) = root_folders::Entity::find_by_id(eff_rf_id)
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Root folder {eff_rf_id} not found"
+                        )));
+                    };
+                    if rf.library_id != lib_id {
+                        return Err(CoreError::validation(
+                            "Root folder does not belong to target's library",
+                            Some("root_folder_id"),
+                        ));
                     }
+                    let eff_folder_path = clean_path
+                        .as_deref()
+                        .unwrap_or(&existing.folder_path);
+                    ensure_folder_within_root(eff_folder_path, &rf.path)?;
+
                     if let Some(ref tids) = clean_tags {
                         verify_tags_exist(tx, tids).await?;
                     }
+
+                    let rescore_files = input.quality_profile_id.is_some();
+                    let effective_pid = match input.quality_profile_id {
+                        Some(opt) => opt,
+                        None => existing.quality_profile_id.map(QualityProfileId::new),
+                    };
+                    let profile = match effective_pid {
+                        Some(pid) => {
+                            let loaded = load_domain_quality_profile_in_tx(tx, pid).await?;
+                            if input.quality_profile_id.is_some() && loaded.is_none() {
+                                return Err(CoreError::validation(
+                                    "Referenced root folder or quality profile does not exist",
+                                    Some("quality_profile_id"),
+                                ));
+                            }
+                            loaded
+                        }
+                        None => None,
+                    };
 
                     let mut active: version_targets::ActiveModel = existing.into();
                     if let Some(l) = clean_label {
@@ -601,18 +646,28 @@ impl TargetService {
                             .filter(version_target_tags::Column::VersionTargetId.eq(id.as_i64()))
                             .exec(tx)
                             .await?;
-                        for tid in tids {
-                            version_target_tags::ActiveModel {
-                                version_target_id: Set(id.as_i64()),
-                                tag_id: Set(tid.as_i64()),
-                            }
-                            .insert(tx)
-                            .await?;
+                        if !tids.is_empty() {
+                            let tag_models: Vec<version_target_tags::ActiveModel> = tids
+                                .into_iter()
+                                .map(|tid| version_target_tags::ActiveModel {
+                                    version_target_id: Set(id.as_i64()),
+                                    tag_id: Set(tid.as_i64()),
+                                })
+                                .collect();
+                            version_target_tags::Entity::insert_many(tag_models)
+                                .exec(tx)
+                                .await?;
                         }
                     }
 
-                    recompute_target_rollups(tx, id, profile.as_ref(), Some(ruleset.as_ref()))
-                        .await?;
+                    recompute_target_rollups_with_options(
+                        tx,
+                        id,
+                        profile.as_ref(),
+                        Some(ruleset.as_ref()),
+                        rescore_files,
+                    )
+                    .await?;
                     Ok::<_, CoreError>(MediaItemId::new(item_id))
                 })
             })
@@ -708,22 +763,13 @@ impl TargetService {
         target_id: VersionTargetId,
         preset: MonitorPreset,
     ) -> Result<VersionTargetDetail, CoreError> {
-        let target_ro = version_targets::Entity::find_by_id(target_id.as_i64())
-            .one(self.db.read().conn())
-            .await?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("Version target {} not found", target_id.as_i64()))
-            })?;
-        let (profile, ruleset) = self
-            .load_eval_context(target_ro.quality_profile_id.map(QualityProfileId::new))
-            .await?;
+        let ruleset = self.quality.compiled_ruleset().await?;
         let now_utc = Utc::now();
         let now = now_utc.fixed_offset();
 
         let media_item_id = self
             .db
             .write_tx(|tx| {
-                let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
@@ -736,6 +782,13 @@ impl TargetService {
                         )));
                     };
                     let item_id = target.media_item_id;
+                    let profile = match target.quality_profile_id {
+                        Some(pid) => {
+                            load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid))
+                                .await?
+                        }
+                        None => None,
+                    };
                     let mut active: version_targets::ActiveModel = target.into();
                     active.monitor_preset = Set(preset.as_str().to_string());
                     active.updated_at = Set(now);
@@ -760,6 +813,8 @@ impl TargetService {
                         )
                         .all(tx)
                         .await?;
+                    let mut to_monitor: Vec<i64> = Vec::new();
+                    let mut to_unmonitor: Vec<i64> = Vec::new();
                     for vte in vtes {
                         if let Some(ep) = ep_map.get(&vte.episode_id) {
                             let new_mon = evaluate_monitor_preset(
@@ -773,11 +828,31 @@ impl TargetService {
                                 now_utc,
                             );
                             if vte.monitored != new_mon {
-                                let mut active_vte: version_target_episodes::ActiveModel =
-                                    vte.into();
-                                active_vte.monitored = Set(new_mon);
-                                active_vte.update(tx).await?;
+                                if new_mon {
+                                    to_monitor.push(vte.episode_id);
+                                } else {
+                                    to_unmonitor.push(vte.episode_id);
+                                }
                             }
+                        }
+                    }
+
+                    for (mon_val, ep_ids) in [(true, to_monitor), (false, to_unmonitor)] {
+                        for chunk in ep_ids.chunks(MAX_BATCH_INPUT) {
+                            version_target_episodes::Entity::update_many()
+                                .col_expr(
+                                    version_target_episodes::Column::Monitored,
+                                    Expr::value(mon_val),
+                                )
+                                .filter(
+                                    version_target_episodes::Column::VersionTargetId
+                                        .eq(target_id.as_i64()),
+                                )
+                                .filter(
+                                    version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()),
+                                )
+                                .exec(tx)
+                                .await?;
                         }
                     }
 
@@ -802,27 +877,24 @@ impl TargetService {
         episode_ids: &[EpisodeId],
         monitored: bool,
     ) -> Result<VersionTargetDetail, CoreError> {
-        let target_ro = version_targets::Entity::find_by_id(target_id.as_i64())
-            .one(self.db.read().conn())
-            .await?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("Version target {} not found", target_id.as_i64()))
-            })?;
-        let (profile, ruleset) = self
-            .load_eval_context(target_ro.quality_profile_id.map(QualityProfileId::new))
-            .await?;
         let raw_ep_ids: Vec<i64> = episode_ids
             .iter()
             .map(|id| id.as_i64())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if raw_ep_ids.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("episode_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("episode_ids"),
+            ));
+        }
+        let ruleset = self.quality.compiled_ruleset().await?;
 
         let media_item_id = self
             .db
             .write_tx(|tx| {
                 let raw_ep_ids = raw_ep_ids.clone();
-                let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
@@ -833,6 +905,13 @@ impl TargetService {
                             "Version target {} not found",
                             target_id.as_i64()
                         )));
+                    };
+                    let profile = match target.quality_profile_id {
+                        Some(pid) => {
+                            load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid))
+                                .await?
+                        }
+                        None => None,
                     };
                     if !raw_ep_ids.is_empty() {
                         version_target_episodes::Entity::update_many()
@@ -905,29 +984,31 @@ impl TargetService {
         if target_ids.is_empty() {
             return Ok(Vec::new());
         }
+        if target_ids.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("target_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("target_ids"),
+            ));
+        }
 
         let add_tags = dedup_tag_ids(input.add_tag_ids);
         let remove_tags = dedup_tag_ids(input.remove_tag_ids);
+        if add_tags.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("add_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("add_tag_ids"),
+            ));
+        }
+        if remove_tags.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("remove_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("remove_tag_ids"),
+            ));
+        }
 
-        let conn = self.db.read().conn();
-        let existing_ro = version_targets::Entity::find()
-            .filter(version_targets::Column::Id.is_in(target_ids.clone()))
-            .all(conn)
-            .await?;
-        let mut profiles_by_id = HashMap::new();
-        let mut pids_to_load: BTreeSet<i64> = existing_ro
-            .iter()
-            .filter_map(|t| t.quality_profile_id)
-            .collect();
-        if let Some(Some(new_pid)) = input.quality_profile_id {
-            pids_to_load.insert(new_pid.as_i64());
-        }
-        for pid in pids_to_load {
-            let view = self.quality.get_profile(QualityProfileId::new(pid)).await?;
-            profiles_by_id.insert(pid, profile_view_to_domain(&view));
-        }
         let ruleset = self.quality.compiled_ruleset().await?;
         let now = Utc::now().fixed_offset();
+        let rescore_files = input.quality_profile_id.is_some();
 
         let updated_ids = self
             .db
@@ -935,12 +1016,11 @@ impl TargetService {
                 let target_ids = target_ids.clone();
                 let add_tags = add_tags.clone();
                 let remove_tags = remove_tags.clone();
-                let profiles_by_id = profiles_by_id.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     verify_tags_exist(tx, &add_tags).await?;
 
-                    let rf_library_id = if let Some(rfid) = input.root_folder_id {
+                    let rf_row = if let Some(rfid) = input.root_folder_id {
                         let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
                             .one(tx)
                             .await?
@@ -950,10 +1030,22 @@ impl TargetService {
                                 rfid.as_i64()
                             )));
                         };
-                        Some(rf.library_id)
+                        Some(rf)
                     } else {
                         None
                     };
+
+                    if let Some(Some(new_pid)) = input.quality_profile_id {
+                        let exists = load_domain_quality_profile_in_tx(tx, new_pid)
+                            .await?
+                            .is_some();
+                        if !exists {
+                            return Err(CoreError::validation(
+                                "Referenced quality profile does not exist",
+                                Some("quality_profile_id"),
+                            ));
+                        }
+                    }
 
                     let targets = version_targets::Entity::find()
                         .filter(version_targets::Column::Id.is_in(target_ids.clone()))
@@ -964,17 +1056,19 @@ impl TargetService {
                             "One or more version targets do not exist".to_string(),
                         ));
                     }
-                    if let Some(expected_lib) = rf_library_id {
+                    if let Some(ref rf) = rf_row {
                         for t in &targets {
-                            if t.library_id != expected_lib {
+                            if t.library_id != rf.library_id {
                                 return Err(CoreError::validation(
                                     "Bulk root_folder_id does not belong to every selected target's library",
                                     Some("root_folder_id"),
                                 ));
                             }
+                            ensure_folder_within_root(&t.folder_path, &rf.path)?;
                         }
                     }
 
+                    let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> = HashMap::new();
                     for t in targets {
                         let tid = t.id;
                         let effective_pid = match input.quality_profile_id {
@@ -1029,12 +1123,27 @@ impl TargetService {
                             }
                         }
 
-                        let profile_opt = effective_pid.and_then(|pid| profiles_by_id.get(&pid));
-                        recompute_target_rollups(
+                        let profile_opt = if let Some(pid) = effective_pid {
+                            if let Some(cached) = profiles_by_id.get(&pid) {
+                                cached.as_ref()
+                            } else {
+                                let loaded = load_domain_quality_profile_in_tx(
+                                    tx,
+                                    QualityProfileId::new(pid),
+                                )
+                                .await?;
+                                profiles_by_id.insert(pid, loaded);
+                                profiles_by_id.get(&pid).and_then(|o| o.as_ref())
+                            }
+                        } else {
+                            None
+                        };
+                        recompute_target_rollups_with_options(
                             tx,
                             VersionTargetId::new(tid),
                             profile_opt,
                             Some(ruleset.as_ref()),
+                            rescore_files,
                         )
                         .await?;
                     }
@@ -1078,19 +1187,6 @@ impl TargetService {
             ));
         }
 
-        let target_ro = version_targets::Entity::find_by_id(input.version_target_id.as_i64())
-            .one(self.db.read().conn())
-            .await?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!(
-                    "Version target {} not found",
-                    input.version_target_id.as_i64()
-                ))
-            })?;
-        let (profile, ruleset) = self
-            .load_eval_context(target_ro.quality_profile_id.map(QualityProfileId::new))
-            .await?;
-
         let ep_ids_raw: Vec<i64> = input
             .episode_ids
             .iter()
@@ -1098,6 +1194,13 @@ impl TargetService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if ep_ids_raw.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("episode_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("episode_ids"),
+            ));
+        }
+        let ruleset = self.quality.compiled_ruleset().await?;
         let now = Utc::now().fixed_offset();
 
         let (file_model, media_item_id) = self
@@ -1106,7 +1209,6 @@ impl TargetService {
                 let input = input.clone();
                 let rel_path = rel_path.clone();
                 let ep_ids_raw = ep_ids_raw.clone();
-                let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(target) =
@@ -1118,6 +1220,13 @@ impl TargetService {
                             "Version target {} not found",
                             input.version_target_id.as_i64()
                         )));
+                    };
+                    let profile = match target.quality_profile_id {
+                        Some(pid) => {
+                            load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid))
+                                .await?
+                        }
+                        None => None,
                     };
 
                     if !ep_ids_raw.is_empty() {
@@ -1134,70 +1243,86 @@ impl TargetService {
                         }
                     }
 
-                    let existing = media_files::Entity::find()
+                    let active_model = media_files::ActiveModel {
+                        version_target_id: Set(target.id),
+                        relative_path: Set(rel_path.clone()),
+                        size_bytes: Set(input.size_bytes),
+                        part_number: Set(input.part_number),
+                        resolution: Set(clean_opt_len(input.resolution, 32)),
+                        video_codec: Set(clean_opt_len(input.video_codec, 32)),
+                        hdr_format: Set(clean_opt_len(input.hdr_format, 32)),
+                        audio_codec: Set(clean_opt_len(input.audio_codec, 32)),
+                        audio_channels: Set(clean_opt_len(input.audio_channels, 16)),
+                        audio_languages: Set(clean_opt_len(input.audio_languages, 255)),
+                        subtitle_languages: Set(clean_opt_len(input.subtitle_languages, 255)),
+                        release_group: Set(clean_opt_len(input.release_group, 64)),
+                        quality_source: Set(clean_opt_len(input.quality_source, 32)),
+                        quality_tier: Set(clean_opt_len(input.quality_tier, 64)),
+                        custom_format_score: Set(input.custom_format_score),
+                        edition: Set(clean_opt_len(input.edition, 128)),
+                        original_filename: Set(clean_opt_len(input.original_filename, 512)),
+                        media_info_json: Set(input.media_info_json),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    };
+                    match media_files::Entity::insert(active_model)
+                        .on_conflict(
+                            OnConflict::columns([
+                                media_files::Column::VersionTargetId,
+                                media_files::Column::RelativePath,
+                            ])
+                            .update_columns([
+                                media_files::Column::SizeBytes,
+                                media_files::Column::PartNumber,
+                                media_files::Column::Resolution,
+                                media_files::Column::VideoCodec,
+                                media_files::Column::HdrFormat,
+                                media_files::Column::AudioCodec,
+                                media_files::Column::AudioChannels,
+                                media_files::Column::AudioLanguages,
+                                media_files::Column::SubtitleLanguages,
+                                media_files::Column::ReleaseGroup,
+                                media_files::Column::QualitySource,
+                                media_files::Column::QualityTier,
+                                media_files::Column::CustomFormatScore,
+                                media_files::Column::Edition,
+                                media_files::Column::OriginalFilename,
+                                media_files::Column::MediaInfoJson,
+                            ])
+                            .to_owned(),
+                        )
+                        .exec(tx)
+                        .await
+                    {
+                        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    let saved = media_files::Entity::find()
                         .filter(media_files::Column::VersionTargetId.eq(target.id))
                         .filter(media_files::Column::RelativePath.eq(&rel_path))
                         .one(tx)
-                        .await?;
-
-                    let saved = if let Some(row) = existing {
-                        let mut active: media_files::ActiveModel = row.into();
-                        active.size_bytes = Set(input.size_bytes);
-                        active.part_number = Set(input.part_number);
-                        active.resolution = Set(clean_opt_len(input.resolution, 32));
-                        active.video_codec = Set(clean_opt_len(input.video_codec, 32));
-                        active.hdr_format = Set(clean_opt_len(input.hdr_format, 32));
-                        active.audio_codec = Set(clean_opt_len(input.audio_codec, 32));
-                        active.audio_channels = Set(clean_opt_len(input.audio_channels, 16));
-                        active.audio_languages = Set(clean_opt_len(input.audio_languages, 255));
-                        active.subtitle_languages =
-                            Set(clean_opt_len(input.subtitle_languages, 255));
-                        active.release_group = Set(clean_opt_len(input.release_group, 64));
-                        active.quality_source = Set(clean_opt_len(input.quality_source, 32));
-                        active.quality_tier = Set(clean_opt_len(input.quality_tier, 64));
-                        active.custom_format_score = Set(input.custom_format_score);
-                        active.edition = Set(clean_opt_len(input.edition, 128));
-                        active.original_filename = Set(clean_opt_len(input.original_filename, 512));
-                        active.media_info_json = Set(input.media_info_json);
-                        active.update(tx).await?
-                    } else {
-                        media_files::ActiveModel {
-                            version_target_id: Set(target.id),
-                            relative_path: Set(rel_path),
-                            size_bytes: Set(input.size_bytes),
-                            part_number: Set(input.part_number),
-                            resolution: Set(clean_opt_len(input.resolution, 32)),
-                            video_codec: Set(clean_opt_len(input.video_codec, 32)),
-                            hdr_format: Set(clean_opt_len(input.hdr_format, 32)),
-                            audio_codec: Set(clean_opt_len(input.audio_codec, 32)),
-                            audio_channels: Set(clean_opt_len(input.audio_channels, 16)),
-                            audio_languages: Set(clean_opt_len(input.audio_languages, 255)),
-                            subtitle_languages: Set(clean_opt_len(input.subtitle_languages, 255)),
-                            release_group: Set(clean_opt_len(input.release_group, 64)),
-                            quality_source: Set(clean_opt_len(input.quality_source, 32)),
-                            quality_tier: Set(clean_opt_len(input.quality_tier, 64)),
-                            custom_format_score: Set(input.custom_format_score),
-                            edition: Set(clean_opt_len(input.edition, 128)),
-                            original_filename: Set(clean_opt_len(input.original_filename, 512)),
-                            media_info_json: Set(input.media_info_json),
-                            discovered_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
                         .await?
-                    };
+                        .ok_or_else(|| {
+                            CoreError::Internal(anyhow::anyhow!(
+                                "Upserted media_file disappeared before lookup"
+                            ))
+                        })?;
 
                     media_file_episodes::Entity::delete_many()
                         .filter(media_file_episodes::Column::MediaFileId.eq(saved.id))
                         .exec(tx)
                         .await?;
-                    for eid in &ep_ids_raw {
-                        media_file_episodes::ActiveModel {
-                            media_file_id: Set(saved.id),
-                            episode_id: Set(*eid),
-                        }
-                        .insert(tx)
-                        .await?;
+                    if !ep_ids_raw.is_empty() {
+                        let mfe_models: Vec<media_file_episodes::ActiveModel> = ep_ids_raw
+                            .iter()
+                            .map(|eid| media_file_episodes::ActiveModel {
+                                media_file_id: Set(saved.id),
+                                episode_id: Set(*eid),
+                            })
+                            .collect();
+                        media_file_episodes::Entity::insert_many(mfe_models)
+                            .exec(tx)
+                            .await?;
                     }
 
                     recompute_target_rollups(
@@ -1225,35 +1350,11 @@ impl TargetService {
     }
 
     pub async fn remove_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
-        let conn = self.db.read().conn();
-        let Some(file_ro) = media_files::Entity::find_by_id(file_id.as_i64())
-            .one(conn)
-            .await?
-        else {
-            return Err(CoreError::NotFound(format!(
-                "Media file {} not found",
-                file_id.as_i64()
-            )));
-        };
-        let target_ro = version_targets::Entity::find_by_id(file_ro.version_target_id)
-            .one(conn)
-            .await?;
-        let ep_ids_ro: Vec<EpisodeId> = media_file_episodes::Entity::find()
-            .filter(media_file_episodes::Column::MediaFileId.eq(file_ro.id))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|j| EpisodeId::new(j.episode_id))
-            .collect();
-        let pid_opt = target_ro
-            .and_then(|t| t.quality_profile_id)
-            .map(QualityProfileId::new);
-        let (profile, ruleset) = self.load_eval_context(pid_opt).await?;
+        let ruleset = self.quality.compiled_ruleset().await?;
 
-        let (deleted_row, media_item_id) = self
+        let (deleted_row, media_item_id, ep_ids) = self
             .db
             .write_tx(|tx| {
-                let profile = profile.clone();
                 let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
@@ -1265,9 +1366,23 @@ impl TargetService {
                             file_id.as_i64()
                         )));
                     };
+                    let ep_ids: Vec<EpisodeId> = media_file_episodes::Entity::find()
+                        .filter(media_file_episodes::Column::MediaFileId.eq(row.id))
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .map(|j| EpisodeId::new(j.episode_id))
+                        .collect();
                     let target = version_targets::Entity::find_by_id(row.version_target_id)
                         .one(tx)
                         .await?;
+                    let profile = match target.as_ref().and_then(|t| t.quality_profile_id) {
+                        Some(pid) => {
+                            load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid))
+                                .await?
+                        }
+                        None => None,
+                    };
                     media_files::Entity::delete_by_id(row.id).exec(tx).await?;
                     if let Some(ref t) = target {
                         recompute_target_rollups(
@@ -1281,6 +1396,7 @@ impl TargetService {
                     Ok::<_, CoreError>((
                         row,
                         target.map(|t| MediaItemId::new(t.media_item_id)),
+                        ep_ids,
                     ))
                 })
             })
@@ -1293,41 +1409,61 @@ impl TargetService {
             });
         }
 
-        Ok(model_to_media_file_view(deleted_row, ep_ids_ro))
+        Ok(model_to_media_file_view(deleted_row, ep_ids))
     }
 
     pub async fn recompute_cutoffs_for_profile(
         &self,
         profile_id: QualityProfileId,
     ) -> Result<usize, CoreError> {
-        let profile = self.quality.get_domain_profile(profile_id).await?;
         let ruleset = self.quality.compiled_ruleset().await?;
+        let target_ids: Vec<i64> = version_targets::Entity::find()
+            .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
+            .order_by_asc(version_targets::Column::Id)
+            .all(self.db.read().conn())
+            .await?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
 
-        let updated = self
-            .db
-            .write_tx(|tx| {
-                let profile = profile.clone();
-                let ruleset = Arc::clone(&ruleset);
-                Box::pin(async move {
-                    let targets = version_targets::Entity::find()
-                        .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
-                        .all(tx)
-                        .await?;
-                    let mut count = 0usize;
-                    for t in targets {
-                        recompute_target_rollups(
-                            tx,
-                            VersionTargetId::new(t.id),
-                            Some(&profile),
-                            Some(ruleset.as_ref()),
-                        )
-                        .await?;
-                        count += 1;
-                    }
-                    Ok::<_, CoreError>(count)
+        let mut updated = 0usize;
+        for chunk in target_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let ruleset = Arc::clone(&ruleset);
+            let chunk_updated = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let Some(profile) =
+                            load_domain_quality_profile_in_tx(tx, profile_id).await?
+                        else {
+                            return Ok::<_, CoreError>(0);
+                        };
+                        let targets = version_targets::Entity::find()
+                            .filter(version_targets::Column::Id.is_in(chunk_vec))
+                            .filter(
+                                version_targets::Column::QualityProfileId.eq(profile_id.as_i64()),
+                            )
+                            .all(tx)
+                            .await?;
+                        let mut count = 0usize;
+                        for t in targets {
+                            recompute_target_rollups_with_options(
+                                tx,
+                                VersionTargetId::new(t.id),
+                                Some(&profile),
+                                Some(ruleset.as_ref()),
+                                true,
+                            )
+                            .await?;
+                            count += 1;
+                        }
+                        Ok::<_, CoreError>(count)
+                    })
                 })
-            })
-            .await?;
+                .await?;
+            updated += chunk_updated;
+        }
 
         Ok(updated)
     }
@@ -1453,9 +1589,9 @@ fn validate_folder_path(raw: &str) -> Result<String, CoreError> {
             Some("folder_path"),
         ));
     }
-    if clean.contains('\0') {
+    if clean.chars().any(char::is_control) {
         return Err(CoreError::validation(
-            "folder_path must not contain NUL bytes",
+            "folder_path must not contain control characters or NUL bytes",
             Some("folder_path"),
         ));
     }
@@ -1468,27 +1604,143 @@ fn validate_folder_path(raw: &str) -> Result<String, CoreError> {
     Ok(clean)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LexicalRootKind {
+    Posix,
+    Drive(String),
+    Unc(String, String),
+    Relative,
+}
+
+fn split_lexical_path(raw: &str) -> Result<(LexicalRootKind, Vec<String>), &'static str> {
+    let norm = raw.trim().replace('\\', "/");
+    let stripped = norm.strip_prefix("//?/").unwrap_or(&norm);
+    let (kind, rest) = if let Some(after_unc) = stripped.strip_prefix("//") {
+        let mut parts = after_unc.splitn(3, '/');
+        let srv = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if srv.is_empty() || share.is_empty() {
+            return Err("invalid UNC path");
+        }
+        (
+            LexicalRootKind::Unc(srv.to_ascii_lowercase(), share.to_ascii_lowercase()),
+            parts.next().unwrap_or(""),
+        )
+    } else if let Some(rest_posix) = stripped.strip_prefix('/') {
+        (LexicalRootKind::Posix, rest_posix)
+    } else if stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        let drive = stripped[..2].to_ascii_lowercase();
+        let after = &stripped[2..];
+        let rest_drive = after
+            .strip_prefix('/')
+            .ok_or("drive-relative path is not allowed")?;
+        (LexicalRootKind::Drive(drive), rest_drive)
+    } else {
+        (LexicalRootKind::Relative, stripped)
+    };
+
+    let mut comps = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("path contains '..' traversal");
+        }
+        comps.push(seg.to_string());
+    }
+    Ok((kind, comps))
+}
+
+fn ensure_folder_within_root(folder_path: &str, root_path: &str) -> Result<(), CoreError> {
+    let (f_kind, f_comps) = split_lexical_path(folder_path)
+        .map_err(|msg| CoreError::validation(format!("Invalid folder_path: {msg}"), Some("folder_path")))?;
+    if f_kind == LexicalRootKind::Relative {
+        if f_comps.is_empty() {
+            return Err(CoreError::validation(
+                "Relative folder_path must not be empty",
+                Some("folder_path"),
+            ));
+        }
+        if f_comps.first().is_some_and(|s| s.contains(':')) {
+            return Err(CoreError::validation(
+                "folder_path must not contain ':' in the first segment",
+                Some("folder_path"),
+            ));
+        }
+        return Ok(());
+    }
+
+    let (r_kind, r_comps) = split_lexical_path(root_path).map_err(|_| {
+        CoreError::validation("Root folder has an invalid path", Some("root_folder_id"))
+    })?;
+    if r_kind == LexicalRootKind::Relative || f_kind != r_kind || f_comps.len() < r_comps.len() {
+        return Err(CoreError::validation(
+            "folder_path must reside inside the selected root folder",
+            Some("folder_path"),
+        ));
+    }
+    let case_insensitive = matches!(
+        r_kind,
+        LexicalRootKind::Drive(_) | LexicalRootKind::Unc(_, _)
+    );
+    let matches_prefix = r_comps.iter().zip(f_comps.iter()).all(|(r, f)| {
+        if case_insensitive {
+            r.eq_ignore_ascii_case(f)
+        } else {
+            r == f
+        }
+    });
+    if !matches_prefix {
+        return Err(CoreError::validation(
+            "folder_path must reside inside the selected root folder",
+            Some("folder_path"),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_relative_file_path(raw: &str) -> Result<String, CoreError> {
-    let clean = raw.trim().to_string();
-    if clean.is_empty() || clean.len() > 512 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
         return Err(CoreError::validation(
             "relative_path must be between 1 and 512 characters",
             Some("relative_path"),
         ));
     }
-    if clean.contains('\0') || clean.starts_with('/') || clean.starts_with('\\') {
+    if trimmed.chars().any(char::is_control) {
         return Err(CoreError::validation(
-            "relative_path must be a safe relative path",
+            "relative_path must not contain control characters or NUL bytes",
             Some("relative_path"),
         ));
     }
-    if clean.split(['/', '\\']).any(|seg| seg == "..") {
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.ends_with('/') {
         return Err(CoreError::validation(
-            "relative_path must not contain '..' traversal segments",
+            "relative_path must be a clean relative path without leading or trailing slashes",
             Some("relative_path"),
         ));
     }
-    Ok(clean)
+    let mut segments = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(CoreError::validation(
+                "relative_path must contain only normal path segments",
+                Some("relative_path"),
+            ));
+        }
+        segments.push(seg);
+    }
+    if segments.first().is_some_and(|s| s.contains(':')) {
+        return Err(CoreError::validation(
+            "relative_path must not contain a drive or stream prefix",
+            Some("relative_path"),
+        ));
+    }
+    Ok(segments.join("/"))
 }
 
 fn clean_opt_len(raw: Option<String>, max_len: usize) -> Option<String> {
