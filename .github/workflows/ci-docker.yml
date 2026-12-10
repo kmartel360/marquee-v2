@@ -8,12 +8,16 @@ on:
       - "docs/**"
       - "reviews/**"
       - "**/*.md"
+      - "docker/Dockerfile.ci"
+      - ".github/workflows/ci-image.yml"
   pull_request:
     branches: ["main", "develop"]
     paths-ignore:
       - "docs/**"
       - "reviews/**"
       - "**/*.md"
+      - "docker/Dockerfile.ci"
+      - ".github/workflows/ci-image.yml"
   workflow_dispatch:
 
 concurrency:
@@ -27,16 +31,25 @@ jobs:
   test:
     name: Test & Lint (UI + Rust)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/marquee-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Cache npm packages
+        uses: actions/cache@v4
         with:
-          node-version: "24"
-          cache: "npm"
-          cache-dependency-path: "ui/package-lock.json"
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('ui/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
 
       - name: UI install, audit, test, and build
         working-directory: ui
@@ -48,37 +61,36 @@ jobs:
           npm run build
 
       - name: Security scan (dependencies & secrets)
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          version: "v0.77.0"
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+        run: >-
+          trivy fs
+          --scanners vuln,secret
+          --severity CRITICAL,HIGH
+          --ignore-unfixed
+          --exit-code 1
+          .
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Check dependencies (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check bans advisories sources
+        run: cargo deny check bans advisories sources
 
-      - name: Clippy & Cargo test (SQLite)
+      - name: Clippy & Cargo nextest (SQLite)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo nextest run --workspace
 
   test-postgres:
     name: Dual-DB Verification (PostgreSQL 17)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/marquee-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     services:
       postgres:
         image: postgres:17-alpine
@@ -86,8 +98,6 @@ jobs:
           POSTGRES_USER: marquee
           POSTGRES_PASSWORD: marquee
           POSTGRES_DB: marquee_test
-        ports:
-          - 5432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -97,16 +107,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Run PostgreSQL 17 parity tests (marquee-db)
         env:
-          TEST_POSTGRES_URL: postgres://marquee:marquee@127.0.0.1:5432/marquee_test?sslmode=disable
-        run: cargo test -p marquee-db
+          TEST_POSTGRES_URL: postgres://marquee:marquee@postgres:5432/marquee_test?sslmode=disable
+        run: cargo nextest run -p marquee-db
 
   docker:
     name: Build & Push Docker Image (GHCR)
