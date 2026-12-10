@@ -5,7 +5,7 @@ use url::Url;
 use marquee_domain::NotificationChannelType;
 
 use crate::http::{
-    HttpClientFactory, read_limited_text, redact_url_secrets, reject_cloud_metadata_url,
+    HttpClientFactory, read_limited_text, redact_urls_in_text, reject_cloud_metadata_url,
 };
 
 use super::{ChannelPublicConfig, ChannelSecretConfig, NotificationPayload, hmac_sha256_hex};
@@ -109,7 +109,19 @@ async fn send_discord(
         .context("Failed to deliver Discord webhook")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Discord", res, &[url]).await);
+        let token_seg = Url::parse(url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(str::to_string))
+            })
+            .unwrap_or_default();
+        let err_msg = if token_seg.is_empty() {
+            format_http_error("Discord", res, &[url]).await
+        } else {
+            format_http_error("Discord", res, &[url, &token_seg]).await
+        };
+        bail!("{err_msg}");
     }
     Ok(())
 }
@@ -502,7 +514,7 @@ async fn format_http_error(provider: &str, res: reqwest::Response, secrets: &[&s
             } else {
                 trimmed.replace(['\r', '\n'], " ")
             };
-            let mut scrubbed = redact_url_secrets(&raw);
+            let mut scrubbed = redact_urls_in_text(&raw);
             for secret in secrets {
                 let s = secret.trim();
                 if !s.is_empty() {

@@ -162,10 +162,19 @@ where
         .await
         .map_err(|e| e.without_url())?;
     if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        && matches!(auth, QbitAuth::Cookie(_))
+        && let QbitAuth::Cookie(ref failed_cookie) = auth
     {
-        factory.cached_session_invalidate(&session_cache_key(conn)).await;
-        let fresh = authenticate(http, factory, conn, true).await?;
+        let cache_key = session_cache_key(conn);
+        let evicted = factory
+            .cached_session_invalidate_if_matches(&cache_key, failed_cookie)
+            .await;
+        let fresh = authenticate(http, factory, conn, evicted).await?;
+        let fresh = match fresh {
+            QbitAuth::Cookie(ref c) if c == failed_cookie => {
+                authenticate(http, factory, conn, true).await?
+            }
+            other => other,
+        };
         let retry_res = build_req(&fresh)
             .send()
             .await
@@ -211,6 +220,9 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
+    if add.torrent_bytes.is_none() {
+        crate::downloads::validate_download_url(&add.download_url, true)?;
+    }
     let url = format!("{}/api/v2/torrents/add", clean_base(conn));
     let clean_tags = normalize_client_tags(&add.tags);
 

@@ -149,7 +149,9 @@ pub fn apply_path_mappings(local_path: &str, mappings: &[PathMapping]) -> String
             .trim_end_matches('/')
             .to_string();
         let rest = &normalized[strip_len..];
-        let joined = if rest.is_empty() || rest.starts_with('/') {
+        let joined = if rp.is_empty() && rest.is_empty() {
+            "/".to_string()
+        } else if rest.is_empty() || rest.starts_with('/') {
             format!("{rp}{rest}")
         } else {
             format!("{rp}/{rest}")
@@ -192,6 +194,16 @@ mod tests {
         assert_eq!(
             apply_path_mappings("/other/path/file.mkv", &mappings),
             "/other/path/file.mkv"
+        );
+        assert_eq!(
+            apply_path_mappings(
+                "/data",
+                &[PathMapping {
+                    local_prefix: "/data".to_string(),
+                    remote_prefix: "/".to_string(),
+                }]
+            ),
+            "/"
         );
     }
 }

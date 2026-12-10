@@ -74,6 +74,7 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
+    let valid_url = crate::downloads::validate_download_url(&add.download_url, false)?;
     let filename = if add.title.ends_with(".nzb") {
         add.title.clone()
     } else {
@@ -85,7 +86,7 @@ pub async fn add_download(
         "append",
         json!([
             filename,
-            add.download_url,
+            valid_url,
             add.category,
             0,
             false,

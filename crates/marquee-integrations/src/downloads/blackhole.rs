@@ -101,7 +101,15 @@ fn sanitize_filename_stem(raw: &str) -> String {
         }
     }
     let trimmed = out.trim().trim_matches('.');
-    let truncated: String = trimmed.chars().take(180).collect();
+    let mut end_byte = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        if next_end > 180 {
+            break;
+        }
+        end_byte = next_end;
+    }
+    let truncated = &trimmed[..end_byte];
     let final_stem = truncated.trim_end_matches(['.', ' ', '\t']);
     if final_stem.is_empty() {
         "marquee-download".to_string()
@@ -429,4 +437,16 @@ pub async fn remove_download(
         tokio::fs::remove_file(&resolved).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_stem_caps_utf8_bytes_not_chars() {
+        let stem = sanitize_filename_stem(&"あ".repeat(100));
+        assert!(stem.len() <= 180);
+        assert!(!stem.is_empty());
+    }
 }

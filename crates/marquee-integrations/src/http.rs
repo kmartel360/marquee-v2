@@ -1,3 +1,4 @@
+use std::future::ready;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use moka::future::Cache;
+use moka::ops::compute::{CompResult, Op};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Certificate, Client, Proxy};
 use serde::de::DeserializeOwned;
@@ -143,15 +145,7 @@ impl Resolve for MetadataSafeDnsResolver {
     }
 }
 
-/// Rejects URLs targeting cloud instance metadata endpoints (AWS/GCP/Azure/OpenStack/Alibaba/Tencent)
-/// or non-HTTP(S) schemes while still allowing normal homelab LAN/Docker addresses.
-pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
-    let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => bail!("Unsupported URL scheme '{other}'; expected http or https"),
-    }
-
+fn reject_cloud_metadata_host_and_ip(parsed: &Url) -> Result<()> {
     let host = parsed
         .host_str()
         .context("URL is missing a host")?
@@ -183,6 +177,32 @@ pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Rejects URLs targeting cloud instance metadata endpoints (AWS/GCP/Azure/OpenStack/Alibaba/Tencent)
+/// or non-HTTP(S) schemes while still allowing normal homelab LAN/Docker addresses.
+pub fn reject_cloud_metadata_url(raw_url: &str) -> Result<()> {
+    let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => bail!("Unsupported URL scheme '{other}'; expected http or https"),
+    }
+    reject_cloud_metadata_host_and_ip(&parsed)
+}
+
+/// Rejects explicit proxy URLs targeting cloud instance metadata endpoints while allowing
+/// HTTP/HTTPS and SOCKS4/SOCKS5 proxy schemes (e.g. Gluetun / VPN containers).
+pub fn reject_cloud_metadata_proxy_url(raw_url: &str) -> Result<()> {
+    let parsed = Url::parse(raw_url.trim()).context("Invalid proxy URL")?;
+    match parsed.scheme() {
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
+        other => {
+            bail!(
+                "Unsupported proxy scheme '{other}'; expected http, https, socks4, socks5, or socks5h"
+            )
+        }
+    }
+    reject_cloud_metadata_host_and_ip(&parsed)
 }
 
 /// Validate and normalize an integration base URL: trims whitespace and trailing slashes,
@@ -221,6 +241,12 @@ pub fn same_url_origin(a: &str, b: &str) -> bool {
     let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
         return false;
     };
+    if !matches!(ua.scheme(), "http" | "https")
+        || ua.host_str().is_none()
+        || ub.host_str().is_none()
+    {
+        return false;
+    }
     let host_a = ua
         .host_str()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
@@ -279,6 +305,15 @@ pub fn redact_url_secrets(raw: &str) -> String {
         {
             next_segs[3] = "REDACTED".to_string();
             modified = true;
+        } else if segments.len() >= 5
+            && segments[0].eq_ignore_ascii_case("api")
+            && segments[1].len() >= 2
+            && segments[1].as_bytes()[0].eq_ignore_ascii_case(&b'v')
+            && segments[1][1..].bytes().all(|b| b.is_ascii_digit())
+            && segments[2].eq_ignore_ascii_case("webhooks")
+        {
+            next_segs[4] = "REDACTED".to_string();
+            modified = true;
         }
         if modified {
             parsed.set_path(&format!("/{}", next_segs.join("/")));
@@ -308,6 +343,48 @@ pub fn redact_url_secrets(raw: &str) -> String {
     }
 
     parsed.to_string()
+}
+
+/// Redact any embedded `http://` or `https://` URLs inside free-form prose (e.g. error bodies)
+/// while preserving surrounding diagnostic text verbatim.
+pub fn redact_urls_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        let is_http = rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || rest
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if is_http {
+            let mut end = i;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`') {
+                    break;
+                }
+                end += 1;
+            }
+            let mut token_end = end;
+            while token_end > i
+                && matches!(bytes[token_end - 1], b',' | b';' | b')' | b'.' | b'!')
+            {
+                token_end -= 1;
+            }
+            let candidate_end = if token_end > i { token_end } else { end };
+            out.push_str(&redact_url_secrets(&raw[i..candidate_end]));
+            out.push_str(&raw[candidate_end..end]);
+            i = end;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// Read an HTTP response body into bytes with strict `max_bytes` enforcement.
@@ -451,15 +528,20 @@ impl HttpClientFactory {
         self.session_cache.invalidate(key).await;
     }
 
-    /// Invalidate a cached session token only if the stored value still matches `expected`,
+    /// Atomically invalidate a cached session token only if the stored value matches `expected`,
     /// preventing concurrent 401 responders from evicting a newly refreshed token.
     pub async fn cached_session_invalidate_if_matches(&self, key: &str, expected: &str) -> bool {
-        if self.session_cache.get(key).await.as_deref() == Some(expected) {
-            self.session_cache.invalidate(key).await;
-            true
-        } else {
-            false
-        }
+        let res = self
+            .session_cache
+            .entry_by_ref(key)
+            .and_compute_with(|maybe_entry| {
+                ready(match maybe_entry {
+                    Some(entry) if entry.value() == expected => Op::Remove,
+                    _ => Op::Nop,
+                })
+            })
+            .await;
+        matches!(res, CompResult::Removed(_))
     }
 
     pub fn build(&self, allow_insecure_tls: bool, explicit_proxy: Option<&str>) -> Result<Client> {
@@ -508,8 +590,9 @@ impl HttpClientFactory {
         let Some(proxy_str) = explicit_proxy.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.build_no_redirects(allow_insecure_tls, None);
         };
-        reject_cloud_metadata_url(proxy_str).context("Explicit proxy URL failed SSRF validation")?;
-        let key = (allow_insecure_tls, false, proxy_str.to_string());
+        reject_cloud_metadata_proxy_url(proxy_str)
+            .context("Explicit proxy URL failed SSRF validation")?;
+        let key = (allow_insecure_tls, false, cache_secret_digest(proxy_str));
         self.proxy_clients
             .try_get_with(key, async { self.build_fresh(allow_insecure_tls, Some(proxy_str), false) })
             .await
@@ -528,7 +611,7 @@ impl HttpClientFactory {
                     return attempt.error("Too many redirects");
                 }
                 if let Err(err) = reject_cloud_metadata_url(attempt.url().as_str()) {
-                    return attempt.error(err);
+                    return attempt.error(SsrfBlockedError(err.to_string()));
                 }
                 attempt.follow()
             })
@@ -552,9 +635,11 @@ impl HttpClientFactory {
         }
 
         if let Some(proxy_url) = explicit_proxy.map(str::trim).filter(|s| !s.is_empty()) {
-            reject_cloud_metadata_url(proxy_url)
+            reject_cloud_metadata_proxy_url(proxy_url)
                 .context("Explicit proxy URL failed SSRF validation")?;
-            let proxy = Proxy::all(proxy_url).context("Invalid outbound proxy URL")?;
+            let proxy = Proxy::all(proxy_url)
+                .map_err(|e| e.without_url())
+                .context("Invalid outbound proxy URL")?;
             builder = builder.proxy(proxy);
         }
 
@@ -671,6 +756,12 @@ mod tests {
             "http://sonarr.local:8989",
             "http://sonarr.local:8990"
         ));
+        assert!(!same_url_origin("file:///a", "file:///b"));
+
+        let factory = HttpClientFactory::new_default();
+        assert!(factory.build_no_redirects(false, Some("socks5h://127.0.0.1:1080")).is_ok());
+        assert!(factory.build_no_redirects(false, Some("socks5://169.254.169.254:1080")).is_err());
+        assert!(factory.build_no_redirects(false, Some("file:///etc/passwd")).is_err());
     }
 
     #[test]
@@ -684,6 +775,10 @@ mod tests {
             "https://discord.com/api/webhooks/12345/REDACTED"
         );
         assert_eq!(
+            redact_url_secrets("https://discord.com/api/v10/webhooks/12345/secret-token-xyz"),
+            "https://discord.com/api/v10/webhooks/12345/REDACTED"
+        );
+        assert_eq!(
             redact_url_secrets("https://api.telegram.org/bot12345:AAZZ/sendMessage"),
             "https://api.telegram.org/botREDACTED/sendMessage"
         );
@@ -694,6 +789,10 @@ mod tests {
         assert_eq!(
             redact_additional_params("&passkey=supersecret&freeleech=1"),
             "passkey=REDACTED&freeleech=1"
+        );
+        assert_eq!(
+            redact_urls_in_text("Invalid token for https://discord.com/api/v10/webhooks/1/SECRET!"),
+            "Invalid token for https://discord.com/api/v10/webhooks/1/REDACTED!"
         );
     }
 }

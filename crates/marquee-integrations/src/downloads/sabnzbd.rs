@@ -115,9 +115,10 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
+    let valid_url = crate::downloads::validate_download_url(&add.download_url, false)?;
     let mut params = vec![
         ("mode", "addurl".to_string()),
-        ("name", add.download_url.clone()),
+        ("name", valid_url.to_string()),
         ("nzbname", add.title.clone()),
     ];
     if !add.category.trim().is_empty() {
@@ -447,10 +448,17 @@ fn parse_sab_timeleft(raw: &str) -> Option<i64> {
         .map(|p| p.trim().parse::<i64>().ok())
         .collect::<Option<Vec<_>>>()?;
     match parts.as_slice() {
-        [h, m, s] => Some(h.saturating_mul(3600) + m.saturating_mul(60) + s),
-        [d, h, m, s] => {
-            Some(d.saturating_mul(86400) + h.saturating_mul(3600) + m.saturating_mul(60) + s)
-        }
+        [h, m, s] => Some(
+            h.saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(*s),
+        ),
+        [d, h, m, s] => Some(
+            d.saturating_mul(86400)
+                .saturating_add(h.saturating_mul(3600))
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(*s),
+        ),
         _ => None,
     }
 }
@@ -473,5 +481,6 @@ mod tests {
         assert_eq!(parse_sab_action_progress("Unpacking: 25/100 MB"), Some(25.0));
         assert_eq!(parse_sab_action_progress("Repairing: 62.5%"), Some(62.5));
         assert_eq!(parse_sab_action_progress("Verifying..."), None);
+        assert_eq!(parse_sab_timeleft("9999999999999999:1:0"), Some(i64::MAX));
     }
 }

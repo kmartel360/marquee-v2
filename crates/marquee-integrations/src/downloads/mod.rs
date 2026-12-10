@@ -79,7 +79,7 @@ pub struct ClientTestResult {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AddDownloadRequest {
     pub download_url: String,
     /// Optional raw `.torrent` file bytes pre-fetched by Marquee (e.g. from Prowlarr)
@@ -91,6 +91,35 @@ pub struct AddDownloadRequest {
     pub paused: bool,
     pub seed_ratio_limit: Option<f64>,
     pub seed_time_limit_mins: Option<i32>,
+}
+
+impl std::fmt::Debug for AddDownloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_url = if starts_with_ascii_ci(self.download_url.trim(), b"magnet:") {
+            "[magnet URI]"
+        } else {
+            ""
+        };
+        let url_display = if !redacted_url.is_empty() {
+            redacted_url.to_string()
+        } else {
+            redact_url_secrets(&self.download_url)
+        };
+        let bytes_desc = self
+            .torrent_bytes
+            .as_ref()
+            .map(|b| format!("<{} bytes>", b.len()));
+        f.debug_struct("AddDownloadRequest")
+            .field("download_url", &url_display)
+            .field("torrent_bytes", &bytes_desc)
+            .field("title", &self.title)
+            .field("category", &self.category)
+            .field("tags", &self.tags)
+            .field("paused", &self.paused)
+            .field("seed_ratio_limit", &self.seed_ratio_limit)
+            .field("seed_time_limit_mins", &self.seed_time_limit_mins)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
@@ -283,6 +312,15 @@ impl DownloadClient for HttpDownloadClient {
     }
 
     async fn add(&self, req: &AddDownloadRequest) -> Result<AddDownloadResult> {
+        if req.torrent_bytes.is_none() {
+            let allow_magnet = !matches!(
+                self.conn.client_type,
+                DownloadClientType::Sabnzbd
+                    | DownloadClientType::Nzbget
+                    | DownloadClientType::UsenetBlackhole
+            );
+            validate_download_url(&req.download_url, allow_magnet)?;
+        }
         let http = if is_blackhole(self.conn.client_type) {
             self.http_factory
                 .build_no_redirects(self.conn.ignore_tls_errors, None)?
@@ -515,25 +553,41 @@ pub(crate) fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+/// Validates an untrusted download URL before prefetching or forwarding to a download client:
+/// rejects control characters (blocking multi-URL `\n` injection in qBittorrent), rejects
+/// unsupported schemes (`file://`, local paths, etc.), enforces `allow_magnet`, and blocks
+/// cloud metadata endpoints.
+pub(crate) fn validate_download_url(raw: &str, allow_magnet: bool) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Download URL cannot be empty");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("Download URL contains disallowed control characters");
+    }
+    if starts_with_ascii_ci(trimmed, b"magnet:") {
+        if !allow_magnet {
+            bail!("Magnet links are not supported by this download client");
+        }
+        return Ok(trimmed);
+    }
+    reject_cloud_metadata_url(trimmed)?;
+    Ok(trimmed)
+}
+
 /// Resolves an HTTP/HTTPS torrent download URL (such as a Prowlarr proxy download link) on the
 /// Marquee server before handing it to a torrent client:
-/// - Enforces cloud-metadata SSRF checks on every redirect hop AND resolved DNS (returning `Err` if blocked).
+/// - Rejects unsupported schemes, control characters, and cloud-metadata SSRF on every hop AND resolved DNS.
 /// - Follows HTTP redirects up to 5 hops; if any redirect targets a `magnet:` URI, returns it directly.
-/// - Streams up to 16 MiB; if the response is a valid bencoded `.torrent` file, returns the raw bytes
-///   so clients behind VPNs/separate networks receive the file directly without reaching Prowlarr.
-/// - On transient fetch failure or non-torrent response (never SSRF block), falls back to the original URL.
+/// - Streams up to 16 MiB; if the response is a valid bencoded `.torrent` file, returns the raw bytes.
+/// - Fails closed on SSRF blocks, invalid schemes, missing `Location`, or redirect-limit exhaustion.
 pub async fn resolve_torrent_payload(
     http_factory: &HttpClientFactory,
     download_url: &str,
     allow_insecure_tls: bool,
 ) -> Result<ResolvedTorrentPayload> {
-    let trimmed = download_url.trim();
+    let trimmed = validate_download_url(download_url, true)?;
     if starts_with_ascii_ci(trimmed, b"magnet:") {
-        return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
-    }
-    let is_http =
-        starts_with_ascii_ci(trimmed, b"http://") || starts_with_ascii_ci(trimmed, b"https://");
-    if !is_http {
         return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
     }
 
@@ -541,7 +595,7 @@ pub async fn resolve_torrent_payload(
 
     let mut current_url = trimmed.to_string();
     for _ in 0..=MAX_REDIRECT_HOPS {
-        reject_cloud_metadata_url(&current_url)?;
+        validate_download_url(&current_url, false)?;
         let mut res = match client
             .get(&current_url)
             .header("User-Agent", format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
@@ -566,12 +620,23 @@ pub async fn resolve_torrent_payload(
             }
         };
 
-        if res.status().is_redirection() {
+        if matches!(
+            res.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
             let Some(loc_raw) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
-                break;
+                bail!("Torrent download redirect response omitted Location header");
             };
             let loc = loc_raw.trim();
+            if loc.chars().any(char::is_control) {
+                bail!("Torrent redirect Location contains disallowed control characters");
+            }
             if starts_with_ascii_ci(loc, b"magnet:") {
+                validate_download_url(loc, true)?;
                 return Ok(ResolvedTorrentPayload::Url(loc.to_string()));
             }
             let next_url = if let Ok(base) = Url::parse(&current_url) {
@@ -581,7 +646,7 @@ pub async fn resolve_torrent_payload(
             } else {
                 loc.to_string()
             };
-            reject_cloud_metadata_url(&next_url)?;
+            validate_download_url(&next_url, false)?;
             current_url = next_url;
             continue;
         }
@@ -642,7 +707,7 @@ pub async fn resolve_torrent_payload(
         return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
     }
 
-    Ok(ResolvedTorrentPayload::Url(trimmed.to_string()))
+    bail!("Torrent download URL exceeded {MAX_REDIRECT_HOPS} redirect hops without resolving")
 }
 
 /// Extract lowercase hex BitTorrent infohash from raw bencoded `.torrent` bytes (`info` dict).

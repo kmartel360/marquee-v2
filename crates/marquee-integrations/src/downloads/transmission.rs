@@ -126,8 +126,9 @@ pub async fn add_download(
             "paused": add.paused,
         })
     } else {
+        let valid_url = crate::downloads::validate_download_url(&add.download_url, true)?;
         json!({
-            "filename": add.download_url,
+            "filename": valid_url,
             "paused": add.paused,
         })
     };

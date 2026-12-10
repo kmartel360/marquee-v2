@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -66,7 +67,20 @@ impl MediaInfoProber {
             return None;
         }
 
-        let input_arg = format!("file:{}", canonical.display());
+        let mut input_arg = OsString::from("file:");
+        #[cfg(windows)]
+        {
+            let raw = canonical.to_string_lossy();
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                input_arg.push(stripped);
+            } else {
+                input_arg.push(canonical.as_os_str());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            input_arg.push(canonical.as_os_str());
+        }
         let _permit = self.semaphore.acquire().await.ok()?;
 
         let mut cmd = Command::new("ffprobe");

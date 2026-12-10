@@ -138,36 +138,58 @@ fn parse_xmlrpc_response(xml: &str) -> Result<Result<XmlVal, String>> {
                     }
                     stack.push(Frame::BareValue(String::new()));
                 } else if name.eq_ignore_ascii_case("array") {
+                    if stack.len() >= MAX_XMLRPC_DEPTH * 2 {
+                        bail!("XML-RPC nesting depth exceeded {MAX_XMLRPC_DEPTH}");
+                    }
                     stack.push(Frame::Array(Vec::new()));
                 } else if name.eq_ignore_ascii_case("struct") {
+                    if stack.len() >= MAX_XMLRPC_DEPTH * 2 {
+                        bail!("XML-RPC nesting depth exceeded {MAX_XMLRPC_DEPTH}");
+                    }
                     stack.push(Frame::Struct(Vec::new(), None));
                 } else if name.eq_ignore_ascii_case("name") {
                     in_name = true;
                     current_name.clear();
                 } else if matches!(
-                    name.as_str(),
+                    name.to_ascii_lowercase().as_str(),
                     "string" | "i4" | "int" | "i8" | "ex:i8" | "boolean" | "double" | "base64"
                 ) {
+                    if stack.len() >= MAX_XMLRPC_DEPTH * 2 {
+                        bail!("XML-RPC nesting depth exceeded {MAX_XMLRPC_DEPTH}");
+                    }
                     stack.push(Frame::TypedValue(name, String::new()));
                 }
             }
             Ok(Event::Empty(ref e)) => {
                 let name = e.name().as_ref().to_string();
-                if matches!(name.as_str(), "string" | "nil") {
-                    let val = if name == "string" {
-                        XmlVal::Str(String::new())
-                    } else {
-                        XmlVal::Nil
+                let lower = name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "string" | "nil" | "array") {
+                    let val = match lower.as_str() {
+                        "string" => XmlVal::Str(String::new()),
+                        "array" => XmlVal::Array(Vec::new()),
+                        _ => XmlVal::Nil,
                     };
                     if matches!(stack.last(), Some(Frame::BareValue(_))) {
                         stack.pop();
                     }
                     push_completed(val, &mut stack, &mut top_value);
-                } else if name == "value" {
+                } else if lower == "value" {
                     push_completed(XmlVal::Str(String::new()), &mut stack, &mut top_value);
                 }
             }
             Ok(Event::Text(ref e)) => {
+                let text = e.as_ref();
+                if in_name {
+                    current_name.push_str(text);
+                } else if let Some(frame) = stack.last_mut() {
+                    match frame {
+                        Frame::TypedValue(_, acc) => acc.push_str(text),
+                        Frame::BareValue(acc) => acc.push_str(text),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(ref e)) => {
                 let text = e.as_ref();
                 if in_name {
                     current_name.push_str(text);
@@ -203,17 +225,18 @@ fn parse_xmlrpc_response(xml: &str) -> Result<Result<XmlVal, String>> {
             }
             Ok(Event::End(ref e)) => {
                 let name = e.name().as_ref().to_string();
-                if name == "name" {
+                let lower = name.to_ascii_lowercase();
+                if lower == "name" {
                     in_name = false;
                     if let Some(Frame::Struct(_, pending_key)) = stack.last_mut() {
                         *pending_key = Some(current_name.trim().to_string());
                     }
                 } else if matches!(
-                    name.as_str(),
+                    lower.as_str(),
                     "string" | "i4" | "int" | "i8" | "ex:i8" | "boolean" | "double" | "base64"
                 ) {
                     if let Some(Frame::TypedValue(tag, acc)) = stack.pop() {
-                        let val = match tag.as_str() {
+                        let val = match tag.to_ascii_lowercase().as_str() {
                             "i4" | "int" | "i8" | "ex:i8" => {
                                 XmlVal::Int(acc.trim().parse::<i64>().unwrap_or(0))
                             }
@@ -397,12 +420,13 @@ pub async fn add_download(
         }
         xmlrpc_call_typed(http, conn, method, &params).await?;
     } else {
+        let valid_url = crate::downloads::validate_download_url(&add.download_url, true)?;
         let method = if add.paused {
             "load.normal"
         } else {
             "load.start"
         };
-        let mut params: Vec<&str> = vec!["", add.download_url.as_str()];
+        let mut params: Vec<&str> = vec!["", valid_url];
         if let Some(ref cmd) = cat_cmd {
             params.push(cmd.as_str());
         }
@@ -686,5 +710,35 @@ mod tests {
         assert_eq!(cols[1].as_str(), "Movie.2025.1080p & Bonus");
         assert_eq!(cols[6].as_i64(), 1500);
         assert_eq!(cols[11].as_str(), "");
+    }
+
+    #[test]
+    fn enforces_depth_on_arrays_structs_and_parses_cdata_and_empty_array() {
+        let nested_arrays = format!(
+            "<methodResponse><params><param><value>{}{}</value></param></params></methodResponse>",
+            "<array>".repeat(100),
+            "</array>".repeat(100)
+        );
+        assert!(parse_xmlrpc_response(&nested_arrays).is_err());
+
+        let nested_structs = format!(
+            "<methodResponse><params><param><value>{}{}</value></param></params></methodResponse>",
+            "<struct>".repeat(100),
+            "</struct>".repeat(100)
+        );
+        assert!(parse_xmlrpc_response(&nested_structs).is_err());
+
+        let cdata_and_empty = r#"<methodResponse><params><param><value><array><data>
+            <value><string><![CDATA[Movie & Bonus]]></string></value>
+            <value><array/></value>
+        </data></array></value></param></params></methodResponse>"#;
+        let parsed = parse_xmlrpc_response(cdata_and_empty)
+            .expect("parses cleanly")
+            .expect("not fault");
+        let XmlVal::Array(items) = parsed else {
+            panic!("expected array");
+        };
+        assert_eq!(items[0].as_str(), "Movie & Bonus");
+        assert!(matches!(items[1], XmlVal::Array(ref v) if v.is_empty()));
     }
 }

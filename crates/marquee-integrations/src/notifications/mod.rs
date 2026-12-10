@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 
 use marquee_domain::NotificationChannelType;
 
-use crate::http::HttpClientFactory;
+use crate::http::{HttpClientFactory, redact_url_secrets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +81,7 @@ impl NotificationPayload {
 }
 
 /// Non-sensitive per-channel configuration stored in `config_json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct ChannelPublicConfig {
     /// Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +95,17 @@ pub struct ChannelPublicConfig {
     /// Optional ntfy/Gotify priority (1..5 or 1..10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+}
+
+impl std::fmt::Debug for ChannelPublicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelPublicConfig")
+            .field("url", &self.url.as_deref().map(redact_url_secrets))
+            .field("username", &self.username)
+            .field("chat_id", &self.chat_id)
+            .field("priority", &self.priority)
+            .finish()
+    }
 }
 
 /// Sensitive per-channel credentials stored AEAD-encrypted. Never returned in API responses.

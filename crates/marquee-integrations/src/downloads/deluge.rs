@@ -112,13 +112,36 @@ async fn login(
     Ok(cookie)
 }
 
+enum DelugeRpcError {
+    AuthExpired(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl DelugeRpcError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::AuthExpired(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+fn is_deluge_unauthenticated_json(err: &Value) -> bool {
+    if err.get("code").and_then(Value::as_i64) == Some(1) {
+        return true;
+    }
+    err.get("message")
+        .and_then(Value::as_str)
+        .or_else(|| err.as_str())
+        .is_some_and(|msg| msg.to_ascii_lowercase().contains("not authenticated"))
+}
+
 async fn rpc_call_raw(
     http: &reqwest::Client,
     conn: &ClientConnection,
     cookie: Option<&str>,
     method: &str,
     params: Value,
-) -> Result<Value> {
+) -> std::result::Result<Value, DelugeRpcError> {
     let url = rpc_url(&conn.base_url);
     let mut req = http.post(&url).json(&json!({
         "id": 2,
@@ -132,18 +155,26 @@ async fn rpc_call_raw(
         .send()
         .await
         .map_err(|e| e.without_url())
-        .with_context(|| format!("Deluge RPC '{method}' failed"))?;
-    if !res.status().is_success() {
-        bail!(
-            "Deluge RPC '{method}' returned HTTP {}",
-            res.status()
-        );
+        .with_context(|| format!("Deluge RPC '{method}' failed"))
+        .map_err(DelugeRpcError::Other)?;
+    let status = res.status();
+    if !status.is_success() {
+        let err = anyhow::anyhow!("Deluge RPC '{method}' returned HTTP {status}");
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(DelugeRpcError::AuthExpired(err));
+        }
+        return Err(DelugeRpcError::Other(err));
     }
     let parsed: DelugeRpcResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
-        .context("Invalid Deluge JSON")?;
+        .context("Invalid Deluge JSON")
+        .map_err(DelugeRpcError::Other)?;
     if let Some(err) = parsed.error {
-        bail!("Deluge RPC '{method}' error: {err}");
+        let anyhow_err = anyhow::anyhow!("Deluge RPC '{method}' error: {err}");
+        if is_deluge_unauthenticated_json(&err) {
+            return Err(DelugeRpcError::AuthExpired(anyhow_err));
+        }
+        return Err(DelugeRpcError::Other(anyhow_err));
     }
     Ok(parsed.result.unwrap_or(Value::Null))
 }
@@ -158,19 +189,29 @@ async fn rpc_call(
     let cookie = login(http, factory, conn, false).await?;
     match rpc_call_raw(http, conn, cookie.as_deref(), method, params.clone()).await {
         Ok(val) => Ok(val),
-        Err(err) => {
-            let msg = err.to_string().to_ascii_lowercase();
-            let auth_expired = msg.contains("not authenticated")
-                || msg.contains(&StatusCode::UNAUTHORIZED.as_u16().to_string())
-                || msg.contains(&StatusCode::FORBIDDEN.as_u16().to_string());
-            if auth_expired {
-                factory.cached_session_invalidate(&session_cache_key(conn)).await;
-                let fresh = login(http, factory, conn, true).await?;
-                rpc_call_raw(http, conn, fresh.as_deref(), method, params).await
+        Err(DelugeRpcError::AuthExpired(_)) => {
+            let cache_key = session_cache_key(conn);
+            let evicted = match cookie.as_deref() {
+                Some(failed) => {
+                    factory
+                        .cached_session_invalidate_if_matches(&cache_key, failed)
+                        .await
+                }
+                None => true,
+            };
+            let fresh = login(http, factory, conn, evicted).await?;
+            let fresh = if let (Some(failed), Some(got)) = (cookie.as_deref(), fresh.as_deref())
+                && failed == got
+            {
+                login(http, factory, conn, true).await?
             } else {
-                Err(err)
-            }
+                fresh
+            };
+            rpc_call_raw(http, conn, fresh.as_deref(), method, params)
+                .await
+                .map_err(DelugeRpcError::into_anyhow)
         }
+        Err(DelugeRpcError::Other(err)) => Err(err),
     }
 }
 
@@ -220,6 +261,9 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
+    if add.torrent_bytes.is_none() {
+        crate::downloads::validate_download_url(&add.download_url, true)?;
+    }
     let options = json!({ "add_paused": add.paused });
 
     let (method, params) = if let Some(bytes) = &add.torrent_bytes {
