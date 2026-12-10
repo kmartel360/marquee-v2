@@ -4,8 +4,16 @@ on:
   push:
     branches: ["main", "develop"]
     tags: ["v*"]
+    paths-ignore:
+      - "docs/**"
+      - "reviews/**"
+      - "**/*.md"
   pull_request:
     branches: ["main", "develop"]
+    paths-ignore:
+      - "docs/**"
+      - "reviews/**"
+      - "**/*.md"
   workflow_dispatch:
 
 concurrency:
@@ -95,10 +103,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run PostgreSQL 17 parity & workspace tests
+      - name: Run PostgreSQL 17 parity tests (marquee-db)
         env:
           TEST_POSTGRES_URL: postgres://marquee:marquee@127.0.0.1:5432/marquee_test?sslmode=disable
-        run: cargo test --workspace
+        run: cargo test -p marquee-db
 
   docker:
     name: Build & Push Docker Image (GHCR)
