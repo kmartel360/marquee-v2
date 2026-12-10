@@ -341,14 +341,23 @@ useSseEvent('queue.updated', () => {
     >
       <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2">
         <span class="micro-label">SETUP CHECKLIST</span>
-        <button
-          type="button"
-          class="text-muted hover:text-fg cursor-pointer"
-          aria-label="Dismiss setup checklist"
-          @click="dashStore.dismissChecklist()"
-        >
-          <X class="h-3.5 w-3.5" />
-        </button>
+        <div class="flex items-center gap-3">
+          <RouterLink
+            to="/setup?wizard=1"
+            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+          >
+            <span>Launch Setup Wizard</span>
+            <ArrowRight class="h-3 w-3" />
+          </RouterLink>
+          <button
+            type="button"
+            class="text-muted hover:text-fg cursor-pointer"
+            aria-label="Dismiss setup checklist"
+            @click="dashStore.dismissChecklist()"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
       </header>
       <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-border">
         <RouterLink

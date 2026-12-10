@@ -1,27 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import {
-  CheckCircle2,
-  FlaskConical,
-  Loader2,
-  Pencil,
-  Plus,
-  Trash2,
-} from 'lucide-vue-next';
+import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
-import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import DownloadClientFormModal from '@/components/settings/DownloadClientFormModal.vue';
 import {
-  createDownloadClient,
   createRemotePathMapping,
   deleteDownloadClient,
   deleteRemotePathMapping,
   listDownloadClients,
   listRemotePathMappings,
   testDownloadClient,
-  updateDownloadClient,
   type DownloadClientResponse,
-  type DownloadClientType,
   type RemotePathMappingResponse,
 } from '@/api/acquisition';
 import { ApiClientError } from '@/lib/api';
@@ -35,32 +25,10 @@ const clients = ref<DownloadClientResponse[]>([]);
 const mappings = ref<RemotePathMappingResponse[]>([]);
 const testingId = ref<string | null>(null);
 
-// Client modal
 const clientModalOpen = ref(false);
-const clientEditId = ref<string | null>(null);
-const savingClient = ref(false);
-const clientForm = reactive({
-  name: '',
-  client_type: 'qbittorrent' as DownloadClientType,
-  base_url: '',
-  username: '',
-  secret: '',
-  category_movies: 'movies',
-  category_tv: 'tv',
-  category_anime: 'anime',
-  priority: 1,
-  enabled: true,
-  remove_completed: true,
-  remove_failed: true,
-  ignore_tls_errors: false,
-});
+const clientEditing = ref<DownloadClientResponse | null>(null);
 
-// Mapping form
-const mappingForm = reactive({
-  host: '',
-  remote_path: '',
-  local_path: '',
-});
+const mappingForm = reactive({ host: '', remote_path: '', local_path: '' });
 const savingMapping = ref(false);
 
 const deleteTarget = ref<{ kind: 'client' | 'mapping'; id: string; label: string } | null>(null);
@@ -82,73 +50,6 @@ async function loadAll(): Promise<void> {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load download clients.';
   } finally {
     loading.value = false;
-  }
-}
-
-function openCreateClient(): void {
-  clientEditId.value = null;
-  clientForm.name = '';
-  clientForm.client_type = 'qbittorrent';
-  clientForm.base_url = '';
-  clientForm.username = '';
-  clientForm.secret = '';
-  clientForm.category_movies = 'movies';
-  clientForm.category_tv = 'tv';
-  clientForm.category_anime = 'anime';
-  clientForm.priority = 1;
-  clientForm.enabled = true;
-  clientForm.remove_completed = true;
-  clientForm.remove_failed = true;
-  clientForm.ignore_tls_errors = false;
-  clientModalOpen.value = true;
-}
-
-function openEditClient(c: DownloadClientResponse): void {
-  clientEditId.value = String(c.id);
-  clientForm.name = c.name;
-  clientForm.client_type = c.client_type;
-  clientForm.base_url = c.base_url;
-  clientForm.username = c.username ?? '';
-  clientForm.secret = '';
-  clientForm.category_movies = c.category_movies;
-  clientForm.category_tv = c.category_tv;
-  clientForm.category_anime = c.category_anime;
-  clientForm.priority = c.priority;
-  clientForm.enabled = c.enabled;
-  clientForm.remove_completed = c.remove_completed;
-  clientForm.remove_failed = c.remove_failed;
-  clientForm.ignore_tls_errors = c.ignore_tls_errors;
-  clientModalOpen.value = true;
-}
-
-async function saveClient(): Promise<void> {
-  if (!clientForm.name.trim() || !clientForm.base_url.trim()) return;
-  savingClient.value = true;
-  error.value = '';
-  const body = {
-    name: clientForm.name.trim(),
-    client_type: clientForm.client_type,
-    base_url: clientForm.base_url.trim(),
-    username: clientForm.username.trim() || null,
-    secret: clientForm.secret.trim() || null,
-    category_movies: clientForm.category_movies.trim() || 'movies',
-    category_tv: clientForm.category_tv.trim() || 'tv',
-    category_anime: clientForm.category_anime.trim() || 'anime',
-    priority: clientForm.priority,
-    enabled: clientForm.enabled,
-    remove_completed: clientForm.remove_completed,
-    remove_failed: clientForm.remove_failed,
-    ignore_tls_errors: clientForm.ignore_tls_errors,
-  };
-  try {
-    if (clientEditId.value) await updateDownloadClient(clientEditId.value, body);
-    else await createDownloadClient(body);
-    clientModalOpen.value = false;
-    await loadAll();
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save download client.';
-  } finally {
-    savingClient.value = false;
   }
 }
 
@@ -223,10 +124,13 @@ onMounted(() => void loadAll());
 
     <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading download clients…</div>
 
-    <!-- Tab 1: Download Clients -->
     <section v-else-if="activeTab === 'clients'" class="space-y-3">
       <div class="flex justify-end">
-        <button type="button" class="btn btn-primary" @click="openCreateClient">
+        <button
+          type="button"
+          class="btn btn-primary"
+          @click="clientEditing = null; clientModalOpen = true"
+        >
           <Plus class="h-3.5 w-3.5" />
           <span>Add Download Client</span>
         </button>
@@ -269,7 +173,11 @@ onMounted(() => void loadAll());
               <FlaskConical v-else class="h-3.5 w-3.5" />
               <span>Test</span>
             </button>
-            <button type="button" class="btn btn-sm" @click="openEditClient(c)">
+            <button
+              type="button"
+              class="btn btn-sm"
+              @click="clientEditing = c; clientModalOpen = true"
+            >
               <Pencil class="h-3.5 w-3.5" />
             </button>
             <button
@@ -284,7 +192,6 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Tab 2: Remote Path Mappings -->
     <section v-else class="space-y-4">
       <form class="border border-border bg-card rounded-ui p-4 space-y-3" @submit.prevent="addMapping">
         <div class="micro-label">ADD REMOTE PATH MAPPING</div>
@@ -325,82 +232,12 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Client Modal -->
-    <ArchitecturalModal
+    <DownloadClientFormModal
       :open="clientModalOpen"
-      :title="clientEditId ? 'Edit Download Client' : 'Add Download Client'"
-      size="md"
-      :busy="savingClient"
+      :editing="clientEditing"
       @close="clientModalOpen = false"
-    >
-      <form class="space-y-3" @submit.prevent="saveClient">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Name</span>
-            <input v-model="clientForm.name" type="text" class="field text-base sm:text-sm" required />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Client Type</span>
-            <select v-model="clientForm.client_type" class="field text-base sm:text-sm">
-              <option value="qbittorrent">qBittorrent</option>
-              <option value="transmission">Transmission</option>
-              <option value="deluge">Deluge</option>
-              <option value="rtorrent">rTorrent</option>
-              <option value="sabnzbd">SABnzbd</option>
-              <option value="nzbget">NZBGet</option>
-              <option value="torrent_blackhole">Torrent Blackhole</option>
-              <option value="usenet_blackhole">Usenet Blackhole</option>
-            </select>
-          </label>
-        </div>
-        <label class="block space-y-1">
-          <span class="micro-label">Base URL</span>
-          <input v-model="clientForm.base_url" type="url" class="field font-mono text-base sm:text-sm" placeholder="http://qbittorrent:8080" required />
-        </label>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Username</span>
-            <input v-model="clientForm.username" type="text" class="field text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Password / API Key {{ clientEditId ? '(leave blank to keep)' : '' }}</span>
-            <input v-model="clientForm.secret" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
-          </label>
-        </div>
-        <div class="grid grid-cols-3 gap-2">
-          <label class="block space-y-1">
-            <span class="micro-label">Movies Cat</span>
-            <input v-model="clientForm.category_movies" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">TV Cat</span>
-            <input v-model="clientForm.category_tv" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Anime Cat</span>
-            <input v-model="clientForm.category_anime" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-        </div>
-        <div class="flex flex-wrap gap-4 pt-1">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="clientForm.enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enabled</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="clientForm.remove_completed" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Remove Completed</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="clientForm.remove_failed" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Remove Failed</span>
-          </label>
-        </div>
-      </form>
-      <template #footer>
-        <button type="button" class="btn" @click="clientModalOpen = false">Cancel</button>
-        <button type="button" class="btn btn-primary" :disabled="savingClient" @click="saveClient">Save</button>
-      </template>
-    </ArchitecturalModal>
+      @saved="loadAll()"
+    />
 
     <ConfirmModal
       :open="Boolean(deleteTarget)"

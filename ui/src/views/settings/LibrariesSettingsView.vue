@@ -1,20 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import {
-  FolderPlus,
-  Loader2,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Tag,
-  Trash2,
-} from 'lucide-vue-next';
+import { FolderPlus, Pencil, Plus, RefreshCw, Tag, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import LibraryFormModal from '@/components/settings/LibraryFormModal.vue';
 import {
   addRootFolder,
-  createLibrary,
   createVirtualLibrary,
   deleteLibrary,
   deleteVirtualLibrary,
@@ -22,16 +14,13 @@ import {
   listVirtualLibraries,
   removeRootFolder,
   scanLibrary,
-  updateLibrary,
   updateVirtualLibrary,
   type LibraryResponse,
   type VirtualLibraryResponse,
   type VirtualMediaType,
 } from '@/api/libraries';
-import type { MediaType } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { createTag, deleteTag, listTags, type TagResponse } from '@/api/tags';
-import type { MinimumAvailability, MonitorPreset } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { useShellStore } from '@/stores/shell';
 
@@ -46,23 +35,9 @@ const virtualLibraries = ref<VirtualLibraryResponse[]>([]);
 const profiles = ref<QualityProfileResponse[]>([]);
 const tags = ref<TagResponse[]>([]);
 
-// Library modal
+// Shared Library modal
 const libModalOpen = ref(false);
-const libEditingId = ref<string | null>(null);
-const savingLib = ref(false);
-const libForm = reactive({
-  name: '',
-  media_type: 'movie' as MediaType,
-  default_quality_profile_id: '',
-  default_monitor_preset: 'all' as MonitorPreset,
-  default_minimum_availability: 'released' as MinimumAvailability,
-  default_use_season_folders: true,
-  monitor_on_scan: true,
-  enabled: true,
-  initial_root_folder: '',
-});
-
-// Root folder inline input per library
+const libEditing = ref<LibraryResponse | null>(null);
 const rootInputs = reactive<Record<string, string>>({});
 
 // Virtual library modal
@@ -114,68 +89,17 @@ async function loadAll(): Promise<void> {
 }
 
 function openCreateLibrary(): void {
-  libEditingId.value = null;
-  libForm.name = '';
-  libForm.media_type = 'movie';
-  libForm.default_quality_profile_id = profiles.value[0] ? String(profiles.value[0].id) : '';
-  libForm.default_monitor_preset = 'all';
-  libForm.default_minimum_availability = 'released';
-  libForm.default_use_season_folders = true;
-  libForm.monitor_on_scan = true;
-  libForm.enabled = true;
-  libForm.initial_root_folder = '';
+  libEditing.value = null;
   libModalOpen.value = true;
 }
 
 function openEditLibrary(lib: LibraryResponse): void {
-  libEditingId.value = String(lib.id);
-  libForm.name = lib.name;
-  libForm.media_type = lib.media_type;
-  libForm.default_quality_profile_id = lib.default_quality_profile_id ? String(lib.default_quality_profile_id) : '';
-  libForm.default_monitor_preset = lib.default_monitor_preset;
-  libForm.default_minimum_availability = lib.default_minimum_availability;
-  libForm.default_use_season_folders = lib.default_use_season_folders;
-  libForm.monitor_on_scan = lib.monitor_on_scan;
-  libForm.enabled = lib.enabled;
-  libForm.initial_root_folder = '';
+  libEditing.value = lib;
   libModalOpen.value = true;
 }
 
-async function saveLibrary(): Promise<void> {
-  if (!libForm.name.trim()) return;
-  savingLib.value = true;
-  error.value = '';
-  try {
-    if (libEditingId.value) {
-      await updateLibrary(libEditingId.value, {
-        name: libForm.name.trim(),
-        default_quality_profile_id: libForm.default_quality_profile_id || null,
-        default_monitor_preset: libForm.default_monitor_preset,
-        default_minimum_availability: libForm.default_minimum_availability,
-        default_use_season_folders: libForm.default_use_season_folders,
-        monitor_on_scan: libForm.monitor_on_scan,
-        enabled: libForm.enabled,
-      });
-    } else {
-      await createLibrary({
-        name: libForm.name.trim(),
-        media_type: libForm.media_type,
-        default_quality_profile_id: libForm.default_quality_profile_id || null,
-        default_monitor_preset: libForm.default_monitor_preset,
-        default_minimum_availability: libForm.default_minimum_availability,
-        default_use_season_folders: libForm.default_use_season_folders,
-        monitor_on_scan: libForm.monitor_on_scan,
-        enabled: libForm.enabled,
-        root_folders: libForm.initial_root_folder.trim() ? [libForm.initial_root_folder.trim()] : [],
-      });
-    }
-    libModalOpen.value = false;
-    await Promise.all([loadAll(), shell.refreshLibraries()]);
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save library.';
-  } finally {
-    savingLib.value = false;
-  }
+async function onLibrarySaved(): Promise<void> {
+  await Promise.all([loadAll(), shell.refreshLibraries()]);
 }
 
 async function handleAddRoot(libraryId: string): Promise<void> {
@@ -226,11 +150,7 @@ async function saveVlib(): Promise<void> {
   if (!vlibForm.name.trim()) return;
   savingVlib.value = true;
   error.value = '';
-  const split = (s: string) =>
-    s
-      .split(',')
-      .map((x) => x.trim())
-      .filter(Boolean);
+  const split = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
   const body = {
     name: vlibForm.name.trim(),
     media_type: vlibForm.media_type,
@@ -302,7 +222,6 @@ onMounted(() => void loadAll());
     <p v-if="feedback" class="alert alert-ok font-mono text-xs" role="status">{{ feedback }}</p>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
-    <!-- Tab 1: Libraries & Roots -->
     <section v-if="activeTab === 'libraries'" class="space-y-4">
       <div class="flex justify-end">
         <button type="button" class="btn btn-primary" @click="openCreateLibrary">
@@ -331,10 +250,7 @@ onMounted(() => void loadAll());
               <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-card text-muted rounded-chip">
                 {{ lib.media_type }}
               </span>
-              <span
-                v-if="!lib.enabled"
-                class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-warn-soft text-warn rounded-chip"
-              >
+              <span v-if="!lib.enabled" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-warn-soft text-warn rounded-chip">
                 Disabled
               </span>
             </div>
@@ -395,7 +311,6 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Tab 2: Virtual Libraries -->
     <section v-else-if="activeTab === 'virtual'" class="space-y-4">
       <div class="flex justify-end">
         <button type="button" class="btn btn-primary" @click="openCreateVlib">
@@ -437,7 +352,6 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Tab 3: Tags -->
     <section v-else class="space-y-4">
       <form class="flex gap-2 max-w-md" @submit.prevent="handleCreateTag">
         <input
@@ -473,80 +387,14 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Create / Edit Library Modal -->
-    <ArchitecturalModal
+    <LibraryFormModal
       :open="libModalOpen"
-      :title="libEditingId ? 'Edit Library' : 'Add Library'"
-      size="md"
-      :busy="savingLib"
+      :editing="libEditing"
+      :profiles="profiles"
       @close="libModalOpen = false"
-    >
-      <form class="space-y-4" @submit.prevent="saveLibrary">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Name</span>
-            <input v-model="libForm.name" type="text" class="field text-base sm:text-sm" required />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Media Type</span>
-            <select v-model="libForm.media_type" class="field text-base sm:text-sm" :disabled="Boolean(libEditingId)">
-              <option value="movie">Movies</option>
-              <option value="series">TV Series</option>
-              <option value="anime">Anime</option>
-            </select>
-          </label>
-        </div>
+      @saved="onLibrarySaved"
+    />
 
-        <label v-if="!libEditingId" class="block space-y-1">
-          <span class="micro-label">Initial Root Folder (optional)</span>
-          <input v-model="libForm.initial_root_folder" type="text" class="field font-mono text-base sm:text-sm" placeholder="/media/movies" />
-        </label>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Default Quality Profile</span>
-            <select v-model="libForm.default_quality_profile_id" class="field text-base sm:text-sm">
-              <option value="">None</option>
-              <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">{{ p.name }}</option>
-            </select>
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Default Monitor Preset</span>
-            <select v-model="libForm.default_monitor_preset" class="field text-base sm:text-sm">
-              <option value="all">All</option>
-              <option value="future">Future</option>
-              <option value="missing">Missing</option>
-              <option value="existing">Existing</option>
-              <option value="none">None</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="flex flex-wrap gap-4">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="libForm.enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enabled</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="libForm.monitor_on_scan" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Monitor on Scan</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="libForm.default_use_season_folders" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Season Folders</span>
-          </label>
-        </div>
-      </form>
-      <template #footer>
-        <button type="button" class="btn" :disabled="savingLib" @click="libModalOpen = false">Cancel</button>
-        <button type="button" class="btn btn-primary" :disabled="savingLib" @click="saveLibrary">
-          <Loader2 v-if="savingLib" class="h-3.5 w-3.5 animate-spin" />
-          <span>Save</span>
-        </button>
-      </template>
-    </ArchitecturalModal>
-
-    <!-- Virtual Library Modal -->
     <ArchitecturalModal
       :open="vlibModalOpen"
       :title="vlibEditingId ? 'Edit Virtual Library' : 'Add Virtual Library'"

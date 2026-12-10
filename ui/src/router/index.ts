@@ -180,6 +180,9 @@ export function createAppRouter() {
     }
 
     if (to.path === '/setup') {
+      if (auth.isAuthenticated && auth.hasPermission('system.settings') && to.query.wizard === '1') {
+        return true;
+      }
       return auth.isAuthenticated ? '/' : '/login';
     }
 

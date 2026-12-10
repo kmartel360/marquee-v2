@@ -1,27 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import {
-  CheckCircle2,
-  FlaskConical,
-  Loader2,
-  Pencil,
-  Play,
-  Plus,
-  Trash2,
-} from 'lucide-vue-next';
+import { CheckCircle2, FlaskConical, Loader2, Pencil, Play, Plus, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import IndexerFormModal from '@/components/settings/IndexerFormModal.vue';
 import {
-  createIndexer,
   deleteIndexer,
   listIndexers,
   runRssSync,
   runSearchSweep,
   testIndexer,
-  updateIndexer,
-  type FreeleechMode,
-  type IndexerProtocol,
   type IndexerResponse,
 } from '@/api/acquisition';
 import {
@@ -48,39 +37,14 @@ const releaseProfiles = ref<ReleaseProfileResponse[]>([]);
 const delayProfiles = ref<DelayProfileResponse[]>([]);
 
 const testingId = ref<string | null>(null);
-
-// Indexer modal
 const idxModalOpen = ref(false);
-const idxEditId = ref<string | null>(null);
-const savingIdx = ref(false);
-const idxForm = reactive({
-  name: '',
-  protocol: 'torznab' as IndexerProtocol,
-  base_url: '',
-  api_path: '/api',
-  api_key: '',
-  enabled: true,
-  enable_rss: true,
-  enable_automatic_search: true,
-  enable_interactive_search: true,
-  priority: 25,
-  minimum_seeders: 1,
-  freeleech_mode: 'none' as FreeleechMode,
-  allow_insecure_tls: false,
-});
+const idxEditing = ref<IndexerResponse | null>(null);
 
-// Release profile modal
 const rpModalOpen = ref(false);
 const rpEditId = ref<string | null>(null);
 const savingRp = ref(false);
-const rpForm = reactive({
-  name: '',
-  enabled: true,
-  requiredText: '',
-  ignoredText: '',
-});
+const rpForm = reactive({ name: '', enabled: true, requiredText: '', ignoredText: '' });
 
-// Delay profile modal
 const dpModalOpen = ref(false);
 const dpEditId = ref<string | null>(null);
 const savingDp = ref(false);
@@ -118,73 +82,6 @@ async function loadAll(): Promise<void> {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load indexer settings.';
   } finally {
     loading.value = false;
-  }
-}
-
-function openCreateIndexer(): void {
-  idxEditId.value = null;
-  idxForm.name = '';
-  idxForm.protocol = 'torznab';
-  idxForm.base_url = '';
-  idxForm.api_path = '/api';
-  idxForm.api_key = '';
-  idxForm.enabled = true;
-  idxForm.enable_rss = true;
-  idxForm.enable_automatic_search = true;
-  idxForm.enable_interactive_search = true;
-  idxForm.priority = 25;
-  idxForm.minimum_seeders = 1;
-  idxForm.freeleech_mode = 'none';
-  idxForm.allow_insecure_tls = false;
-  idxModalOpen.value = true;
-}
-
-function openEditIndexer(i: IndexerResponse): void {
-  idxEditId.value = String(i.id);
-  idxForm.name = i.name;
-  idxForm.protocol = i.protocol;
-  idxForm.base_url = i.base_url;
-  idxForm.api_path = i.api_path;
-  idxForm.api_key = '';
-  idxForm.enabled = i.enabled;
-  idxForm.enable_rss = i.enable_rss;
-  idxForm.enable_automatic_search = i.enable_automatic_search;
-  idxForm.enable_interactive_search = i.enable_interactive_search;
-  idxForm.priority = i.priority;
-  idxForm.minimum_seeders = i.minimum_seeders;
-  idxForm.freeleech_mode = i.freeleech_mode;
-  idxForm.allow_insecure_tls = i.allow_insecure_tls;
-  idxModalOpen.value = true;
-}
-
-async function saveIndexer(): Promise<void> {
-  if (!idxForm.name.trim() || !idxForm.base_url.trim()) return;
-  savingIdx.value = true;
-  error.value = '';
-  const body = {
-    name: idxForm.name.trim(),
-    protocol: idxForm.protocol,
-    base_url: idxForm.base_url.trim(),
-    api_path: idxForm.api_path.trim() || '/api',
-    api_key: idxForm.api_key.trim() || null,
-    enabled: idxForm.enabled,
-    enable_rss: idxForm.enable_rss,
-    enable_automatic_search: idxForm.enable_automatic_search,
-    enable_interactive_search: idxForm.enable_interactive_search,
-    priority: idxForm.priority,
-    minimum_seeders: idxForm.minimum_seeders,
-    freeleech_mode: idxForm.freeleech_mode,
-    allow_insecure_tls: idxForm.allow_insecure_tls,
-  };
-  try {
-    if (idxEditId.value) await updateIndexer(idxEditId.value, body);
-    else await createIndexer(body);
-    idxModalOpen.value = false;
-    await loadAll();
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save indexer.';
-  } finally {
-    savingIdx.value = false;
   }
 }
 
@@ -339,7 +236,6 @@ onMounted(() => void loadAll());
 
     <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading indexers…</div>
 
-    <!-- Tab 1: Indexers -->
     <section v-else-if="activeTab === 'indexers'" class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
@@ -352,7 +248,7 @@ onMounted(() => void loadAll());
             <span>Run Wanted Sweep</span>
           </button>
         </div>
-        <button type="button" class="btn btn-primary" @click="openCreateIndexer">
+        <button type="button" class="btn btn-primary" @click="idxEditing = null; idxModalOpen = true">
           <Plus class="h-3.5 w-3.5" />
           <span>Add Indexer</span>
         </button>
@@ -395,7 +291,7 @@ onMounted(() => void loadAll());
               <FlaskConical v-else class="h-3.5 w-3.5" />
               <span>Test</span>
             </button>
-            <button type="button" class="btn btn-sm" @click="openEditIndexer(idx)">
+            <button type="button" class="btn btn-sm" @click="idxEditing = idx; idxModalOpen = true">
               <Pencil class="h-3.5 w-3.5" />
             </button>
             <button
@@ -410,7 +306,6 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Tab 2: Release Profiles -->
     <section v-else-if="activeTab === 'release'" class="space-y-3">
       <div class="flex justify-end">
         <button type="button" class="btn btn-primary" @click="openCreateRp">
@@ -422,26 +317,16 @@ onMounted(() => void loadAll());
         <div v-if="releaseProfiles.length === 0" class="py-10 text-center text-xs font-mono text-muted">
           No release profiles configured.
         </div>
-        <div
-          v-for="rp in releaseProfiles"
-          :key="String(rp.id)"
-          class="p-3.5 flex items-center justify-between gap-2"
-        >
+        <div v-for="rp in releaseProfiles" :key="String(rp.id)" class="p-3.5 flex items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="text-sm font-semibold text-fg">{{ rp.name }}</div>
-            <div class="font-mono text-xs text-muted">
-              {{ rp.required.length }} required · {{ rp.ignored.length }} ignored
-            </div>
+            <div class="font-mono text-xs text-muted">{{ rp.required.length }} required · {{ rp.ignored.length }} ignored</div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
             <button type="button" class="btn btn-sm" @click="openEditRp(rp)">
               <Pencil class="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              class="btn btn-sm text-err"
-              @click="deleteTarget = { kind: 'rp', id: String(rp.id), label: rp.name }"
-            >
+            <button type="button" class="btn btn-sm text-err" @click="deleteTarget = { kind: 'rp', id: String(rp.id), label: rp.name }">
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>
@@ -449,7 +334,6 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Tab 3: Delay Profiles -->
     <section v-else class="space-y-3">
       <div class="flex justify-end">
         <button type="button" class="btn btn-primary" @click="openCreateDp">
@@ -461,11 +345,7 @@ onMounted(() => void loadAll());
         <div v-if="delayProfiles.length === 0" class="py-10 text-center text-xs font-mono text-muted">
           No delay profiles configured.
         </div>
-        <div
-          v-for="dp in delayProfiles"
-          :key="String(dp.id)"
-          class="p-3.5 flex items-center justify-between gap-2"
-        >
+        <div v-for="dp in delayProfiles" :key="String(dp.id)" class="p-3.5 flex items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="text-sm font-semibold text-fg">{{ dp.name }}</div>
             <div class="font-mono text-xs text-muted tabular-nums">
@@ -476,11 +356,7 @@ onMounted(() => void loadAll());
             <button type="button" class="btn btn-sm" @click="openEditDp(dp)">
               <Pencil class="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              class="btn btn-sm text-err"
-              @click="deleteTarget = { kind: 'dp', id: String(dp.id), label: dp.name }"
-            >
+            <button type="button" class="btn btn-sm text-err" @click="deleteTarget = { kind: 'dp', id: String(dp.id), label: dp.name }">
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>
@@ -488,79 +364,13 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Indexer Modal -->
-    <ArchitecturalModal
+    <IndexerFormModal
       :open="idxModalOpen"
-      :title="idxEditId ? 'Edit Indexer' : 'Add Indexer'"
-      size="md"
-      :busy="savingIdx"
+      :editing="idxEditing"
       @close="idxModalOpen = false"
-    >
-      <form class="space-y-3" @submit.prevent="saveIndexer">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Name</span>
-            <input v-model="idxForm.name" type="text" class="field text-base sm:text-sm" required />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Protocol</span>
-            <select v-model="idxForm.protocol" class="field text-base sm:text-sm">
-              <option value="torznab">Torznab</option>
-              <option value="newznab">Newznab</option>
-              <option value="torrent_rss">Torrent RSS</option>
-            </select>
-          </label>
-        </div>
-        <label class="block space-y-1">
-          <span class="micro-label">Base URL</span>
-          <input v-model="idxForm.base_url" type="url" class="field font-mono text-base sm:text-sm" placeholder="https://prowlarr.local/1/" required />
-        </label>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">API Path</span>
-            <input v-model="idxForm.api_path" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">API Key {{ idxEditId ? '(leave blank to keep)' : '' }}</span>
-            <input v-model="idxForm.api_key" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
-          </label>
-        </div>
-        <div class="grid grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Priority</span>
-            <input v-model.number="idxForm.priority" type="number" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Min Seeders</span>
-            <input v-model.number="idxForm.minimum_seeders" type="number" min="0" class="field font-mono text-base sm:text-sm" />
-          </label>
-        </div>
-        <div class="flex flex-wrap gap-4 pt-1">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="idxForm.enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enabled</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="idxForm.enable_rss" type="checkbox" class="accent-[var(--accent)]" />
-            <span>RSS</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="idxForm.enable_automatic_search" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Auto Search</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="idxForm.enable_interactive_search" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Interactive</span>
-          </label>
-        </div>
-      </form>
-      <template #footer>
-        <button type="button" class="btn" @click="idxModalOpen = false">Cancel</button>
-        <button type="button" class="btn btn-primary" :disabled="savingIdx" @click="saveIndexer">Save</button>
-      </template>
-    </ArchitecturalModal>
+      @saved="loadAll()"
+    />
 
-    <!-- Release Profile Modal -->
     <ArchitecturalModal
       :open="rpModalOpen"
       :title="rpEditId ? 'Edit Release Profile' : 'Add Release Profile'"
@@ -588,7 +398,6 @@ onMounted(() => void loadAll());
       </template>
     </ArchitecturalModal>
 
-    <!-- Delay Profile Modal -->
     <ArchitecturalModal
       :open="dpModalOpen"
       :title="dpEditId ? 'Edit Delay Profile' : 'Add Delay Profile'"
