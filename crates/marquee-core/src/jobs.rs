@@ -185,6 +185,13 @@ impl JobEngine {
         self.handlers.write().await.insert(kind.into(), handler);
     }
 
+    pub fn register_handler_sync(&self, kind: impl Into<String>, handler: Arc<dyn JobHandler>) {
+        self.handlers
+            .try_write()
+            .expect("JobEngine handlers lock uncontended during initialization")
+            .insert(kind.into(), handler);
+    }
+
     pub async fn enqueue(&self, req: EnqueueJobRequest) -> Result<EnqueueJobResult, CoreError> {
         let kind = req.kind.trim().to_string();
         if kind.is_empty() || kind.len() > 64 {

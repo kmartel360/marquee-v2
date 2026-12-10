@@ -10,6 +10,7 @@ pub mod outbox;
 pub mod quality;
 pub mod runtime;
 pub mod tags;
+pub mod targets;
 
 pub use auth::{
     ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,
@@ -46,3 +47,8 @@ pub use quality::{
 };
 pub use runtime::AppRuntime;
 pub use tags::{TagService, TagSummary};
+pub use targets::{
+    AddImportExclusionInput, BulkUpdateTargetsInput, CreateVersionTargetInput, ImportExclusionView,
+    MediaFileView, TargetEpisodeView, TargetListFilter, TargetService, UpdateVersionTargetInput,
+    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
+};

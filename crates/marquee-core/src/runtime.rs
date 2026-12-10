@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use marquee_domain::QualityProfileId;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -9,13 +12,38 @@ use tokio_util::task::TaskTracker;
 use marquee_db::DbPools;
 
 use crate::auth::AuthService;
+use crate::catalog::CatalogService;
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
 use crate::events::EventBus;
-use crate::jobs::JobEngine;
+use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
 use crate::outbox::OutboxDispatcher;
+use crate::quality::{JOB_RECOMPUTE_PROFILE_CUTOFFS, QualityService};
 use crate::tags::TagService;
+use crate::targets::TargetService;
+
+struct RecomputeProfileCutoffsHandler;
+
+#[async_trait]
+impl JobHandler for RecomputeProfileCutoffsHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let profile_id = ctx
+            .payload
+            .get("quality_profile_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+            .ok_or_else(|| anyhow::anyhow!("Missing quality_profile_id in job payload"))?;
+        let recomputed = ctx
+            .runtime
+            .targets
+            .recompute_cutoffs_for_profile(QualityProfileId::new(profile_id))
+            .await?;
+        Ok(Some(json!({
+            "quality_profile_id": profile_id,
+            "targets_recomputed": recomputed,
+        })))
+    }
+}
 
 /// Instance-owned runtime container holding all pools, services, semaphores,
 /// event buses, and cooperative shutdown primitives (zero process-global `OnceLock` statics).
@@ -27,6 +55,9 @@ pub struct AppRuntime {
     pub auth: AuthService,
     pub tags: TagService,
     pub libraries: LibraryService,
+    pub quality: QualityService,
+    pub catalog: CatalogService,
+    pub targets: TargetService,
     pub jobs: JobEngine,
     pub outbox: OutboxDispatcher,
     pub events: EventBus,
@@ -45,7 +76,15 @@ impl AppRuntime {
         let tags = TagService::new(db.clone());
         let libraries = LibraryService::new(db.clone());
         let jobs = JobEngine::new(db.clone(), events.clone());
+        let quality = QualityService::new(db.clone()).with_jobs(jobs.clone());
+        let catalog = CatalogService::new(db.clone(), events.clone());
+        let targets = TargetService::new(db.clone(), quality.clone(), events.clone());
         let outbox = OutboxDispatcher::new(db.clone());
+
+        jobs.register_handler_sync(
+            JOB_RECOMPUTE_PROFILE_CUTOFFS,
+            Arc::new(RecomputeProfileCutoffsHandler),
+        );
 
         Self {
             db,
@@ -54,6 +93,9 @@ impl AppRuntime {
             auth,
             tags,
             libraries,
+            quality,
+            catalog,
+            targets,
             jobs,
             outbox,
             events,

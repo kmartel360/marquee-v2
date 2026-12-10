@@ -1,0 +1,1706 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use marquee_domain::quality::{CompiledRuleset, QualityProfile};
+use marquee_domain::{
+    EpisodeId, ExternalIdProvider, ImportExclusionId, LibraryId, MediaFileId, MediaItemId,
+    MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, SourceKind,
+    TagId, VersionTargetId,
+};
+use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
+use serde::Serialize;
+
+use marquee_db::entities::{
+    episodes, import_exclusions, libraries, library_default_tags, media_external_ids,
+    media_file_episodes, media_files, media_items, root_folders, tags, version_target_episodes,
+    version_target_tags, version_targets,
+};
+use marquee_db::rollups::recompute_target_rollups;
+use marquee_db::{DbPools, PageRequest, Paginated};
+
+use crate::catalog::evaluate_monitor_preset;
+use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
+use crate::events::{DomainEvent, EventBus};
+use crate::quality::{QualityService, profile_view_to_domain};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionTargetSummary {
+    pub id: VersionTargetId,
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub root_folder_id: RootFolderId,
+    pub label: String,
+    pub folder_path: String,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub monitored: bool,
+    pub monitor_preset: MonitorPreset,
+    pub edition: Option<String>,
+    pub minimum_availability: MinimumAvailability,
+    pub use_season_folders: bool,
+    pub source_kind: SourceKind,
+    pub file_count: i32,
+    pub total_size_bytes: i64,
+    pub monitored_episode_count: i32,
+    pub available_episode_count: i32,
+    pub missing_monitored_count: i32,
+    pub best_resolution: Option<String>,
+    pub best_hdr: Option<String>,
+    pub cutoff_met: bool,
+    pub tag_ids: Vec<TagId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetEpisodeView {
+    pub episode_id: EpisodeId,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub monitored: bool,
+    pub has_file: bool,
+    pub cutoff_met: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaFileView {
+    pub id: MediaFileId,
+    pub version_target_id: VersionTargetId,
+    pub relative_path: String,
+    pub size_bytes: i64,
+    pub part_number: Option<i32>,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<String>,
+    pub audio_languages: Option<String>,
+    pub subtitle_languages: Option<String>,
+    pub release_group: Option<String>,
+    pub quality_source: Option<String>,
+    pub quality_tier: Option<String>,
+    pub custom_format_score: Option<i32>,
+    pub edition: Option<String>,
+    pub original_filename: Option<String>,
+    pub media_info_json: Option<String>,
+    pub episode_ids: Vec<EpisodeId>,
+    pub discovered_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionTargetDetail {
+    pub summary: VersionTargetSummary,
+    pub files: Vec<MediaFileView>,
+    pub episodes: Vec<TargetEpisodeView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateVersionTargetInput {
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub root_folder_id: RootFolderId,
+    pub label: String,
+    pub folder_path: String,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub monitored: bool,
+    pub monitor_preset: MonitorPreset,
+    pub edition: Option<String>,
+    pub minimum_availability: MinimumAvailability,
+    pub use_season_folders: bool,
+    pub source_kind: SourceKind,
+    pub tag_ids: Vec<TagId>,
+    pub inherit_library_defaults: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateVersionTargetInput {
+    pub label: Option<String>,
+    pub folder_path: Option<String>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub quality_profile_id: Option<Option<QualityProfileId>>,
+    pub monitored: Option<bool>,
+    pub monitor_preset: Option<MonitorPreset>,
+    pub edition: Option<Option<String>>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    pub use_season_folders: Option<bool>,
+    pub tag_ids: Option<Vec<TagId>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TargetListFilter {
+    pub library_id: Option<LibraryId>,
+    pub media_item_id: Option<MediaItemId>,
+    pub monitored: Option<bool>,
+    pub wanted_missing: bool,
+    pub wanted_cutoff: bool,
+    pub tag_id: Option<TagId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BulkUpdateTargetsInput {
+    pub target_ids: Vec<VersionTargetId>,
+    pub monitored: Option<bool>,
+    pub quality_profile_id: Option<Option<QualityProfileId>>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    pub add_tag_ids: Vec<TagId>,
+    pub remove_tag_ids: Vec<TagId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertMediaFileInput {
+    pub version_target_id: VersionTargetId,
+    pub relative_path: String,
+    pub size_bytes: i64,
+    pub part_number: Option<i32>,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<String>,
+    pub audio_languages: Option<String>,
+    pub subtitle_languages: Option<String>,
+    pub release_group: Option<String>,
+    pub quality_source: Option<String>,
+    pub quality_tier: Option<String>,
+    pub custom_format_score: Option<i32>,
+    pub edition: Option<String>,
+    pub original_filename: Option<String>,
+    pub media_info_json: Option<String>,
+    pub episode_ids: Vec<EpisodeId>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportExclusionView {
+    pub id: ImportExclusionId,
+    pub media_type: MediaType,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddImportExclusionInput {
+    pub media_type: MediaType,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+}
+
+#[derive(Clone)]
+pub struct TargetService {
+    db: DbPools,
+    quality: QualityService,
+    events: EventBus,
+}
+
+impl TargetService {
+    pub fn new(db: DbPools, quality: QualityService, events: EventBus) -> Self {
+        Self {
+            db,
+            quality,
+            events,
+        }
+    }
+
+    async fn load_eval_context(
+        &self,
+        profile_id: Option<QualityProfileId>,
+    ) -> Result<(Option<QualityProfile>, Arc<CompiledRuleset>), CoreError> {
+        let profile = match profile_id {
+            Some(pid) => Some(self.quality.get_domain_profile(pid).await?),
+            None => None,
+        };
+        let ruleset = self.quality.compiled_ruleset().await?;
+        Ok((profile, ruleset))
+    }
+
+    pub async fn create_target(
+        &self,
+        input: CreateVersionTargetInput,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        let label = validate_label(&input.label)?;
+        let folder_path = validate_folder_path(&input.folder_path)?;
+        let edition = clean_opt_len(input.edition, 128);
+        let explicit_tags = dedup_tag_ids(input.tag_ids);
+        let (profile, ruleset) = self.load_eval_context(input.quality_profile_id).await?;
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
+
+        let target_id = self
+            .db
+            .write_tx(|tx| {
+                let label = label.clone();
+                let folder_path = folder_path.clone();
+                let edition = edition.clone();
+                let explicit_tags = explicit_tags.clone();
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(item) = media_items::Entity::find_by_id(input.media_item_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            input.media_item_id.as_i64()
+                        )));
+                    };
+                    let Some(lib) = libraries::Entity::find_by_id(input.library_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Library {} not found",
+                            input.library_id.as_i64()
+                        )));
+                    };
+                    if lib.media_type != item.media_type {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Library '{}' expects '{}' media, cannot attach '{}' item",
+                                lib.name, lib.media_type, item.media_type
+                            ),
+                            Some("library_id"),
+                        ));
+                    }
+                    let Some(rf) = root_folders::Entity::find_by_id(input.root_folder_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Root folder {} not found",
+                            input.root_folder_id.as_i64()
+                        )));
+                    };
+                    if rf.library_id != lib.id {
+                        return Err(CoreError::validation(
+                            "Root folder does not belong to the specified library",
+                            Some("root_folder_id"),
+                        ));
+                    }
+
+                    verify_tags_exist(tx, &explicit_tags).await?;
+                    let mut all_tag_ids: BTreeSet<i64> =
+                        explicit_tags.iter().map(|t| t.as_i64()).collect();
+                    if input.inherit_library_defaults {
+                        let lib_tags = library_default_tags::Entity::find()
+                            .filter(library_default_tags::Column::LibraryId.eq(lib.id))
+                            .all(tx)
+                            .await?;
+                        for lt in lib_tags {
+                            all_tag_ids.insert(lt.tag_id);
+                        }
+                    }
+
+                    let inserted = version_targets::ActiveModel {
+                        media_item_id: Set(item.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set(label),
+                        folder_path: Set(folder_path),
+                        quality_profile_id: Set(input
+                            .quality_profile_id
+                            .map(QualityProfileId::as_i64)),
+                        monitored: Set(input.monitored),
+                        monitor_preset: Set(input.monitor_preset.as_str().to_string()),
+                        edition: Set(edition),
+                        minimum_availability: Set(input
+                            .minimum_availability
+                            .as_str()
+                            .to_string()),
+                        use_season_folders: Set(input.use_season_folders),
+                        source_kind: Set(input.source_kind.as_str().to_string()),
+                        file_count: Set(0),
+                        total_size_bytes: Set(0),
+                        monitored_episode_count: Set(0),
+                        available_episode_count: Set(0),
+                        missing_monitored_count: Set(0),
+                        best_resolution: Set(None),
+                        best_hdr: Set(None),
+                        cutoff_met: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                    .map_err(|e| {
+                        if is_foreign_key_violation(&e) {
+                            CoreError::validation(
+                                "Referenced library, root folder, or quality profile does not exist",
+                                None::<&str>,
+                            )
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+
+                    for tid in all_tag_ids {
+                        version_target_tags::ActiveModel {
+                            version_target_id: Set(inserted.id),
+                            tag_id: Set(tid),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    if item.media_type != "movie" {
+                        let ep_rows = episodes::Entity::find()
+                            .filter(episodes::Column::MediaItemId.eq(item.id))
+                            .all(tx)
+                            .await?;
+                        let latest_season = ep_rows
+                            .iter()
+                            .map(|e| e.season_number)
+                            .filter(|&s| s > 0)
+                            .max();
+                        for ep in ep_rows {
+                            let ep_mon = evaluate_monitor_preset(
+                                input.monitor_preset,
+                                ep.season_number,
+                                ep.episode_number,
+                                ep.air_date.as_deref(),
+                                ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+                                false,
+                                latest_season,
+                                now_utc,
+                            );
+                            version_target_episodes::ActiveModel {
+                                version_target_id: Set(inserted.id),
+                                episode_id: Set(ep.id),
+                                monitored: Set(ep_mon),
+                                has_file: Set(false),
+                                cutoff_met: Set(false),
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
+                    }
+
+                    recompute_target_rollups(
+                        tx,
+                        VersionTargetId::new(inserted.id),
+                        profile.as_ref(),
+                        Some(ruleset.as_ref()),
+                    )
+                    .await?;
+
+                    Ok::<_, CoreError>(VersionTargetId::new(inserted.id))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: input.media_item_id,
+            reason: "target.created".to_string(),
+        });
+
+        self.get_target(target_id).await
+    }
+
+    pub async fn get_target(&self, id: VersionTargetId) -> Result<VersionTargetDetail, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(row) = version_targets::Entity::find_by_id(id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Version target {} not found",
+                id.as_i64()
+            )));
+        };
+        let tag_ids = load_target_tags(conn, row.id).await?;
+        let summary = model_to_target_summary(row, tag_ids);
+        let files = load_target_files(conn, id.as_i64()).await?;
+        let ep_rows = load_target_episodes(conn, id.as_i64()).await?;
+        Ok(VersionTargetDetail {
+            summary,
+            files,
+            episodes: ep_rows,
+        })
+    }
+
+    pub async fn list_targets(
+        &self,
+        filter: TargetListFilter,
+        page: PageRequest,
+    ) -> Result<Paginated<VersionTargetSummary>, CoreError> {
+        let conn = self.db.read().conn();
+        let norm = page.normalized();
+        let mut cond = Condition::all();
+
+        if let Some(lid) = filter.library_id {
+            cond = cond.add(version_targets::Column::LibraryId.eq(lid.as_i64()));
+        }
+        if let Some(mid) = filter.media_item_id {
+            cond = cond.add(version_targets::Column::MediaItemId.eq(mid.as_i64()));
+        }
+        if let Some(mon) = filter.monitored {
+            cond = cond.add(version_targets::Column::Monitored.eq(mon));
+        }
+        if filter.wanted_missing {
+            cond = cond.add(version_targets::Column::Monitored.eq(true));
+            cond = cond.add(version_targets::Column::MissingMonitoredCount.gt(0));
+        }
+        if filter.wanted_cutoff {
+            cond = cond.add(version_targets::Column::Monitored.eq(true));
+            cond = cond.add(version_targets::Column::FileCount.gt(0));
+            cond = cond.add(version_targets::Column::CutoffMet.eq(false));
+        }
+        if let Some(qpid) = filter.quality_profile_id {
+            cond = cond.add(version_targets::Column::QualityProfileId.eq(qpid.as_i64()));
+        }
+        if let Some(tid) = filter.tag_id {
+            let sub = Query::select()
+                .column(version_target_tags::Column::VersionTargetId)
+                .from(version_target_tags::Entity)
+                .and_where(Expr::col(version_target_tags::Column::TagId).eq(tid.as_i64()))
+                .to_owned();
+            cond = cond.add(version_targets::Column::Id.in_subquery(sub));
+        }
+
+        let total = version_targets::Entity::find()
+            .filter(cond.clone())
+            .count(conn)
+            .await?;
+        let rows = version_targets::Entity::find()
+            .filter(cond)
+            .order_by_asc(version_targets::Column::Id)
+            .offset(norm.offset)
+            .limit(norm.page_size)
+            .all(conn)
+            .await?;
+
+        let mut tags_map = load_targets_tags_map(conn, &rows).await?;
+        let items = rows
+            .into_iter()
+            .map(|r| {
+                let tags = tags_map.remove(&r.id).unwrap_or_default();
+                model_to_target_summary(r, tags)
+            })
+            .collect();
+        Ok(Paginated::new(items, norm, total))
+    }
+
+    pub async fn update_target(
+        &self,
+        id: VersionTargetId,
+        input: UpdateVersionTargetInput,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        let clean_label = input.label.as_deref().map(validate_label).transpose()?;
+        let clean_path = input
+            .folder_path
+            .as_deref()
+            .map(validate_folder_path)
+            .transpose()?;
+        let clean_tags = input.tag_ids.map(dedup_tag_ids);
+
+        let existing_ro = version_targets::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("Version target {} not found", id.as_i64())))?;
+        let effective_pid = match input.quality_profile_id {
+            Some(opt) => opt,
+            None => existing_ro.quality_profile_id.map(QualityProfileId::new),
+        };
+        let (profile, ruleset) = self.load_eval_context(effective_pid).await?;
+        let now = Utc::now().fixed_offset();
+
+        let media_item_id = self
+            .db
+            .write_tx(|tx| {
+                let clean_label = clean_label.clone();
+                let clean_path = clean_path.clone();
+                let clean_tags = clean_tags.clone();
+                let edition = input.edition.clone();
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(existing) = version_targets::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let lib_id = existing.library_id;
+                    let item_id = existing.media_item_id;
+
+                    if let Some(rfid) = input.root_folder_id {
+                        let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
+                            .one(tx)
+                            .await?
+                        else {
+                            return Err(CoreError::NotFound(format!(
+                                "Root folder {} not found",
+                                rfid.as_i64()
+                            )));
+                        };
+                        if rf.library_id != lib_id {
+                            return Err(CoreError::validation(
+                                "Root folder does not belong to target's library",
+                                Some("root_folder_id"),
+                            ));
+                        }
+                    }
+                    if let Some(ref tids) = clean_tags {
+                        verify_tags_exist(tx, tids).await?;
+                    }
+
+                    let mut active: version_targets::ActiveModel = existing.into();
+                    if let Some(l) = clean_label {
+                        active.label = Set(l);
+                    }
+                    if let Some(p) = clean_path {
+                        active.folder_path = Set(p);
+                    }
+                    if let Some(rfid) = input.root_folder_id {
+                        active.root_folder_id = Set(rfid.as_i64());
+                    }
+                    if let Some(opt_pid) = input.quality_profile_id {
+                        active.quality_profile_id = Set(opt_pid.map(QualityProfileId::as_i64));
+                    }
+                    if let Some(mon) = input.monitored {
+                        active.monitored = Set(mon);
+                    }
+                    if let Some(preset) = input.monitor_preset {
+                        active.monitor_preset = Set(preset.as_str().to_string());
+                    }
+                    if let Some(ed) = edition {
+                        active.edition = Set(clean_opt_len(ed, 128));
+                    }
+                    if let Some(avail) = input.minimum_availability {
+                        active.minimum_availability = Set(avail.as_str().to_string());
+                    }
+                    if let Some(sf) = input.use_season_folders {
+                        active.use_season_folders = Set(sf);
+                    }
+                    active.updated_at = Set(now);
+                    active.update(tx).await.map_err(|e| {
+                        if is_foreign_key_violation(&e) {
+                            CoreError::validation(
+                                "Referenced root folder or quality profile does not exist",
+                                None::<&str>,
+                            )
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+
+                    if let Some(tids) = clean_tags {
+                        version_target_tags::Entity::delete_many()
+                            .filter(version_target_tags::Column::VersionTargetId.eq(id.as_i64()))
+                            .exec(tx)
+                            .await?;
+                        for tid in tids {
+                            version_target_tags::ActiveModel {
+                                version_target_id: Set(id.as_i64()),
+                                tag_id: Set(tid.as_i64()),
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
+                    }
+
+                    recompute_target_rollups(tx, id, profile.as_ref(), Some(ruleset.as_ref()))
+                        .await?;
+                    Ok::<_, CoreError>(MediaItemId::new(item_id))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id,
+            reason: "target.updated".to_string(),
+        });
+
+        self.get_target(id).await
+    }
+
+    pub async fn delete_target(
+        &self,
+        id: VersionTargetId,
+        add_import_exclusion: bool,
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().fixed_offset();
+        let media_item_id = self
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let Some(target) = version_targets::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let item_id = target.media_item_id;
+
+                    if add_import_exclusion
+                        && let Some(item) = media_items::Entity::find_by_id(item_id).one(tx).await?
+                    {
+                        let provider = if item.media_type == MediaType::Movie.as_str() {
+                            ExternalIdProvider::TmdbMovie
+                        } else {
+                            ExternalIdProvider::TmdbTv
+                        };
+                        if let Some(ext) = media_external_ids::Entity::find()
+                            .filter(media_external_ids::Column::MediaItemId.eq(item_id))
+                            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
+                            .one(tx)
+                            .await?
+                            && let Ok(tmdb_id) = ext.external_id.trim().parse::<i32>()
+                            && tmdb_id > 0
+                        {
+                            match import_exclusions::Entity::insert(import_exclusions::ActiveModel {
+                                media_type: Set(item.media_type),
+                                tmdb_id: Set(tmdb_id),
+                                title: Set(item.title),
+                                year: Set(item.year),
+                                created_at: Set(now),
+                                ..Default::default()
+                            })
+                            .on_conflict(
+                                OnConflict::columns([
+                                    import_exclusions::Column::MediaType,
+                                    import_exclusions::Column::TmdbId,
+                                ])
+                                .do_nothing()
+                                .to_owned(),
+                            )
+                            .exec(tx)
+                            .await
+                            {
+                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    }
+
+                    version_targets::Entity::delete_by_id(id.as_i64())
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(MediaItemId::new(item_id))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id,
+            reason: "target.deleted".to_string(),
+        });
+        Ok(())
+    }
+
+    pub async fn apply_monitor_preset(
+        &self,
+        target_id: VersionTargetId,
+        preset: MonitorPreset,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        let target_ro = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Version target {} not found", target_id.as_i64()))
+            })?;
+        let (profile, ruleset) = self
+            .load_eval_context(target_ro.quality_profile_id.map(QualityProfileId::new))
+            .await?;
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
+
+        let media_item_id = self
+            .db
+            .write_tx(|tx| {
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            target_id.as_i64()
+                        )));
+                    };
+                    let item_id = target.media_item_id;
+                    let mut active: version_targets::ActiveModel = target.into();
+                    active.monitor_preset = Set(preset.as_str().to_string());
+                    active.updated_at = Set(now);
+                    active.update(tx).await?;
+
+                    let ep_rows = episodes::Entity::find()
+                        .filter(episodes::Column::MediaItemId.eq(item_id))
+                        .all(tx)
+                        .await?;
+                    let ep_map: HashMap<i64, episodes::Model> =
+                        ep_rows.into_iter().map(|e| (e.id, e)).collect();
+                    let latest_season = ep_map
+                        .values()
+                        .map(|e| e.season_number)
+                        .filter(|&s| s > 0)
+                        .max();
+
+                    let vtes = version_target_episodes::Entity::find()
+                        .filter(
+                            version_target_episodes::Column::VersionTargetId
+                                .eq(target_id.as_i64()),
+                        )
+                        .all(tx)
+                        .await?;
+                    for vte in vtes {
+                        if let Some(ep) = ep_map.get(&vte.episode_id) {
+                            let new_mon = evaluate_monitor_preset(
+                                preset,
+                                ep.season_number,
+                                ep.episode_number,
+                                ep.air_date.as_deref(),
+                                ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+                                vte.has_file,
+                                latest_season,
+                                now_utc,
+                            );
+                            if vte.monitored != new_mon {
+                                let mut active_vte: version_target_episodes::ActiveModel =
+                                    vte.into();
+                                active_vte.monitored = Set(new_mon);
+                                active_vte.update(tx).await?;
+                            }
+                        }
+                    }
+
+                    recompute_target_rollups(tx, target_id, profile.as_ref(), Some(ruleset.as_ref()))
+                        .await?;
+                    Ok::<_, CoreError>(MediaItemId::new(item_id))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id,
+            reason: "target.monitor_preset_applied".to_string(),
+        });
+
+        self.get_target(target_id).await
+    }
+
+    pub async fn set_episode_monitoring(
+        &self,
+        target_id: VersionTargetId,
+        episode_ids: &[EpisodeId],
+        monitored: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        let target_ro = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Version target {} not found", target_id.as_i64()))
+            })?;
+        let (profile, ruleset) = self
+            .load_eval_context(target_ro.quality_profile_id.map(QualityProfileId::new))
+            .await?;
+        let raw_ep_ids: Vec<i64> = episode_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let media_item_id = self
+            .db
+            .write_tx(|tx| {
+                let raw_ep_ids = raw_ep_ids.clone();
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            target_id.as_i64()
+                        )));
+                    };
+                    if !raw_ep_ids.is_empty() {
+                        version_target_episodes::Entity::update_many()
+                            .col_expr(
+                                version_target_episodes::Column::Monitored,
+                                Expr::value(monitored),
+                            )
+                            .filter(
+                                version_target_episodes::Column::VersionTargetId
+                                    .eq(target_id.as_i64()),
+                            )
+                            .filter(version_target_episodes::Column::EpisodeId.is_in(raw_ep_ids))
+                            .exec(tx)
+                            .await?;
+                    }
+                    recompute_target_rollups(tx, target_id, profile.as_ref(), Some(ruleset.as_ref()))
+                        .await?;
+                    Ok::<_, CoreError>(MediaItemId::new(target.media_item_id))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id,
+            reason: "target.episodes_monitoring_updated".to_string(),
+        });
+
+        self.get_target(target_id).await
+    }
+
+    pub async fn set_season_monitoring(
+        &self,
+        target_id: VersionTargetId,
+        season_number: i32,
+        monitored: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(target_ro) = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Version target {} not found",
+                target_id.as_i64()
+            )));
+        };
+        let ep_ids: Vec<EpisodeId> = episodes::Entity::find()
+            .filter(episodes::Column::MediaItemId.eq(target_ro.media_item_id))
+            .filter(episodes::Column::SeasonNumber.eq(season_number))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|e| EpisodeId::new(e.id))
+            .collect();
+        self.set_episode_monitoring(target_id, &ep_ids, monitored)
+            .await
+    }
+
+    pub async fn bulk_update_targets(
+        &self,
+        input: BulkUpdateTargetsInput,
+    ) -> Result<Vec<VersionTargetSummary>, CoreError> {
+        let target_ids: Vec<i64> = input
+            .target_ids
+            .into_iter()
+            .map(VersionTargetId::as_i64)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let add_tags = dedup_tag_ids(input.add_tag_ids);
+        let remove_tags = dedup_tag_ids(input.remove_tag_ids);
+
+        let conn = self.db.read().conn();
+        let existing_ro = version_targets::Entity::find()
+            .filter(version_targets::Column::Id.is_in(target_ids.clone()))
+            .all(conn)
+            .await?;
+        let mut profiles_by_id = HashMap::new();
+        let mut pids_to_load: BTreeSet<i64> = existing_ro
+            .iter()
+            .filter_map(|t| t.quality_profile_id)
+            .collect();
+        if let Some(Some(new_pid)) = input.quality_profile_id {
+            pids_to_load.insert(new_pid.as_i64());
+        }
+        for pid in pids_to_load {
+            let view = self.quality.get_profile(QualityProfileId::new(pid)).await?;
+            profiles_by_id.insert(pid, profile_view_to_domain(&view));
+        }
+        let ruleset = self.quality.compiled_ruleset().await?;
+        let now = Utc::now().fixed_offset();
+
+        let updated_ids = self
+            .db
+            .write_tx(|tx| {
+                let target_ids = target_ids.clone();
+                let add_tags = add_tags.clone();
+                let remove_tags = remove_tags.clone();
+                let profiles_by_id = profiles_by_id.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    verify_tags_exist(tx, &add_tags).await?;
+
+                    let rf_library_id = if let Some(rfid) = input.root_folder_id {
+                        let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
+                            .one(tx)
+                            .await?
+                        else {
+                            return Err(CoreError::NotFound(format!(
+                                "Root folder {} not found",
+                                rfid.as_i64()
+                            )));
+                        };
+                        Some(rf.library_id)
+                    } else {
+                        None
+                    };
+
+                    let targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::Id.is_in(target_ids.clone()))
+                        .all(tx)
+                        .await?;
+                    if targets.len() != target_ids.len() {
+                        return Err(CoreError::NotFound(
+                            "One or more version targets do not exist".to_string(),
+                        ));
+                    }
+                    if let Some(expected_lib) = rf_library_id {
+                        for t in &targets {
+                            if t.library_id != expected_lib {
+                                return Err(CoreError::validation(
+                                    "Bulk root_folder_id does not belong to every selected target's library",
+                                    Some("root_folder_id"),
+                                ));
+                            }
+                        }
+                    }
+
+                    for t in targets {
+                        let tid = t.id;
+                        let effective_pid = match input.quality_profile_id {
+                            Some(opt) => opt.map(QualityProfileId::as_i64),
+                            None => t.quality_profile_id,
+                        };
+                        let mut active: version_targets::ActiveModel = t.into();
+                        if let Some(m) = input.monitored {
+                            active.monitored = Set(m);
+                        }
+                        if let Some(opt_pid) = input.quality_profile_id {
+                            active.quality_profile_id = Set(opt_pid.map(QualityProfileId::as_i64));
+                        }
+                        if let Some(rfid) = input.root_folder_id {
+                            active.root_folder_id = Set(rfid.as_i64());
+                        }
+                        if let Some(avail) = input.minimum_availability {
+                            active.minimum_availability = Set(avail.as_str().to_string());
+                        }
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+
+                        if !remove_tags.is_empty() {
+                            let rm_raw: Vec<i64> =
+                                remove_tags.iter().map(|tg| tg.as_i64()).collect();
+                            version_target_tags::Entity::delete_many()
+                                .filter(version_target_tags::Column::VersionTargetId.eq(tid))
+                                .filter(version_target_tags::Column::TagId.is_in(rm_raw))
+                                .exec(tx)
+                                .await?;
+                        }
+                        for tag_id in &add_tags {
+                            match version_target_tags::Entity::insert(
+                                version_target_tags::ActiveModel {
+                                    version_target_id: Set(tid),
+                                    tag_id: Set(tag_id.as_i64()),
+                                },
+                            )
+                            .on_conflict(
+                                OnConflict::columns([
+                                    version_target_tags::Column::VersionTargetId,
+                                    version_target_tags::Column::TagId,
+                                ])
+                                .do_nothing()
+                                .to_owned(),
+                            )
+                            .exec(tx)
+                            .await
+                            {
+                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+
+                        let profile_opt = effective_pid.and_then(|pid| profiles_by_id.get(&pid));
+                        recompute_target_rollups(
+                            tx,
+                            VersionTargetId::new(tid),
+                            profile_opt,
+                            Some(ruleset.as_ref()),
+                        )
+                        .await?;
+                    }
+
+                    Ok::<_, CoreError>(target_ids)
+                })
+            })
+            .await?;
+
+        let read_conn = self.db.read().conn();
+        let rows = version_targets::Entity::find()
+            .filter(version_targets::Column::Id.is_in(updated_ids))
+            .order_by_asc(version_targets::Column::Id)
+            .all(read_conn)
+            .await?;
+        let mut tags_map = load_targets_tags_map(read_conn, &rows).await?;
+        for row in &rows {
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: MediaItemId::new(row.media_item_id),
+                reason: "target.bulk_updated".to_string(),
+            });
+        }
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let tags = tags_map.remove(&r.id).unwrap_or_default();
+                model_to_target_summary(r, tags)
+            })
+            .collect())
+    }
+
+    pub async fn upsert_media_file(
+        &self,
+        input: UpsertMediaFileInput,
+    ) -> Result<MediaFileView, CoreError> {
+        let rel_path = validate_relative_file_path(&input.relative_path)?;
+        if input.size_bytes < 0 {
+            return Err(CoreError::validation(
+                "size_bytes must not be negative",
+                Some("size_bytes"),
+            ));
+        }
+
+        let target_ro = version_targets::Entity::find_by_id(input.version_target_id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "Version target {} not found",
+                    input.version_target_id.as_i64()
+                ))
+            })?;
+        let (profile, ruleset) = self
+            .load_eval_context(target_ro.quality_profile_id.map(QualityProfileId::new))
+            .await?;
+
+        let ep_ids_raw: Vec<i64> = input
+            .episode_ids
+            .iter()
+            .map(|e| e.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let now = Utc::now().fixed_offset();
+
+        let (file_model, media_item_id) = self
+            .db
+            .write_tx(|tx| {
+                let input = input.clone();
+                let rel_path = rel_path.clone();
+                let ep_ids_raw = ep_ids_raw.clone();
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(target) =
+                        version_targets::Entity::find_by_id(input.version_target_id.as_i64())
+                            .one(tx)
+                            .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Version target {} not found",
+                            input.version_target_id.as_i64()
+                        )));
+                    };
+
+                    if !ep_ids_raw.is_empty() {
+                        let matching_eps = episodes::Entity::find()
+                            .filter(episodes::Column::Id.is_in(ep_ids_raw.clone()))
+                            .filter(episodes::Column::MediaItemId.eq(target.media_item_id))
+                            .all(tx)
+                            .await?;
+                        if matching_eps.len() != ep_ids_raw.len() {
+                            return Err(CoreError::validation(
+                                "One or more episode_ids do not belong to the target's media item",
+                                Some("episode_ids"),
+                            ));
+                        }
+                    }
+
+                    let existing = media_files::Entity::find()
+                        .filter(media_files::Column::VersionTargetId.eq(target.id))
+                        .filter(media_files::Column::RelativePath.eq(&rel_path))
+                        .one(tx)
+                        .await?;
+
+                    let saved = if let Some(row) = existing {
+                        let mut active: media_files::ActiveModel = row.into();
+                        active.size_bytes = Set(input.size_bytes);
+                        active.part_number = Set(input.part_number);
+                        active.resolution = Set(clean_opt_len(input.resolution, 32));
+                        active.video_codec = Set(clean_opt_len(input.video_codec, 32));
+                        active.hdr_format = Set(clean_opt_len(input.hdr_format, 32));
+                        active.audio_codec = Set(clean_opt_len(input.audio_codec, 32));
+                        active.audio_channels = Set(clean_opt_len(input.audio_channels, 16));
+                        active.audio_languages = Set(clean_opt_len(input.audio_languages, 255));
+                        active.subtitle_languages =
+                            Set(clean_opt_len(input.subtitle_languages, 255));
+                        active.release_group = Set(clean_opt_len(input.release_group, 64));
+                        active.quality_source = Set(clean_opt_len(input.quality_source, 32));
+                        active.quality_tier = Set(clean_opt_len(input.quality_tier, 64));
+                        active.custom_format_score = Set(input.custom_format_score);
+                        active.edition = Set(clean_opt_len(input.edition, 128));
+                        active.original_filename = Set(clean_opt_len(input.original_filename, 512));
+                        active.media_info_json = Set(input.media_info_json);
+                        active.update(tx).await?
+                    } else {
+                        media_files::ActiveModel {
+                            version_target_id: Set(target.id),
+                            relative_path: Set(rel_path),
+                            size_bytes: Set(input.size_bytes),
+                            part_number: Set(input.part_number),
+                            resolution: Set(clean_opt_len(input.resolution, 32)),
+                            video_codec: Set(clean_opt_len(input.video_codec, 32)),
+                            hdr_format: Set(clean_opt_len(input.hdr_format, 32)),
+                            audio_codec: Set(clean_opt_len(input.audio_codec, 32)),
+                            audio_channels: Set(clean_opt_len(input.audio_channels, 16)),
+                            audio_languages: Set(clean_opt_len(input.audio_languages, 255)),
+                            subtitle_languages: Set(clean_opt_len(input.subtitle_languages, 255)),
+                            release_group: Set(clean_opt_len(input.release_group, 64)),
+                            quality_source: Set(clean_opt_len(input.quality_source, 32)),
+                            quality_tier: Set(clean_opt_len(input.quality_tier, 64)),
+                            custom_format_score: Set(input.custom_format_score),
+                            edition: Set(clean_opt_len(input.edition, 128)),
+                            original_filename: Set(clean_opt_len(input.original_filename, 512)),
+                            media_info_json: Set(input.media_info_json),
+                            discovered_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?
+                    };
+
+                    media_file_episodes::Entity::delete_many()
+                        .filter(media_file_episodes::Column::MediaFileId.eq(saved.id))
+                        .exec(tx)
+                        .await?;
+                    for eid in &ep_ids_raw {
+                        media_file_episodes::ActiveModel {
+                            media_file_id: Set(saved.id),
+                            episode_id: Set(*eid),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    recompute_target_rollups(
+                        tx,
+                        VersionTargetId::new(target.id),
+                        profile.as_ref(),
+                        Some(ruleset.as_ref()),
+                    )
+                    .await?;
+
+                    Ok::<_, CoreError>((saved, MediaItemId::new(target.media_item_id)))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id,
+            reason: "target.file_upserted".to_string(),
+        });
+
+        Ok(model_to_media_file_view(
+            file_model,
+            ep_ids_raw.into_iter().map(EpisodeId::new).collect(),
+        ))
+    }
+
+    pub async fn remove_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(file_ro) = media_files::Entity::find_by_id(file_id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Media file {} not found",
+                file_id.as_i64()
+            )));
+        };
+        let target_ro = version_targets::Entity::find_by_id(file_ro.version_target_id)
+            .one(conn)
+            .await?;
+        let ep_ids_ro: Vec<EpisodeId> = media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.eq(file_ro.id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|j| EpisodeId::new(j.episode_id))
+            .collect();
+        let pid_opt = target_ro
+            .and_then(|t| t.quality_profile_id)
+            .map(QualityProfileId::new);
+        let (profile, ruleset) = self.load_eval_context(pid_opt).await?;
+
+        let (deleted_row, media_item_id) = self
+            .db
+            .write_tx(|tx| {
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media file {} not found",
+                            file_id.as_i64()
+                        )));
+                    };
+                    let target = version_targets::Entity::find_by_id(row.version_target_id)
+                        .one(tx)
+                        .await?;
+                    media_files::Entity::delete_by_id(row.id).exec(tx).await?;
+                    if let Some(ref t) = target {
+                        recompute_target_rollups(
+                            tx,
+                            VersionTargetId::new(t.id),
+                            profile.as_ref(),
+                            Some(ruleset.as_ref()),
+                        )
+                        .await?;
+                    }
+                    Ok::<_, CoreError>((
+                        row,
+                        target.map(|t| MediaItemId::new(t.media_item_id)),
+                    ))
+                })
+            })
+            .await?;
+
+        if let Some(mid) = media_item_id {
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: mid,
+                reason: "target.file_removed".to_string(),
+            });
+        }
+
+        Ok(model_to_media_file_view(deleted_row, ep_ids_ro))
+    }
+
+    pub async fn recompute_cutoffs_for_profile(
+        &self,
+        profile_id: QualityProfileId,
+    ) -> Result<usize, CoreError> {
+        let profile = self.quality.get_domain_profile(profile_id).await?;
+        let ruleset = self.quality.compiled_ruleset().await?;
+
+        let updated = self
+            .db
+            .write_tx(|tx| {
+                let profile = profile.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    let mut count = 0usize;
+                    for t in targets {
+                        recompute_target_rollups(
+                            tx,
+                            VersionTargetId::new(t.id),
+                            Some(&profile),
+                            Some(ruleset.as_ref()),
+                        )
+                        .await?;
+                        count += 1;
+                    }
+                    Ok::<_, CoreError>(count)
+                })
+            })
+            .await?;
+
+        Ok(updated)
+    }
+
+    pub async fn list_import_exclusions(
+        &self,
+        page: PageRequest,
+    ) -> Result<Paginated<ImportExclusionView>, CoreError> {
+        let conn = self.db.read().conn();
+        let norm = page.normalized();
+        let total = import_exclusions::Entity::find().count(conn).await?;
+        let rows = import_exclusions::Entity::find()
+            .order_by_desc(import_exclusions::Column::CreatedAt)
+            .order_by_desc(import_exclusions::Column::Id)
+            .offset(norm.offset)
+            .limit(norm.page_size)
+            .all(conn)
+            .await?;
+        let items = rows.into_iter().map(model_to_exclusion_view).collect();
+        Ok(Paginated::new(items, norm, total))
+    }
+
+    pub async fn add_import_exclusion(
+        &self,
+        input: AddImportExclusionInput,
+    ) -> Result<ImportExclusionView, CoreError> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() || title.len() > 255 {
+            return Err(CoreError::validation(
+                "Import exclusion title must be between 1 and 255 characters",
+                Some("title"),
+            ));
+        }
+        if input.tmdb_id <= 0 {
+            return Err(CoreError::validation(
+                "tmdb_id must be positive",
+                Some("tmdb_id"),
+            ));
+        }
+        let now = Utc::now().fixed_offset();
+
+        let saved = self
+            .db
+            .write_tx(|tx| {
+                let title = title.clone();
+                Box::pin(async move {
+                    import_exclusions::ActiveModel {
+                        media_type: Set(input.media_type.as_str().to_string()),
+                        tmdb_id: Set(input.tmdb_id),
+                        title: Set(title),
+                        year: Set(input.year),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict("Media item is already import-excluded".to_string())
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })
+                })
+            })
+            .await?;
+
+        Ok(model_to_exclusion_view(saved))
+    }
+
+    pub async fn remove_import_exclusion(
+        &self,
+        id: ImportExclusionId,
+    ) -> Result<(), CoreError> {
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let res = import_exclusions::Entity::delete_by_id(id.as_i64())
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Err(CoreError::NotFound(format!(
+                            "Import exclusion {} not found",
+                            id.as_i64()
+                        )));
+                    }
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+    }
+
+    pub async fn is_excluded(
+        &self,
+        media_type: MediaType,
+        tmdb_id: i32,
+    ) -> Result<bool, CoreError> {
+        let count = import_exclusions::Entity::find()
+            .filter(import_exclusions::Column::MediaType.eq(media_type.as_str()))
+            .filter(import_exclusions::Column::TmdbId.eq(tmdb_id))
+            .count(self.db.read().conn())
+            .await?;
+        Ok(count > 0)
+    }
+}
+
+fn validate_label(raw: &str) -> Result<String, CoreError> {
+    let clean = raw.trim().to_string();
+    if clean.is_empty() || clean.len() > 64 {
+        return Err(CoreError::validation(
+            "Target label must be between 1 and 64 characters",
+            Some("label"),
+        ));
+    }
+    Ok(clean)
+}
+
+fn validate_folder_path(raw: &str) -> Result<String, CoreError> {
+    let clean = raw.trim().to_string();
+    if clean.is_empty() || clean.len() > 512 {
+        return Err(CoreError::validation(
+            "folder_path must be between 1 and 512 characters",
+            Some("folder_path"),
+        ));
+    }
+    if clean.contains('\0') {
+        return Err(CoreError::validation(
+            "folder_path must not contain NUL bytes",
+            Some("folder_path"),
+        ));
+    }
+    if clean.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(CoreError::validation(
+            "folder_path must not contain '..' traversal segments",
+            Some("folder_path"),
+        ));
+    }
+    Ok(clean)
+}
+
+fn validate_relative_file_path(raw: &str) -> Result<String, CoreError> {
+    let clean = raw.trim().to_string();
+    if clean.is_empty() || clean.len() > 512 {
+        return Err(CoreError::validation(
+            "relative_path must be between 1 and 512 characters",
+            Some("relative_path"),
+        ));
+    }
+    if clean.contains('\0') || clean.starts_with('/') || clean.starts_with('\\') {
+        return Err(CoreError::validation(
+            "relative_path must be a safe relative path",
+            Some("relative_path"),
+        ));
+    }
+    if clean.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(CoreError::validation(
+            "relative_path must not contain '..' traversal segments",
+            Some("relative_path"),
+        ));
+    }
+    Ok(clean)
+}
+
+fn clean_opt_len(raw: Option<String>, max_len: usize) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(max_len).collect())
+}
+
+fn dedup_tag_ids(raw: Vec<TagId>) -> Vec<TagId> {
+    raw.into_iter()
+        .map(TagId::as_i64)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(TagId::new)
+        .collect()
+}
+
+async fn verify_tags_exist(tx: &DatabaseTransaction, tag_ids: &[TagId]) -> Result<(), CoreError> {
+    if tag_ids.is_empty() {
+        return Ok(());
+    }
+    let raw: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
+    let found = tags::Entity::find()
+        .filter(tags::Column::Id.is_in(raw.clone()))
+        .all(tx)
+        .await?
+        .len();
+    if found != raw.len() {
+        return Err(CoreError::validation(
+            "One or more referenced tag IDs do not exist",
+            Some("tag_ids"),
+        ));
+    }
+    Ok(())
+}
+
+async fn load_target_tags(conn: &DatabaseConnection, target_id: i64) -> Result<Vec<TagId>, CoreError> {
+    let rows = version_target_tags::Entity::find()
+        .filter(version_target_tags::Column::VersionTargetId.eq(target_id))
+        .all(conn)
+        .await?;
+    let mut ids: Vec<TagId> = rows.into_iter().map(|r| TagId::new(r.tag_id)).collect();
+    ids.sort_by_key(|t| t.as_i64());
+    Ok(ids)
+}
+
+async fn load_targets_tags_map(
+    conn: &DatabaseConnection,
+    targets: &[version_targets::Model],
+) -> Result<HashMap<i64, Vec<TagId>>, CoreError> {
+    if targets.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+    let rows = version_target_tags::Entity::find()
+        .filter(version_target_tags::Column::VersionTargetId.is_in(ids))
+        .all(conn)
+        .await?;
+    let mut map: HashMap<i64, Vec<TagId>> = HashMap::new();
+    for r in rows {
+        map.entry(r.version_target_id)
+            .or_default()
+            .push(TagId::new(r.tag_id));
+    }
+    for v in map.values_mut() {
+        v.sort_by_key(|t| t.as_i64());
+    }
+    Ok(map)
+}
+
+async fn load_target_files(
+    conn: &DatabaseConnection,
+    target_id: i64,
+) -> Result<Vec<MediaFileView>, CoreError> {
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.eq(target_id))
+        .order_by_asc(media_files::Column::RelativePath)
+        .all(conn)
+        .await?;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+    let joins = media_file_episodes::Entity::find()
+        .filter(media_file_episodes::Column::MediaFileId.is_in(file_ids))
+        .all(conn)
+        .await?;
+    let mut ep_map: HashMap<i64, Vec<EpisodeId>> = HashMap::new();
+    for j in joins {
+        ep_map
+            .entry(j.media_file_id)
+            .or_default()
+            .push(EpisodeId::new(j.episode_id));
+    }
+    for v in ep_map.values_mut() {
+        v.sort_by_key(|e| e.as_i64());
+    }
+    Ok(files
+        .into_iter()
+        .map(|f| {
+            let eps = ep_map.remove(&f.id).unwrap_or_default();
+            model_to_media_file_view(f, eps)
+        })
+        .collect())
+}
+
+async fn load_target_episodes(
+    conn: &DatabaseConnection,
+    target_id: i64,
+) -> Result<Vec<TargetEpisodeView>, CoreError> {
+    let vtes = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(target_id))
+        .all(conn)
+        .await?;
+    if vtes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ep_ids: Vec<i64> = vtes.iter().map(|v| v.episode_id).collect();
+    let ep_rows = episodes::Entity::find()
+        .filter(episodes::Column::Id.is_in(ep_ids))
+        .all(conn)
+        .await?;
+    let ep_map: HashMap<i64, (i32, i32)> = ep_rows
+        .into_iter()
+        .map(|e| (e.id, (e.season_number, e.episode_number)))
+        .collect();
+    let mut out: Vec<TargetEpisodeView> = vtes
+        .into_iter()
+        .filter_map(|v| {
+            ep_map.get(&v.episode_id).map(|&(s, e)| TargetEpisodeView {
+                episode_id: EpisodeId::new(v.episode_id),
+                season_number: s,
+                episode_number: e,
+                monitored: v.monitored,
+                has_file: v.has_file,
+                cutoff_met: v.cutoff_met,
+            })
+        })
+        .collect();
+    out.sort_by_key(|v| (v.season_number, v.episode_number));
+    Ok(out)
+}
+
+fn model_to_target_summary(row: version_targets::Model, tag_ids: Vec<TagId>) -> VersionTargetSummary {
+    VersionTargetSummary {
+        id: VersionTargetId::new(row.id),
+        media_item_id: MediaItemId::new(row.media_item_id),
+        library_id: LibraryId::new(row.library_id),
+        root_folder_id: RootFolderId::new(row.root_folder_id),
+        label: row.label,
+        folder_path: row.folder_path,
+        quality_profile_id: row.quality_profile_id.map(QualityProfileId::new),
+        monitored: row.monitored,
+        monitor_preset: row
+            .monitor_preset
+            .parse::<MonitorPreset>()
+            .unwrap_or(MonitorPreset::All),
+        edition: row.edition,
+        minimum_availability: row
+            .minimum_availability
+            .parse::<MinimumAvailability>()
+            .unwrap_or(MinimumAvailability::Released),
+        use_season_folders: row.use_season_folders,
+        source_kind: row.source_kind.parse::<SourceKind>().unwrap_or(SourceKind::Manual),
+        file_count: row.file_count,
+        total_size_bytes: row.total_size_bytes,
+        monitored_episode_count: row.monitored_episode_count,
+        available_episode_count: row.available_episode_count,
+        missing_monitored_count: row.missing_monitored_count,
+        best_resolution: row.best_resolution,
+        best_hdr: row.best_hdr,
+        cutoff_met: row.cutoff_met,
+        tag_ids,
+        created_at: row.created_at.with_timezone(&Utc),
+        updated_at: row.updated_at.with_timezone(&Utc),
+    }
+}
+
+fn model_to_media_file_view(f: media_files::Model, episode_ids: Vec<EpisodeId>) -> MediaFileView {
+    MediaFileView {
+        id: MediaFileId::new(f.id),
+        version_target_id: VersionTargetId::new(f.version_target_id),
+        relative_path: f.relative_path,
+        size_bytes: f.size_bytes,
+        part_number: f.part_number,
+        resolution: f.resolution,
+        video_codec: f.video_codec,
+        hdr_format: f.hdr_format,
+        audio_codec: f.audio_codec,
+        audio_channels: f.audio_channels,
+        audio_languages: f.audio_languages,
+        subtitle_languages: f.subtitle_languages,
+        release_group: f.release_group,
+        quality_source: f.quality_source,
+        quality_tier: f.quality_tier,
+        custom_format_score: f.custom_format_score,
+        edition: f.edition,
+        original_filename: f.original_filename,
+        media_info_json: f.media_info_json,
+        episode_ids,
+        discovered_at: f.discovered_at.with_timezone(&Utc),
+    }
+}
+
+fn model_to_exclusion_view(m: import_exclusions::Model) -> ImportExclusionView {
+    ImportExclusionView {
+        id: ImportExclusionId::new(m.id),
+        media_type: m.media_type.parse::<MediaType>().unwrap_or(MediaType::Movie),
+        tmdb_id: m.tmdb_id,
+        title: m.title,
+        year: m.year,
+        created_at: m.created_at.with_timezone(&Utc),
+    }
+}

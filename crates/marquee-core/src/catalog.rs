@@ -1694,13 +1694,17 @@ async fn sync_genres(
         return Ok(());
     }
     for name in genre_names {
-        genres::Entity::insert(genres::ActiveModel {
+        match genres::Entity::insert(genres::ActiveModel {
             name: Set(name.clone()),
             ..Default::default()
         })
         .on_conflict(OnConflict::column(genres::Column::Name).do_nothing().to_owned())
         .exec(tx)
-        .await?;
+        .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let genre_rows = genres::Entity::find()
         .filter(genres::Column::Name.is_in(genre_names.to_vec()))
