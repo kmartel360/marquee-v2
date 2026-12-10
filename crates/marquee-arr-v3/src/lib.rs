@@ -446,6 +446,8 @@ fn core_v3_routes() -> Router<Arc<AppRuntime>> {
         )
         .route("/command/{id}", get(activity::get_command))
         .route("/queue", get(activity::list_queue))
+        .route("/queue/{id}", axum::routing::delete(activity::delete_queue_item))
+        .route("/queue/bulk", axum::routing::delete(activity::delete_queue_bulk))
         .route("/queue/details", get(activity::queue_details))
         .route("/queue/status", get(activity::queue_status))
         .route("/calendar", get(activity::list_calendar))

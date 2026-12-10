@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -12,11 +13,51 @@ use serde_json::{Value, json};
 use marquee_core::{
     ActivityHistoryFilter, AppRuntime, EnqueueJobRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
     JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_RSS_SYNC, JobView, PageRequest, WantedFilter,
+    JOB_RSS_SYNC, JobView, LibraryBrowseQuery, PageRequest, WantedFilter,
 };
-use marquee_domain::{JobId, JobState, MediaType, QueueClass};
+use marquee_domain::{JobId, JobState, LibraryId, MediaType, QueueClass};
 
 use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+
+fn scope_tag(scope: ArrScope) -> String {
+    match scope {
+        ArrScope::Unified => "unified".to_string(),
+        ArrScope::Radarr => "radarr".to_string(),
+        ArrScope::Sonarr => "sonarr".to_string(),
+        ArrScope::Library(id) => format!("library:{}", id.as_i64()),
+    }
+}
+
+fn scope_media_types(scope: ArrScope) -> Option<Vec<MediaType>> {
+    match scope {
+        ArrScope::Radarr => Some(vec![MediaType::Movie]),
+        ArrScope::Sonarr => Some(vec![MediaType::Series, MediaType::Anime]),
+        ArrScope::Unified | ArrScope::Library(_) => None,
+    }
+}
+
+fn job_visible_in_scope(job: &JobView, scope: ArrScope) -> bool {
+    match scope {
+        ArrScope::Unified => true,
+        ArrScope::Library(lib_id) => {
+            job.payload.get("library_id").and_then(Value::as_i64) == Some(lib_id.as_i64())
+                || job.payload.get("arr_scope").and_then(Value::as_str)
+                    == Some(scope_tag(scope).as_str())
+        }
+        ArrScope::Radarr => {
+            if let Some(tag) = job.payload.get("arr_scope").and_then(Value::as_str) {
+                return tag == "radarr";
+            }
+            false
+        }
+        ArrScope::Sonarr => {
+            if let Some(tag) = job.payload.get("arr_scope").and_then(Value::as_str) {
+                return tag == "sonarr";
+            }
+            false
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Persistent Commands (`/command`, `/command/{id}`) backed by `JobEngine`
@@ -86,8 +127,9 @@ pub async fn run_command(
     let mut payload = body.clone();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("arr_command".to_string(), json!(name));
+        obj.insert("arr_scope".to_string(), json!(scope_tag(scope)));
         if let Some(lib_id) = scope.library_id() {
-            obj.insert("library_id".to_string(), json!(lib_id));
+            obj.insert("library_id".to_string(), json!(lib_id.as_i64()));
         }
     }
 
@@ -110,6 +152,7 @@ pub async fn run_command(
 
 pub async fn list_commands(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
@@ -124,22 +167,31 @@ pub async fn list_commands(
             None,
         )
         .await?;
-    let out: Vec<Value> = page.items.iter().map(job_to_arr_command).collect();
+    let out: Vec<Value> = page
+        .items
+        .iter()
+        .filter(|j| job_visible_in_scope(j, scope))
+        .map(job_to_arr_command)
+        .collect();
     Ok(Json(Value::Array(out)))
 }
 
 pub async fn get_command(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let job = runtime.jobs.get(JobId::new(id)).await?;
+    if !job_visible_in_scope(&job, scope) {
+        return Err(ArrError::not_found(format!("Command {id} not found")));
+    }
     Ok(Json(job_to_arr_command(&job)))
 }
 
 // ---------------------------------------------------------------------------
-// Queue (`/queue`, `/queue/details`, `/queue/status`)
+// Queue (`/queue`, `/queue/{id}`, `/queue/bulk`, `/queue/details`, `/queue/status`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -151,14 +203,84 @@ pub struct ArrPageQuery {
     pub sort_direction: Option<String>,
 }
 
-fn queue_entry_to_arr(entry: &marquee_core::QueueEntryView) -> Value {
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrQueueDeleteQuery {
+    #[serde(default = "default_true")]
+    pub remove_from_client: bool,
+    #[serde(default)]
+    pub blocklist: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrQueueBulkDeleteBody {
+    #[serde(default)]
+    pub ids: Vec<i64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn load_target_scope_map(
+    runtime: &AppRuntime,
+) -> Result<HashMap<i64, (LibraryId, MediaType)>, ArrError> {
+    let browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            page: Some(1),
+            page_size: Some(10_000),
+            ..Default::default()
+        })
+        .await?;
+    Ok(browse
+        .items
+        .into_iter()
+        .map(|c| (c.version_target_id.as_i64(), (c.library_id, c.media_type)))
+        .collect())
+}
+
+fn filter_queue_for_scope<'a>(
+    entries: &'a [marquee_core::QueueEntryView],
+    target_map: &HashMap<i64, (LibraryId, MediaType)>,
+    scope: ArrScope,
+) -> Vec<(&'a marquee_core::QueueEntryView, Option<MediaType>)> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let target_info = entry
+            .tracked_download
+            .as_ref()
+            .and_then(|t| t.version_target_id)
+            .and_then(|tid| target_map.get(&tid.as_i64()).copied());
+        match (scope, target_info) {
+            (ArrScope::Unified, info) => out.push((entry, info.map(|(_, mt)| mt))),
+            (_, Some((lib_id, mt))) if scope.allows_library(lib_id, mt) => {
+                out.push((entry, Some(mt)));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn queue_entry_to_arr(
+    entry: &marquee_core::QueueEntryView,
+    media_type: Option<MediaType>,
+) -> Value {
     let td = entry.tracked_download.as_ref();
     let total = entry.item.size_bytes;
     let remaining = entry.item.remaining_bytes;
+    let target_id = td.and_then(|t| t.version_target_id).map(|v| v.as_i64());
+    let (movie_id, series_id) = match media_type {
+        Some(MediaType::Movie) => (target_id, None),
+        Some(MediaType::Series | MediaType::Anime) => (None, target_id),
+        None => (None, None),
+    };
     json!({
         "id": td.map(|t| t.id.as_i64()).unwrap_or(0),
-        "movieId": td.and_then(|t| t.version_target_id).map(|v| v.as_i64()),
-        "seriesId": td.and_then(|t| t.version_target_id).map(|v| v.as_i64()),
+        "movieId": movie_id,
+        "seriesId": series_id,
         "title": entry.item.title,
         "size": total,
         "sizeleft": remaining,
@@ -176,20 +298,23 @@ fn queue_entry_to_arr(entry: &marquee_core::QueueEntryView) -> Value {
 
 pub async fn list_queue(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Query(q): Query<ArrPageQuery>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.view")?;
     let all = runtime.acquisition.list_queue().await?;
-    let total = all.len() as u64;
+    let target_map = load_target_scope_map(&runtime).await?;
+    let scoped = filter_queue_for_scope(&all, &target_map, scope);
+    let total = scoped.len() as u64;
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(20).clamp(1, 200);
-    let offset = ((page - 1) * page_size) as usize;
-    let records: Vec<Value> = all
-        .iter()
+    let offset = usize::try_from((page - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
+    let records: Vec<Value> = scoped
+        .into_iter()
         .skip(offset)
         .take(page_size as usize)
-        .map(queue_entry_to_arr)
+        .map(|(entry, mt)| queue_entry_to_arr(entry, mt))
         .collect();
     Ok(Json(json!({
         "page": page,
@@ -201,27 +326,106 @@ pub async fn list_queue(
     })))
 }
 
+pub async fn delete_queue_item(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+    Query(q): Query<ArrQueueDeleteQuery>,
+) -> Result<StatusCode, ArrError> {
+    principal.require_permission("queue.manage")?;
+    let all = runtime.acquisition.list_queue().await?;
+    let target_map = load_target_scope_map(&runtime).await?;
+    let scoped = filter_queue_for_scope(&all, &target_map, scope);
+    let (entry, _) = scoped
+        .into_iter()
+        .find(|(e, _)| {
+            e.tracked_download
+                .as_ref()
+                .is_some_and(|td| td.id.as_i64() == id)
+        })
+        .ok_or_else(|| ArrError::not_found(format!("Queue item {id} not found")))?;
+    let td = entry
+        .tracked_download
+        .as_ref()
+        .ok_or_else(|| ArrError::not_found(format!("Queue item {id} not found")))?;
+    runtime
+        .acquisition
+        .remove_queue_item(
+            td.client_id,
+            &entry.item.external_id,
+            q.remove_from_client,
+            q.blocklist,
+        )
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn delete_queue_bulk(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Query(q): Query<ArrQueueDeleteQuery>,
+    Json(body): Json<ArrQueueBulkDeleteBody>,
+) -> Result<StatusCode, ArrError> {
+    principal.require_permission("queue.manage")?;
+    if body.ids.len() > 200 {
+        return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
+    }
+    let all = runtime.acquisition.list_queue().await?;
+    let target_map = load_target_scope_map(&runtime).await?;
+    let scoped = filter_queue_for_scope(&all, &target_map, scope);
+    for id in body.ids {
+        if let Some((entry, _)) = scoped.iter().find(|(e, _)| {
+            e.tracked_download
+                .as_ref()
+                .is_some_and(|td| td.id.as_i64() == id)
+        }) && let Some(td) = entry.tracked_download.as_ref()
+        {
+            runtime
+                .acquisition
+                .remove_queue_item(
+                    td.client_id,
+                    &entry.item.external_id,
+                    q.remove_from_client,
+                    q.blocklist,
+                )
+                .await?;
+        }
+    }
+    Ok(StatusCode::OK)
+}
+
 pub async fn queue_details(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.view")?;
     let all = runtime.acquisition.list_queue().await?;
+    let target_map = load_target_scope_map(&runtime).await?;
+    let scoped = filter_queue_for_scope(&all, &target_map, scope);
     Ok(Json(Value::Array(
-        all.iter().map(queue_entry_to_arr).collect(),
+        scoped
+            .into_iter()
+            .map(|(entry, mt)| queue_entry_to_arr(entry, mt))
+            .collect(),
     )))
 }
 
 pub async fn queue_status(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.view")?;
     let all = runtime.acquisition.list_queue().await?;
-    let total = all.len();
-    let errors = all
+    let target_map = load_target_scope_map(&runtime).await?;
+    let scoped = filter_queue_for_scope(&all, &target_map, scope);
+    let total = scoped.len();
+    let errors = scoped
         .iter()
-        .filter(|e| {
+        .filter(|(e, _)| {
             e.tracked_download
                 .as_ref()
                 .is_some_and(|t| t.state.as_str().contains("fail"))
@@ -309,6 +513,7 @@ pub async fn list_calendar(
 
 pub async fn list_history(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Query(q): Query<ArrPageQuery>,
 ) -> Result<Json<Value>, ArrError> {
@@ -316,7 +521,11 @@ pub async fn list_history(
     let page = runtime
         .acquisition
         .list_activity_history(
-            ActivityHistoryFilter::default(),
+            ActivityHistoryFilter {
+                library_id: scope.library_id(),
+                media_types: scope_media_types(scope),
+                ..Default::default()
+            },
             PageRequest {
                 page: q.page,
                 page_size: q.page_size,
@@ -327,10 +536,11 @@ pub async fn list_history(
         .items
         .into_iter()
         .map(|h| {
+            let is_movie = matches!(scope, ArrScope::Radarr) || h.episode_id.is_none();
             json!({
                 "id": h.id.as_i64(),
-                "movieId": h.version_target_id.map(|v| v.as_i64()),
-                "seriesId": h.version_target_id.map(|v| v.as_i64()),
+                "movieId": if is_movie { h.version_target_id.map(|v| v.as_i64()) } else { None },
+                "seriesId": if !is_movie { h.version_target_id.map(|v| v.as_i64()) } else { None },
                 "episodeId": h.episode_id.map(|e| e.as_i64()),
                 "sourceTitle": h.source_title,
                 "quality": { "quality": { "name": h.quality.unwrap_or_else(|| "Unknown".to_string()) } },
@@ -355,22 +565,15 @@ pub async fn list_history(
 // Wanted (`/wanted/missing`, `/wanted/cutoff`)
 // ---------------------------------------------------------------------------
 
-fn wanted_media_type_for_scope(scope: ArrScope) -> Option<MediaType> {
-    match scope {
-        ArrScope::Radarr => Some(MediaType::Movie),
-        ArrScope::Sonarr => Some(MediaType::Series),
-        ArrScope::Unified | ArrScope::Library(_) => None,
-    }
-}
-
-fn wanted_item_to_arr(w: marquee_core::WantedItemView) -> Value {
+fn wanted_item_to_arr(w: marquee_core::WantedItemView, is_missing: bool) -> Value {
+    let has_file = !is_missing;
     if w.media_type == MediaType::Movie {
         json!({
             "id": w.version_target_id.as_i64(),
             "title": w.title,
             "year": w.year.unwrap_or(0),
             "monitored": true,
-            "hasFile": w.best_resolution.is_some(),
+            "hasFile": has_file,
         })
     } else {
         json!({
@@ -381,7 +584,7 @@ fn wanted_item_to_arr(w: marquee_core::WantedItemView) -> Value {
             "title": w.episode_title.unwrap_or_else(|| w.title.clone()),
             "airDate": w.air_date,
             "monitored": true,
-            "hasFile": !w.cutoff_met && w.best_resolution.is_some(),
+            "hasFile": has_file,
         })
     }
 }
@@ -397,13 +600,18 @@ pub async fn list_wanted_missing(
         .read_models
         .wanted_missing(WantedFilter {
             library_id: scope.library_id(),
-            media_type: wanted_media_type_for_scope(scope),
+            media_type: None,
+            media_types: scope_media_types(scope),
             include_unreleased: false,
             page: q.page,
             page_size: q.page_size,
         })
         .await?;
-    let records: Vec<Value> = res.items.into_iter().map(wanted_item_to_arr).collect();
+    let records: Vec<Value> = res
+        .items
+        .into_iter()
+        .map(|w| wanted_item_to_arr(w, true))
+        .collect();
     Ok(Json(json!({
         "page": res.page,
         "pageSize": res.page_size,
@@ -425,13 +633,18 @@ pub async fn list_wanted_cutoff(
         .read_models
         .wanted_cutoff(WantedFilter {
             library_id: scope.library_id(),
-            media_type: wanted_media_type_for_scope(scope),
+            media_type: None,
+            media_types: scope_media_types(scope),
             include_unreleased: false,
             page: q.page,
             page_size: q.page_size,
         })
         .await?;
-    let records: Vec<Value> = res.items.into_iter().map(wanted_item_to_arr).collect();
+    let records: Vec<Value> = res
+        .items
+        .into_iter()
+        .map(|w| wanted_item_to_arr(w, false))
+        .collect();
     Ok(Json(json!({
         "page": res.page,
         "pageSize": res.page_size,

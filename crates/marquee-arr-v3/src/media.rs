@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
@@ -11,14 +11,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, LibraryView, MediaFileView, MediaItemDetail, PageRequest,
-    TargetListFilter, UpdateVersionTargetInput, UpsertMovieInput, UpsertSeriesInput,
-    VersionTargetDetail,
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_MISSING_UPGRADE_SWEEP,
+    LibraryView, MediaFileView, MediaItemDetail, PageRequest, TargetListFilter,
+    UpdateVersionTargetInput, UpsertMovieInput, UpsertSeriesInput, VersionTargetDetail,
 };
 use marquee_domain::{
     EpisodeId, EpisodeOrdering, ExternalIdProvider, LibraryId, MediaFileId, MediaType,
-    MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, SeriesType, SourceKind,
-    TagId, VersionTargetId,
+    MinimumAvailability, MonitorPreset, QualityProfileId, QueueClass, RootFolderId, SeriesType,
+    SourceKind, TagId, VersionTargetId,
 };
 
 use crate::quality::canonical_quality_id;
@@ -419,6 +419,63 @@ pub async fn list_movies(
     Ok(Json(Value::Array(out)))
 }
 
+fn parse_csv_i64_set(raw: Option<&str>) -> Option<HashSet<i64>> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let set: HashSet<i64> = s
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i64>().ok())
+        .collect();
+    (!set.is_empty()).then_some(set)
+}
+
+async fn load_scoped_target_and_item(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    target_id: VersionTargetId,
+    expect_movie: bool,
+    label: &str,
+) -> Result<(VersionTargetDetail, MediaItemDetail), ArrError> {
+    let detail = runtime.targets.get_target(target_id).await?;
+    let item = runtime.catalog.get_item(detail.summary.media_item_id).await?;
+    let type_matches = if expect_movie {
+        item.media_type == MediaType::Movie
+    } else {
+        matches!(item.media_type, MediaType::Series | MediaType::Anime)
+    };
+    if !type_matches || !scope.allows_library(detail.summary.library_id, item.media_type) {
+        return Err(ArrError::not_found(format!(
+            "{label} {} not found",
+            target_id.as_i64()
+        )));
+    }
+    Ok((detail, item))
+}
+
+fn delete_target_files_on_disk(detail: &VersionTargetDetail, rf_map: &HashMap<i64, String>) {
+    let Some(root) = rf_map.get(&detail.summary.root_folder_id.as_i64()) else {
+        return;
+    };
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return;
+    };
+    let folder_abs = join_abs_path(root, &detail.summary.folder_path);
+    for f in &detail.files {
+        let full = join_abs_path(&folder_abs, &f.relative_path);
+        let candidate = FsPath::new(&full);
+        if let Ok(meta) = std::fs::symlink_metadata(candidate)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+            && let Ok(canon_file) = std::fs::canonicalize(candidate)
+            && canon_file.starts_with(&canon_root)
+        {
+            let _ = std::fs::remove_file(&canon_file);
+        }
+    }
+}
+
 pub async fn get_movie(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
@@ -426,20 +483,9 @@ pub async fn get_movie(
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let detail = runtime
-        .targets
-        .get_target(VersionTargetId::new(id))
-        .await?;
-    if !scope.allows_library_id(detail.summary.library_id) {
-        return Err(ArrError::not_found(format!("Movie {id} not found")));
-    }
-    let item = runtime
-        .catalog
-        .get_item(detail.summary.media_item_id)
-        .await?;
-    if item.media_type != MediaType::Movie {
-        return Err(ArrError::not_found(format!("Movie {id} not found")));
-    }
+    let (detail, item) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     Ok(Json(movie_to_arr_json(&detail, &item, &rf_map)))
@@ -459,7 +505,7 @@ pub async fn add_movie(
     let tmdb_id = body
         .get("tmdbId")
         .and_then(Value::as_i64)
-        .map(|v| v as i32);
+        .and_then(|v| i32::try_from(v).ok());
     let imdb_id = body
         .get("imdbId")
         .and_then(Value::as_str)
@@ -477,7 +523,7 @@ pub async fn add_movie(
         .get("year")
         .and_then(Value::as_i64)
         .filter(|y| *y > 0)
-        .map(|y| y as i32);
+        .and_then(|y| i32::try_from(y).ok());
 
     let mut external_ids = Vec::new();
     if let Some(tid) = tmdb_id.filter(|t| *t > 0) {
@@ -506,7 +552,7 @@ pub async fn add_movie(
                 .get("runtime")
                 .and_then(Value::as_i64)
                 .filter(|r| *r > 0)
-                .map(|r| r as i32),
+                .and_then(|r| i32::try_from(r).ok()),
             content_rating: None,
             original_language: None,
             collection_id: None,
@@ -586,6 +632,31 @@ pub async fn add_movie(
         })
         .await?;
 
+    if body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForMovie"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let _ = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_MISSING_UPGRADE_SWEEP.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("arr_search:target:{}", detail.summary.id.as_i64())),
+                priority: 5,
+                payload: json!({
+                    "arr_command": "MoviesSearch",
+                    "arr_scope": "radarr",
+                    "library_id": lib_id.as_i64(),
+                    "target_id": detail.summary.id.as_i64(),
+                }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
+
     let mut rf_map = HashMap::new();
     rf_map.insert(rf_id.as_i64(), root_path);
     Ok((
@@ -625,13 +696,9 @@ async fn update_movie_inner(
     body: Value,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
-    let existing = runtime
-        .targets
-        .get_target(VersionTargetId::new(id))
-        .await?;
-    if !scope.allows_library_id(existing.summary.library_id) {
-        return Err(ArrError::not_found(format!("Movie {id} not found")));
-    }
+    let (_existing, _existing_item) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            .await?;
 
     let qp = body
         .get("qualityProfileId")
@@ -680,6 +747,8 @@ async fn update_movie_inner(
 #[serde(rename_all = "camelCase")]
 pub struct DeleteMediaQuery {
     #[serde(default)]
+    pub delete_files: bool,
+    #[serde(default)]
     pub add_import_exclusion: bool,
     #[serde(default)]
     pub add_import_list_exclusion: bool,
@@ -693,12 +762,13 @@ pub async fn delete_movie(
     Query(q): Query<DeleteMediaQuery>,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("library.delete")?;
-    let existing = runtime
-        .targets
-        .get_target(VersionTargetId::new(id))
-        .await?;
-    if !scope.allows_library_id(existing.summary.library_id) {
-        return Err(ArrError::not_found(format!("Movie {id} not found")));
+    let (existing, _) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            .await?;
+    if q.delete_files {
+        let libs = runtime.libraries.list().await?;
+        let rf_map = root_folder_path_map(&libs);
+        delete_target_files_on_disk(&existing, &rf_map);
     }
     let add_excl = q.add_import_exclusion || q.add_import_list_exclusion;
     runtime
@@ -806,6 +876,7 @@ pub async fn lookup_movie_by_imdb(
 #[serde(rename_all = "camelCase")]
 pub struct MovieFileListQuery {
     pub movie_id: Option<i64>,
+    pub movie_file_ids: Option<String>,
 }
 
 pub async fn list_movie_files(
@@ -815,35 +886,63 @@ pub async fn list_movie_files(
     Query(q): Query<MovieFileListQuery>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
+    if !scope.allows_media_type(MediaType::Movie) {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let file_id_filter = parse_csv_i64_set(q.movie_file_ids.as_deref());
 
     let mut out = Vec::new();
     if let Some(mid) = q.movie_id {
-        let detail = runtime
-            .targets
-            .get_target(VersionTargetId::new(mid))
-            .await?;
-        if scope.allows_library_id(detail.summary.library_id) {
-            let root = rf_map
-                .get(&detail.summary.root_folder_id.as_i64())
-                .cloned()
-                .unwrap_or_default();
-            let folder_abs = join_abs_path(&root, &detail.summary.folder_path);
-            for f in &detail.files {
-                out.push(movie_file_to_arr_json(f, detail.summary.id.as_i64(), &folder_abs));
+        let (detail, _) =
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(mid), true, "Movie")
+                .await?;
+        let root = rf_map
+            .get(&detail.summary.root_folder_id.as_i64())
+            .cloned()
+            .unwrap_or_default();
+        let folder_abs = join_abs_path(&root, &detail.summary.folder_path);
+        for f in &detail.files {
+            if let Some(ref allow) = file_id_filter
+                && !allow.contains(&f.id.as_i64())
+            {
+                continue;
             }
+            out.push(movie_file_to_arr_json(
+                f,
+                detail.summary.id.as_i64(),
+                &folder_abs,
+            ));
         }
     } else {
-        for s in list_scoped_targets(&runtime, scope).await? {
-            let detail = runtime.targets.get_target(s.id).await?;
+        let movie_lib_ids: HashSet<i64> = libs
+            .iter()
+            .filter(|l| l.media_type == MediaType::Movie && scope.allows_library(l.id, l.media_type))
+            .map(|l| l.id.as_i64())
+            .collect();
+        let summaries: Vec<_> = list_scoped_targets(&runtime, scope)
+            .await?
+            .into_iter()
+            .filter(|s| movie_lib_ids.contains(&s.library_id.as_i64()))
+            .collect();
+        let tids: Vec<VersionTargetId> = summaries.iter().map(|s| s.id).collect();
+        let files_map = runtime.targets.list_media_files_for_targets(&tids).await?;
+        for s in summaries {
             let root = rf_map
-                .get(&detail.summary.root_folder_id.as_i64())
+                .get(&s.root_folder_id.as_i64())
                 .cloned()
                 .unwrap_or_default();
-            let folder_abs = join_abs_path(&root, &detail.summary.folder_path);
-            for f in &detail.files {
-                out.push(movie_file_to_arr_json(f, detail.summary.id.as_i64(), &folder_abs));
+            let folder_abs = join_abs_path(&root, &s.folder_path);
+            if let Some(files) = files_map.get(&s.id) {
+                for f in files {
+                    if let Some(ref allow) = file_id_filter
+                        && !allow.contains(&f.id.as_i64())
+                    {
+                        continue;
+                    }
+                    out.push(movie_file_to_arr_json(f, s.id.as_i64(), &folder_abs));
+                }
             }
         }
     }
@@ -861,10 +960,14 @@ pub async fn get_movie_file(
         .targets
         .get_media_file(MediaFileId::new(id))
         .await?;
-    let target = runtime.targets.get_target(file.version_target_id).await?;
-    if !scope.allows_library_id(target.summary.library_id) {
-        return Err(ArrError::not_found(format!("Movie file {id} not found")));
-    }
+    let (target, _) = load_scoped_target_and_item(
+        &runtime,
+        scope,
+        file.version_target_id,
+        true,
+        "Movie file",
+    )
+    .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     let root = rf_map
@@ -890,10 +993,14 @@ pub async fn delete_movie_file(
         .targets
         .get_media_file(MediaFileId::new(id))
         .await?;
-    let target = runtime.targets.get_target(file.version_target_id).await?;
-    if !scope.allows_library_id(target.summary.library_id) {
-        return Err(ArrError::not_found(format!("Movie file {id} not found")));
-    }
+    let _ = load_scoped_target_and_item(
+        &runtime,
+        scope,
+        file.version_target_id,
+        true,
+        "Movie file",
+    )
+    .await?;
     runtime
         .targets
         .remove_media_file(MediaFileId::new(id))
@@ -949,20 +1056,9 @@ pub async fn get_series(
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let detail = runtime
-        .targets
-        .get_target(VersionTargetId::new(id))
-        .await?;
-    if !scope.allows_library_id(detail.summary.library_id) {
-        return Err(ArrError::not_found(format!("Series {id} not found")));
-    }
-    let item = runtime
-        .catalog
-        .get_item(detail.summary.media_item_id)
-        .await?;
-    if !matches!(item.media_type, MediaType::Series | MediaType::Anime) {
-        return Err(ArrError::not_found(format!("Series {id} not found")));
-    }
+    let (detail, item) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+            .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     Ok(Json(series_to_arr_json(&detail, &item, &rf_map)))
@@ -992,7 +1088,7 @@ pub async fn add_series(
         .get("year")
         .and_then(Value::as_i64)
         .filter(|y| *y > 0)
-        .map(|y| y as i32);
+        .and_then(|y| i32::try_from(y).ok());
 
     let series_type = match body
         .get("seriesType")
@@ -1055,7 +1151,7 @@ pub async fn add_series(
                 .get("runtime")
                 .and_then(Value::as_i64)
                 .filter(|r| *r > 0)
-                .map(|r| r as i32),
+                .and_then(|r| i32::try_from(r).ok()),
             content_rating: None,
             original_language: None,
             series_type,
@@ -1109,7 +1205,25 @@ pub async fn add_series(
         })
         .unwrap_or_default();
 
-    let detail = runtime
+    let monitor_preset = match body
+        .get("addOptions")
+        .and_then(|o| o.get("monitor"))
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "future" => MonitorPreset::Future,
+        "missing" => MonitorPreset::Missing,
+        "existing" => MonitorPreset::Existing,
+        "firstseason" | "first_season" => MonitorPreset::FirstSeason,
+        "latestseason" | "latest_season" => MonitorPreset::LatestSeason,
+        "pilot" => MonitorPreset::Pilot,
+        "none" => MonitorPreset::None,
+        _ => MonitorPreset::All,
+    };
+
+    let mut detail = runtime
         .targets
         .create_target(CreateVersionTargetInput {
             media_item_id: item.id,
@@ -1119,7 +1233,7 @@ pub async fn add_series(
             folder_path: folder_name,
             quality_profile_id,
             monitored,
-            monitor_preset: MonitorPreset::All,
+            monitor_preset,
             edition: None,
             minimum_availability: MinimumAvailability::Released,
             use_season_folders,
@@ -1128,6 +1242,49 @@ pub async fn add_series(
             inherit_library_defaults: quality_profile_id.is_none(),
         })
         .await?;
+
+    if let Some(seasons_arr) = body.get("seasons").and_then(Value::as_array) {
+        for s_val in seasons_arr {
+            if let (Some(sn), Some(s_mon)) = (
+                s_val
+                    .get("seasonNumber")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+                s_val.get("monitored").and_then(Value::as_bool),
+            ) && let Ok(updated) = runtime
+                .targets
+                .set_season_monitoring(detail.summary.id, sn, s_mon)
+                .await
+            {
+                detail = updated;
+            }
+        }
+    }
+
+    if body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForMissingEpisodes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let _ = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_MISSING_UPGRADE_SWEEP.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("arr_search:target:{}", detail.summary.id.as_i64())),
+                priority: 5,
+                payload: json!({
+                    "arr_command": "SeriesSearch",
+                    "arr_scope": "sonarr",
+                    "library_id": lib_id.as_i64(),
+                    "target_id": detail.summary.id.as_i64(),
+                }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
 
     let mut rf_map = HashMap::new();
     rf_map.insert(rf_id.as_i64(), root_path);
@@ -1168,13 +1325,9 @@ async fn update_series_inner(
     body: Value,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
-    let existing = runtime
-        .targets
-        .get_target(VersionTargetId::new(id))
-        .await?;
-    if !scope.allows_library_id(existing.summary.library_id) {
-        return Err(ArrError::not_found(format!("Series {id} not found")));
-    }
+    let (_existing, _existing_item) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+            .await?;
 
     let qp = body
         .get("qualityProfileId")
@@ -1220,12 +1373,13 @@ pub async fn delete_series(
     Query(q): Query<DeleteMediaQuery>,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("library.delete")?;
-    let existing = runtime
-        .targets
-        .get_target(VersionTargetId::new(id))
-        .await?;
-    if !scope.allows_library_id(existing.summary.library_id) {
-        return Err(ArrError::not_found(format!("Series {id} not found")));
+    let (existing, _) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+            .await?;
+    if q.delete_files {
+        let libs = runtime.libraries.list().await?;
+        let rf_map = root_folder_path_map(&libs);
+        delete_target_files_on_disk(&existing, &rf_map);
     }
     let add_excl = q.add_import_exclusion || q.add_import_list_exclusion;
     runtime
@@ -1277,30 +1431,15 @@ pub async fn lookup_series(
 pub struct EpisodeListQuery {
     pub series_id: Option<i64>,
     pub season_number: Option<i32>,
+    pub episode_ids: Option<String>,
 }
 
-pub async fn list_episodes(
-    State(runtime): State<Arc<AppRuntime>>,
-    ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<EpisodeListQuery>,
-) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
-    let Some(series_id) = q.series_id else {
-        return Ok(Json(Value::Array(Vec::new())));
-    };
-    let target = runtime
-        .targets
-        .get_target(VersionTargetId::new(series_id))
-        .await?;
-    if !scope.allows_library_id(target.summary.library_id) {
-        return Err(ArrError::not_found(format!("Series {series_id} not found")));
-    }
-    let item = runtime
-        .catalog
-        .get_item(target.summary.media_item_id)
-        .await?;
-
+fn format_target_episodes_arr(
+    target: &VersionTargetDetail,
+    item: &MediaItemDetail,
+    season_filter: Option<i32>,
+    ep_id_filter: Option<&HashSet<i64>>,
+) -> Vec<Value> {
     let mut ep_meta: HashMap<i64, &marquee_core::EpisodeView> = HashMap::new();
     for season in &item.seasons {
         for ep in &season.episodes {
@@ -1313,11 +1452,15 @@ pub async fn list_episodes(
             ep_to_file_id.insert(eid.as_i64(), f.id.as_i64());
         }
     }
-
     let mut out = Vec::new();
     for tep in &target.episodes {
-        if let Some(sn) = q.season_number
+        if let Some(sn) = season_filter
             && tep.season_number != sn
+        {
+            continue;
+        }
+        if let Some(allow) = ep_id_filter
+            && !allow.contains(&tep.episode_id.as_i64())
         {
             continue;
         }
@@ -1341,6 +1484,29 @@ pub async fn list_episodes(
             "monitored": tep.monitored,
         }));
     }
+    out
+}
+
+pub async fn list_episodes(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Query(q): Query<EpisodeListQuery>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let Some(series_id) = q.series_id else {
+        return Ok(Json(Value::Array(Vec::new())));
+    };
+    let (target, item) = load_scoped_target_and_item(
+        &runtime,
+        scope,
+        VersionTargetId::new(series_id),
+        false,
+        "Series",
+    )
+    .await?;
+    let ep_filter = parse_csv_i64_set(q.episode_ids.as_deref());
+    let out = format_target_episodes_arr(&target, &item, q.season_number, ep_filter.as_ref());
     Ok(Json(Value::Array(out)))
 }
 
@@ -1359,53 +1525,78 @@ pub async fn monitor_episodes(
     Json(body): Json<EpisodeMonitorBody>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
+    if body.episode_ids.len() > 500 {
+        return Err(ArrError::bad_request(
+            "episodeIds cannot exceed 500 entries",
+        ));
+    }
     let ep_ids: Vec<EpisodeId> = body.episode_ids.iter().copied().map(EpisodeId::new).collect();
+    let ep_id_set: HashSet<i64> = body.episode_ids.iter().copied().collect();
 
     if let Some(sid) = body.series_id {
-        let target = runtime.targets.get_target(VersionTargetId::new(sid)).await?;
-        if !scope.allows_library_id(target.summary.library_id) {
-            return Err(ArrError::not_found(format!("Series {sid} not found")));
-        }
+        let (target, item) = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            VersionTargetId::new(sid),
+            false,
+            "Series",
+        )
+        .await?;
         let updated = runtime
             .targets
             .set_episode_monitoring(target.summary.id, &ep_ids, body.monitored)
             .await?;
-        return Ok(Json(json!({
-            "seriesId": updated.summary.id.as_i64(),
-            "monitored": body.monitored,
-            "episodeIds": body.episode_ids,
-        })));
+        let out = format_target_episodes_arr(&updated, &item, None, Some(&ep_id_set));
+        return Ok(Json(Value::Array(out)));
     }
 
-    // Without explicit seriesId, update matching targets in scope that contain any of these episodes.
-    let mut updated_targets = 0usize;
+    // Without explicit seriesId, update matching episodic targets in scope that contain any of these episodes.
+    let libs = runtime.libraries.list().await?;
+    let episodic_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| {
+            matches!(l.media_type, MediaType::Series | MediaType::Anime)
+                && scope.allows_library(l.id, l.media_type)
+        })
+        .map(|l| l.id.as_i64())
+        .collect();
+    let mut out = Vec::new();
     for s in list_scoped_targets(&runtime, scope).await? {
+        if !episodic_lib_ids.contains(&s.library_id.as_i64()) {
+            continue;
+        }
         let detail = runtime.targets.get_target(s.id).await?;
         let matching: Vec<EpisodeId> = detail
             .episodes
             .iter()
-            .filter(|e| ep_ids.contains(&e.episode_id))
+            .filter(|e| ep_id_set.contains(&e.episode_id.as_i64()))
             .map(|e| e.episode_id)
             .collect();
         if !matching.is_empty() {
-            runtime
+            let updated = runtime
                 .targets
                 .set_episode_monitoring(s.id, &matching, body.monitored)
                 .await?;
-            updated_targets += 1;
+            let item = runtime
+                .catalog
+                .get_item(updated.summary.media_item_id)
+                .await?;
+            out.extend(format_target_episodes_arr(
+                &updated,
+                &item,
+                None,
+                Some(&ep_id_set),
+            ));
         }
     }
-    Ok(Json(json!({
-        "updatedTargets": updated_targets,
-        "monitored": body.monitored,
-        "episodeIds": body.episode_ids,
-    })))
+    Ok(Json(Value::Array(out)))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeFileListQuery {
     pub series_id: Option<i64>,
+    pub episode_file_ids: Option<String>,
 }
 
 pub async fn list_episode_files(
@@ -1415,26 +1606,23 @@ pub async fn list_episode_files(
     Query(q): Query<EpisodeFileListQuery>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
+    if !scope.allows_media_type(MediaType::Series) {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
+    let file_id_filter = parse_csv_i64_set(q.episode_file_ids.as_deref());
 
     let mut out = Vec::new();
-    let targets_to_scan = if let Some(sid) = q.series_id {
-        let detail = runtime.targets.get_target(VersionTargetId::new(sid)).await?;
-        if scope.allows_library_id(detail.summary.library_id) {
-            vec![detail]
-        } else {
-            return Err(ArrError::not_found(format!("Series {sid} not found")));
-        }
-    } else {
-        let mut details = Vec::new();
-        for s in list_scoped_targets(&runtime, scope).await? {
-            details.push(runtime.targets.get_target(s.id).await?);
-        }
-        details
-    };
-
-    for detail in targets_to_scan {
+    if let Some(sid) = q.series_id {
+        let (detail, _) = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            VersionTargetId::new(sid),
+            false,
+            "Series",
+        )
+        .await?;
         let root = rf_map
             .get(&detail.summary.root_folder_id.as_i64())
             .cloned()
@@ -1446,6 +1634,11 @@ pub async fn list_episode_files(
             .map(|e| (e.episode_id.as_i64(), e.season_number))
             .collect();
         for f in &detail.files {
+            if let Some(ref allow) = file_id_filter
+                && !allow.contains(&f.id.as_i64())
+            {
+                continue;
+            }
             let season_num = f
                 .episode_ids
                 .first()
@@ -1457,6 +1650,39 @@ pub async fn list_episode_files(
                 season_num,
                 &folder_abs,
             ));
+        }
+    } else {
+        let episodic_lib_ids: HashSet<i64> = libs
+            .iter()
+            .filter(|l| {
+                matches!(l.media_type, MediaType::Series | MediaType::Anime)
+                    && scope.allows_library(l.id, l.media_type)
+            })
+            .map(|l| l.id.as_i64())
+            .collect();
+        let summaries: Vec<_> = list_scoped_targets(&runtime, scope)
+            .await?
+            .into_iter()
+            .filter(|s| episodic_lib_ids.contains(&s.library_id.as_i64()))
+            .collect();
+        let tids: Vec<VersionTargetId> = summaries.iter().map(|s| s.id).collect();
+        let files_map = runtime.targets.list_media_files_for_targets(&tids).await?;
+        for s in summaries {
+            let root = rf_map
+                .get(&s.root_folder_id.as_i64())
+                .cloned()
+                .unwrap_or_default();
+            let folder_abs = join_abs_path(&root, &s.folder_path);
+            if let Some(files) = files_map.get(&s.id) {
+                for f in files {
+                    if let Some(ref allow) = file_id_filter
+                        && !allow.contains(&f.id.as_i64())
+                    {
+                        continue;
+                    }
+                    out.push(episode_file_to_arr_json(f, s.id.as_i64(), 1, &folder_abs));
+                }
+            }
         }
     }
     Ok(Json(Value::Array(out)))
@@ -1473,10 +1699,14 @@ pub async fn get_episode_file(
         .targets
         .get_media_file(MediaFileId::new(id))
         .await?;
-    let target = runtime.targets.get_target(file.version_target_id).await?;
-    if !scope.allows_library_id(target.summary.library_id) {
-        return Err(ArrError::not_found(format!("Episode file {id} not found")));
-    }
+    let (target, _) = load_scoped_target_and_item(
+        &runtime,
+        scope,
+        file.version_target_id,
+        false,
+        "Episode file",
+    )
+    .await?;
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
     let root = rf_map
@@ -1514,10 +1744,14 @@ pub async fn delete_episode_file(
         .targets
         .get_media_file(MediaFileId::new(id))
         .await?;
-    let target = runtime.targets.get_target(file.version_target_id).await?;
-    if !scope.allows_library_id(target.summary.library_id) {
-        return Err(ArrError::not_found(format!("Episode file {id} not found")));
-    }
+    let _ = load_scoped_target_and_item(
+        &runtime,
+        scope,
+        file.version_target_id,
+        false,
+        "Episode file",
+    )
+    .await?;
     runtime
         .targets
         .remove_media_file(MediaFileId::new(id))

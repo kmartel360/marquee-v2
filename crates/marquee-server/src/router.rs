@@ -176,6 +176,50 @@ async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -
     res
 }
 
+async fn error_request_id_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let request_id = req
+        .headers()
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let res = next.run(req).await;
+    let Some(req_id) = request_id else {
+        return res;
+    };
+    let status = res.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return res;
+    }
+    let is_json = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if !is_json {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(obj) = val.as_object_mut()
+        && obj.contains_key("error")
+        && obj.contains_key("code")
+        && !obj.contains_key("request_id")
+    {
+        obj.insert("request_id".to_string(), serde_json::Value::String(req_id));
+        if let Ok(encoded) = serde_json::to_vec(&val) {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            return Response::from_parts(parts, axum::body::Body::from(encoded));
+        }
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
 pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
     let proxy_arc = Arc::new(proxy);
     let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
@@ -240,7 +284,9 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         ));
 
     // Mount SSE outside the 30-second HTTP request timeout layer.
-    let api_v1 = v1_sse_router.merge(api_v1_timed);
+    let api_v1 = v1_sse_router
+        .merge(api_v1_timed)
+        .layer(middleware::from_fn(error_request_id_middleware));
 
     let arr_timeout = TimeoutLayer::with_status_code(
         StatusCode::REQUEST_TIMEOUT,

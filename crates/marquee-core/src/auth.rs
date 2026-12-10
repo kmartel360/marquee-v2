@@ -110,6 +110,7 @@ impl SessionStore {
             cache: Cache::builder()
                 .max_capacity(2048)
                 .time_to_live(Duration::from_secs(30))
+                .support_invalidation_closures()
                 .build(),
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
         }
@@ -364,6 +365,18 @@ impl AuthService {
         ip: Option<String>,
         ua: Option<String>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        self.login_local_with_ttl(username, password, ip, ua, None)
+            .await
+    }
+
+    pub async fn login_local_with_ttl(
+        &self,
+        username: &str,
+        password: &str,
+        ip: Option<String>,
+        ua: Option<String>,
+        ttl_days: Option<i64>,
+    ) -> Result<(AuthPrincipal, String), CoreError> {
         let trimmed = username.trim();
         let found = users::Entity::find()
             .filter(users::Column::Username.eq(trimmed))
@@ -483,7 +496,8 @@ impl AuthService {
         let session_id = SessionId::new_v4();
         let now = Utc::now();
         let now_fixed = now.fixed_offset();
-        let expires_at = (now + chrono::Duration::days(SESSION_LIFETIME_DAYS)).fixed_offset();
+        let lifetime_days = ttl_days.unwrap_or(SESSION_LIFETIME_DAYS).clamp(1, 365);
+        let expires_at = (now + chrono::Duration::days(lifetime_days)).fixed_offset();
 
         let principal = self
             .db

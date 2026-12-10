@@ -482,17 +482,78 @@ impl SettingsService {
                     .map_err(|e| CoreError::validation(e.to_string(), Some("jellyfin.server_url")))?;
         }
 
+        // Prevent administrative lockout: cannot disable local auth unless at least one external
+        // provider is enabled and minimally configured.
+        let has_external = (input.settings.oidc.enabled
+            && !input.settings.oidc.issuer_url.trim().is_empty()
+            && !input.settings.oidc.client_id.trim().is_empty())
+            || input.settings.plex.enabled
+            || (input.settings.jellyfin.enabled
+                && !input.settings.jellyfin.server_url.trim().is_empty())
+            || input.settings.forward_auth.enabled;
+        if !input.settings.local_auth_enabled && !has_external {
+            return Err(CoreError::validation(
+                "Cannot disable local authentication when no external authentication provider is enabled",
+                Some("local_auth_enabled"),
+            ));
+        }
+
+        // Validate that every configured default_role exists in the roles table.
+        {
+            use marquee_db::entities::roles;
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+            let role_checks = [
+                ("oidc.default_role", input.settings.oidc.default_role.trim()),
+                ("plex.default_role", input.settings.plex.default_role.trim()),
+                (
+                    "jellyfin.default_role",
+                    input.settings.jellyfin.default_role.trim(),
+                ),
+                (
+                    "forward_auth.default_role",
+                    input.settings.forward_auth.default_role.trim(),
+                ),
+            ];
+            for (field, role_name) in role_checks {
+                if role_name.is_empty() {
+                    return Err(CoreError::validation(
+                        "default_role must not be empty",
+                        Some(field),
+                    ));
+                }
+                let exists = roles::Entity::find()
+                    .filter(roles::Column::Name.eq(role_name))
+                    .one(self.config.db().read().conn())
+                    .await?
+                    .is_some();
+                if !exists {
+                    return Err(CoreError::validation(
+                        format!("Role '{role_name}' does not exist"),
+                        Some(field),
+                    ));
+                }
+            }
+        }
+
         let mut secrets = self.get_auth_secrets().await?;
         if let Some(raw) = input.oidc_client_secret {
             let trimmed = raw.trim().to_string();
             secrets.oidc_client_secret = (!trimmed.is_empty()).then_some(trimmed);
             self.config
-                .set_secret_json(CONFIG_KEY_AUTH_SECRETS, &secrets, SCHEMA_VERSION)
+                .set_json_and_secret_json(
+                    CONFIG_KEY_AUTH,
+                    &input.settings,
+                    CONFIG_KEY_AUTH_SECRETS,
+                    &secrets,
+                    SCHEMA_VERSION,
+                )
+                .await?;
+        } else {
+            self.config
+                .set_json(CONFIG_KEY_AUTH, &input.settings, SCHEMA_VERSION)
                 .await?;
         }
-        self.config
-            .set_json(CONFIG_KEY_AUTH, &input.settings, SCHEMA_VERSION)
-            .await?;
 
         Ok(AuthSettingsView {
             settings: input.settings,

@@ -55,10 +55,12 @@ pub const LANGUAGES: &[(i32, &str)] = &[
 pub async fn system_status(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
-    ArrPrincipal(_principal): ArrPrincipal,
+    ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
     let status = runtime.system.status().await;
     let general = runtime.settings.get_general().await?;
+    let is_admin = principal.has_permission("system.settings");
 
     let (app_name, version, url_base) = match scope {
         ArrScope::Sonarr => ("Sonarr", "4.0.10.2544", "/sonarr".to_string()),
@@ -81,7 +83,7 @@ pub async fn system_status(
         "buildTime": status.started_at,
         "isDebug": false,
         "isProduction": true,
-        "isAdmin": true,
+        "isAdmin": is_admin,
         "isUserInteractive": false,
         "startupPath": ".",
         "appData": "./data",
@@ -279,8 +281,10 @@ pub async fn delete_tag(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArrAddRootFolderBody {
     pub path: String,
+    pub library_id: Option<i64>,
 }
 
 pub async fn list_root_folders(
@@ -323,11 +327,32 @@ pub async fn create_root_folder(
     Json(body): Json<ArrAddRootFolderBody>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("library.manage")?;
-    let libs = runtime.libraries.list().await?;
-    let target_lib = libs
+    let libs: Vec<_> = runtime
+        .libraries
+        .list()
+        .await?
         .into_iter()
-        .find(|l| scope.allows_library(l.id, l.media_type))
-        .ok_or_else(|| ArrError::bad_request("No matching library exists for this Arr scope"))?;
+        .filter(|l| scope.allows_library(l.id, l.media_type))
+        .collect();
+    let target_lib = if let Some(req_lib_id) = body.library_id {
+        libs.into_iter()
+            .find(|l| l.id.as_i64() == req_lib_id)
+            .ok_or_else(|| {
+                ArrError::bad_request(format!(
+                    "Library {req_lib_id} does not exist or is outside this Arr scope"
+                ))
+            })?
+    } else if libs.len() == 1 {
+        libs.into_iter().next().unwrap()
+    } else if libs.is_empty() {
+        return Err(ArrError::bad_request(
+            "No matching library exists for this Arr scope",
+        ));
+    } else {
+        return Err(ArrError::bad_request(
+            "Multiple libraries match this Arr scope; specify libraryId or use a library-scoped endpoint",
+        ));
+    };
 
     let rf = runtime
         .libraries
@@ -371,19 +396,25 @@ pub async fn delete_root_folder(
 // Languages (`/language`, `/language/{id}`, `/languageprofile`)
 // ---------------------------------------------------------------------------
 
-pub async fn list_languages(ArrPrincipal(_principal): ArrPrincipal) -> Json<Value> {
+pub async fn list_languages(
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
     let out: Vec<Value> = LANGUAGES
         .iter()
         .map(|(id, name)| json!({ "id": id, "name": name }))
         .collect();
-    Json(Value::Array(out))
+    Ok(Json(Value::Array(out)))
 }
 
 pub async fn get_language(
-    ArrPrincipal(_principal): ArrPrincipal,
+    ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    let id32 = id as i32;
+    principal.require_permission("library.view")?;
+    let Ok(id32) = i32::try_from(id) else {
+        return Err(ArrError::not_found(format!("Language {id} not found")));
+    };
     let (_, name) = LANGUAGES
         .iter()
         .find(|(lid, _)| *lid == id32)
@@ -391,8 +422,11 @@ pub async fn get_language(
     Ok(Json(json!({ "id": id32, "name": name })))
 }
 
-pub async fn list_language_profiles(ArrPrincipal(_principal): ArrPrincipal) -> Json<Value> {
-    Json(json!([
+pub async fn list_language_profiles(
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    Ok(Json(json!([
         {
             "id": 1,
             "name": "English",
@@ -402,7 +436,7 @@ pub async fn list_language_profiles(ArrPrincipal(_principal): ArrPrincipal) -> J
                 { "language": { "id": 1, "name": "English" }, "allowed": true }
             ]
         }
-    ]))
+    ])))
 }
 
 // ---------------------------------------------------------------------------

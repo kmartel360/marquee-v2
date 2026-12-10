@@ -84,6 +84,19 @@ impl ConfigStore {
             .map_err(CoreError::from)
     }
 
+    pub fn db(&self) -> &DbPools {
+        &self.db
+    }
+
+    pub fn invalidate_all(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.cache.invalidate_all();
+    }
+
+    pub fn can_decrypt_setting(&self, key: &str, ciphertext: &str) -> Result<(), CoreError> {
+        self.decrypt_entry(key, ciphertext).map(|_| ())
+    }
+
     pub async fn get_raw(&self, key: &str) -> Result<Option<String>, CoreError> {
         let Some(entry) = self.load_entry(key).await? else {
             return Ok(None);
@@ -184,6 +197,93 @@ impl ConfigStore {
         let aad = Self::setting_aad(key);
         let encrypted = self.secret_key.encrypt_with_aad(&raw, &aad)?;
         self.upsert(key, encrypted, true, schema_version).await
+    }
+
+    /// Atomically persist both a public JSON setting and an encrypted JSON secret setting
+    /// inside a single database transaction.
+    pub async fn set_json_and_secret_json<P: Serialize, S: Serialize>(
+        &self,
+        public_key: &str,
+        public_value: &P,
+        secret_key_name: &str,
+        secret_value: &S,
+        schema_version: i32,
+    ) -> Result<(), CoreError> {
+        if let Some(existing) = self.load_entry(public_key).await?
+            && existing.encrypted
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Setting '{public_key}' is encrypted; use set_secret_json instead of set_json"
+                ),
+                Some("key"),
+            ));
+        }
+        let public_raw = serde_json::to_string(public_value).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "failed serializing setting '{public_key}': {e}"
+            ))
+        })?;
+        let secret_raw = Zeroizing::new(serde_json::to_string(secret_value).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "failed serializing setting '{secret_key_name}': {e}"
+            ))
+        })?);
+        let aad = Self::setting_aad(secret_key_name);
+        let encrypted = self.secret_key.encrypt_with_aad(&secret_raw, &aad)?;
+
+        let pub_k = public_key.to_string();
+        let sec_k = secret_key_name.to_string();
+        let now = Utc::now().fixed_offset();
+
+        self.db
+            .write_tx(|tx| {
+                let pub_k = pub_k.clone();
+                let public_raw = public_raw.clone();
+                let sec_k = sec_k.clone();
+                let encrypted = encrypted.clone();
+                Box::pin(async move {
+                    if let Some(existing) = settings::Entity::find_by_id(&pub_k).one(tx).await?
+                        && existing.encrypted
+                    {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Setting '{pub_k}' is encrypted; plaintext overwrites are disallowed"
+                            ),
+                            Some("key"),
+                        ));
+                    }
+                    for (k, v, enc) in [(pub_k, public_raw, false), (sec_k, encrypted, true)] {
+                        let model = settings::ActiveModel {
+                            key: Set(k),
+                            schema_version: Set(schema_version),
+                            value_text: Set(v),
+                            encrypted: Set(enc),
+                            updated_at: Set(now),
+                        };
+                        settings::Entity::insert(model)
+                            .on_conflict(
+                                OnConflict::column(settings::Column::Key)
+                                    .update_columns([
+                                        settings::Column::SchemaVersion,
+                                        settings::Column::ValueText,
+                                        settings::Column::Encrypted,
+                                        settings::Column::UpdatedAt,
+                                    ])
+                                    .to_owned(),
+                            )
+                            .exec_without_returning(tx)
+                            .await?;
+                    }
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await?;
+
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.cache.invalidate(public_key).await;
+        self.cache.invalidate(secret_key_name).await;
+        Ok(())
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), CoreError> {

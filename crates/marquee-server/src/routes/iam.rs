@@ -104,7 +104,7 @@ impl From<UserView> for UserResponse {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct CreateUserBody {
     pub username: String,
     pub email: Option<String>,
@@ -115,7 +115,19 @@ pub struct CreateUserBody {
     pub disabled: bool,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+impl std::fmt::Debug for CreateUserBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateUserBody")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("role_ids", &self.role_ids)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
 pub struct UpdateUserBody {
     pub username: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]

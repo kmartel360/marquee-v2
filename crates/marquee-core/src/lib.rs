@@ -58,8 +58,8 @@ pub use iam::{
     SessionView, UpdateUserInput, UserIdentityView, UserView,
 };
 pub use importer::{
-    ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_RECYCLE_BIN_CLEANUP,
-    OrganizeApplyReport, OrganizePreviewItem,
+    ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_ORGANIZE_APPLY,
+    JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
 };
 pub use jobs::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobEngine, JobHandler, JobScheduleView,

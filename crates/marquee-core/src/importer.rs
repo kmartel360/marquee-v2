@@ -45,6 +45,7 @@ use crate::quality::QualityService;
 use crate::targets::MediaFileView;
 
 pub const JOB_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";
+pub const JOB_ORGANIZE_APPLY: &str = "organize_apply";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1889,5 +1890,29 @@ fn model_to_media_file_view(f: media_files::Model, episode_ids: Vec<EpisodeId>) 
         media_info_json: f.media_info_json,
         episode_ids,
         discovered_at: f.discovered_at.with_timezone(&Utc),
+    }
+}
+
+/// Async job handler for `organize_apply`.
+pub struct OrganizeApplyJobHandler;
+
+#[async_trait]
+impl JobHandler for OrganizeApplyJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let target_id = ctx
+            .payload
+            .get("target_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("organize_apply payload missing target_id"))?;
+        let report = ctx
+            .runtime
+            .importer
+            .apply_organize(VersionTargetId::new(target_id))
+            .await?;
+        Ok(Some(json!({
+            "target_id": report.target_id.as_i64(),
+            "renamed_count": report.renamed_count,
+            "skipped_count": report.skipped_count,
+        })))
     }
 }

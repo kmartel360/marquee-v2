@@ -31,7 +31,10 @@ use crate::iam::{
     AuditLogPruningJobHandler, IamService, JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP,
     SessionCleanupJobHandler,
 };
-use crate::importer::{ImportService, JOB_RECYCLE_BIN_CLEANUP, RecycleBinCleanupJobHandler};
+use crate::importer::{
+    ImportService, JOB_ORGANIZE_APPLY, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyJobHandler,
+    RecycleBinCleanupJobHandler,
+};
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
 use crate::media_fs::{OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH};
@@ -180,6 +183,7 @@ impl AppRuntime {
         let settings = SettingsService::new(config_store.clone(), http_factory.clone());
         let system = SystemService::new(
             db.clone(),
+            config_store.clone(),
             settings.clone(),
             started_at,
             secret_key_source,
@@ -202,6 +206,7 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_LIBRARY_SCAN, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_LIBRARY_RESCAN, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
+        jobs.register_handler_sync(JOB_ORGANIZE_APPLY, Arc::new(OrganizeApplyJobHandler));
         jobs.register_handler_sync(JOB_RSS_SYNC, Arc::new(RssSyncJobHandler));
         jobs.register_handler_sync(
             JOB_MISSING_UPGRADE_SWEEP,

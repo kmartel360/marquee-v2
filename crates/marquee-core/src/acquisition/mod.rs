@@ -18,13 +18,14 @@ use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
-    activity_history, download_blocklist, download_clients, indexers, remote_path_mappings,
+    activity_history, download_blocklist, download_clients, indexers, media_items,
+    remote_path_mappings, version_targets,
 };
 use marquee_db::{DbPools, PageRequest, Paginated};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientType,
-    DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, MediaItemId,
-    RemotePathMappingId, TrackedDownloadId, VersionTargetId,
+    DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, LibraryId,
+    MediaItemId, MediaType, RemotePathMappingId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
     ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
@@ -219,6 +220,10 @@ pub struct ActivityHistoryFilter {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
     pub event_type: Option<ActivityEventType>,
+    #[serde(default)]
+    pub library_id: Option<LibraryId>,
+    #[serde(default)]
+    pub media_types: Option<Vec<MediaType>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1048,6 +1053,39 @@ impl AcquisitionService {
         }
         if let Some(et) = filter.event_type {
             cond = cond.add(activity_history::Column::EventType.eq(et.as_str()));
+        }
+        if filter.library_id.is_some()
+            || filter
+                .media_types
+                .as_ref()
+                .is_some_and(|mts| !mts.is_empty())
+        {
+            use sea_orm::sea_query::{Expr, ExprTrait, JoinType, Query};
+            let mut sub = Query::select();
+            sub.column((version_targets::Entity, version_targets::Column::Id))
+                .from(version_targets::Entity);
+            if let Some(lib_id) = filter.library_id {
+                sub.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                        .eq(lib_id.as_i64()),
+                );
+            }
+            if let Some(ref mts) = filter.media_types
+                && !mts.is_empty()
+            {
+                let mt_strs: Vec<&str> = mts.iter().copied().map(MediaType::as_str).collect();
+                sub.join(
+                    JoinType::InnerJoin,
+                    media_items::Entity,
+                    Expr::col((media_items::Entity, media_items::Column::Id))
+                        .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
+                );
+                sub.and_where(
+                    Expr::col((media_items::Entity, media_items::Column::MediaType))
+                        .is_in(mt_strs),
+                );
+            }
+            cond = cond.add(activity_history::Column::VersionTargetId.in_subquery(sub));
         }
 
         let total = activity_history::Entity::find()

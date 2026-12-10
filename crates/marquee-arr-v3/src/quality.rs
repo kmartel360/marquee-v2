@@ -20,12 +20,16 @@ use marquee_domain::{
 use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
 
 /// Map canonical Marquee quality tier name to a stable Radarr/Sonarr v3 integer quality ID.
+/// Unknown or unmapped qualities map to `0` (matching Arr's `Unknown` quality ID).
 pub fn canonical_quality_id(canonical: &str) -> i32 {
+    if canonical.eq_ignore_ascii_case("unknown") || canonical.trim().is_empty() {
+        return 0;
+    }
     CANONICAL_QUALITIES
         .iter()
         .position(|q| q.eq_ignore_ascii_case(canonical))
         .map(|i| (i + 1) as i32)
-        .unwrap_or(1)
+        .unwrap_or(0)
 }
 
 pub fn quality_name_from_arr_id(id: i32) -> Option<&'static str> {
@@ -69,6 +73,93 @@ fn quality_object_json(canonical: &str) -> Value {
 // Custom Formats (`/customformat`)
 // ---------------------------------------------------------------------------
 
+fn arr_source_id_to_name(id: i64) -> Option<&'static str> {
+    match id {
+        1 => Some("cam"),
+        2 => Some("telesync"),
+        3 => Some("telecine"),
+        4 => Some("workprint"),
+        5 => Some("dvd"),
+        6 => Some("tv"),
+        7 => Some("webdl"),
+        8 => Some("webrip"),
+        9 => Some("bluray"),
+        _ => None,
+    }
+}
+
+fn source_name_to_arr_id(name: &str) -> Option<i64> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cam" => Some(1),
+        "telesync" => Some(2),
+        "telecine" => Some(3),
+        "workprint" => Some(4),
+        "dvd" => Some(5),
+        "tv" | "television" | "hdtv" => Some(6),
+        "webdl" | "web-dl" | "web" => Some(7),
+        "webrip" => Some(8),
+        "bluray" | "blu-ray" => Some(9),
+        _ => None,
+    }
+}
+
+fn arr_modifier_id_to_name(id: i64) -> Option<&'static str> {
+    match id {
+        0 => Some("none"),
+        1 => Some("regional"),
+        2 => Some("screener"),
+        3 => Some("rawhd"),
+        4 => Some("brdisk"),
+        5 => Some("remux"),
+        _ => None,
+    }
+}
+
+fn modifier_name_to_arr_id(name: &str) -> Option<i64> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "regional" => Some(1),
+        "screener" => Some(2),
+        "rawhd" => Some(3),
+        "brdisk" => Some(4),
+        "remux" => Some(5),
+        _ => None,
+    }
+}
+
+fn arr_resolution_id_to_name(id: i64) -> Option<&'static str> {
+    match id {
+        360 => Some("360p"),
+        480 => Some("480p"),
+        576 => Some("576p"),
+        720 => Some("720p"),
+        1080 => Some("1080p"),
+        2160 => Some("2160p"),
+        _ => None,
+    }
+}
+
+fn resolution_name_to_arr_id(name: &str) -> Option<i64> {
+    name.trim()
+        .trim_end_matches(['p', 'P'])
+        .parse::<i64>()
+        .ok()
+        .filter(|v| matches!(v, 360 | 480 | 576 | 720 | 1080 | 2160))
+}
+
+fn extract_arr_field<'a>(spec: &'a Value, field_name: &str) -> Option<&'a Value> {
+    if let Some(fields_arr) = spec.get("fields").and_then(Value::as_array) {
+        fields_arr
+            .iter()
+            .find(|f| f.get("name").and_then(Value::as_str) == Some(field_name))
+            .and_then(|f| f.get("value"))
+    } else if let Some(fields_obj) = spec.get("fields").and_then(Value::as_object) {
+        fields_obj.get(field_name)
+    } else {
+        None
+    }
+}
+
 fn condition_to_arr_spec(cond: &FormatCondition) -> Value {
     let implementation = match cond.condition_type.as_str() {
         "release_title" => "ReleaseTitleSpecification",
@@ -76,23 +167,55 @@ fn condition_to_arr_spec(cond: &FormatCondition) -> Value {
         "edition" => "EditionSpecification",
         "source" => "SourceSpecification",
         "resolution" => "ResolutionSpecification",
+        "quality_modifier" => "QualityModifierSpecification",
         "language" => "LanguageSpecification",
         "indexer_flag" => "IndexerFlagSpecification",
         "size" => "SizeSpecification",
         _ => "ReleaseTitleSpecification",
     };
+
+    let fields = if cond.condition_type == "size" {
+        let mut parts = cond.pattern.split("..");
+        let min_val = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let max_val = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(100.0);
+        json!([
+            { "name": "min", "value": min_val },
+            { "name": "max", "value": max_val },
+        ])
+    } else {
+        let field_val = match cond.condition_type.as_str() {
+            "source" => source_name_to_arr_id(&cond.pattern)
+                .map(Value::from)
+                .unwrap_or_else(|| Value::String(cond.pattern.clone())),
+            "resolution" => resolution_name_to_arr_id(&cond.pattern)
+                .map(Value::from)
+                .unwrap_or_else(|| Value::String(cond.pattern.clone())),
+            "quality_modifier" => modifier_name_to_arr_id(&cond.pattern)
+                .map(Value::from)
+                .unwrap_or_else(|| Value::String(cond.pattern.clone())),
+            "language" => crate::system::LANGUAGES
+                .iter()
+                .find(|(_, name)| name.eq_ignore_ascii_case(cond.pattern.trim()))
+                .map(|(id, _)| Value::from(*id))
+                .unwrap_or_else(|| Value::String(cond.pattern.clone())),
+            _ => Value::String(cond.pattern.clone()),
+        };
+        json!([{ "name": "value", "value": field_val }])
+    };
+
     json!({
         "name": cond.name,
         "implementation": implementation,
         "implementationName": implementation,
         "negate": cond.negate,
         "required": cond.required,
-        "fields": [
-            {
-                "name": "value",
-                "value": cond.pattern,
-            }
-        ]
+        "fields": fields,
     })
 }
 
@@ -112,6 +235,7 @@ fn arr_spec_to_condition(spec: &Value) -> Option<FormatCondition> {
         "EditionSpecification" => "edition",
         "SourceSpecification" => "source",
         "ResolutionSpecification" => "resolution",
+        "QualityModifierSpecification" => "quality_modifier",
         "LanguageSpecification" => "language",
         "IndexerFlagSpecification" => "indexer_flag",
         "SizeSpecification" => "size",
@@ -124,23 +248,48 @@ fn arr_spec_to_condition(spec: &Value) -> Option<FormatCondition> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // Extract field value from either array `fields: [{"name":"value","value":...}]`
-    // or object `fields: {"value": ...}`.
-    let pattern = if let Some(fields_arr) = spec.get("fields").and_then(Value::as_array) {
-        fields_arr
-            .iter()
-            .find(|f| f.get("name").and_then(Value::as_str) == Some("value"))
-            .or_else(|| fields_arr.first())
-            .and_then(|f| f.get("value"))
-            .map(json_value_to_pattern)
-            .unwrap_or_default()
-    } else if let Some(fields_obj) = spec.get("fields").and_then(Value::as_object) {
-        fields_obj
-            .get("value")
-            .map(json_value_to_pattern)
-            .unwrap_or_default()
+    let pattern = if field == "size" {
+        let min_v = extract_arr_field(spec, "min").map(json_value_to_pattern);
+        let max_v = extract_arr_field(spec, "max").map(json_value_to_pattern);
+        match (min_v, max_v) {
+            (Some(mn), Some(mx)) => format!("{mn}..{mx}"),
+            (Some(mn), None) => format!("{mn}.."),
+            (None, Some(mx)) => format!("0..{mx}"),
+            (None, None) => extract_arr_field(spec, "value")
+                .map(json_value_to_pattern)
+                .unwrap_or_default(),
+        }
     } else {
-        String::new()
+        let raw_val = extract_arr_field(spec, "value").or_else(|| {
+            spec.get("fields")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|f| f.get("value"))
+        });
+        let raw_num = raw_val
+            .and_then(Value::as_i64)
+            .or_else(|| raw_val.and_then(Value::as_str).and_then(|s| s.trim().parse::<i64>().ok()));
+        match (field.as_str(), raw_num) {
+            ("source", Some(id)) => arr_source_id_to_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| id.to_string()),
+            ("resolution", Some(id)) => arr_resolution_id_to_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| id.to_string()),
+            ("quality_modifier", Some(id)) => arr_modifier_id_to_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| id.to_string()),
+            ("language", Some(id)) => i32::try_from(id)
+                .ok()
+                .and_then(|id32| {
+                    crate::system::LANGUAGES
+                        .iter()
+                        .find(|(lid, _)| *lid == id32)
+                        .map(|(_, lname)| (*lname).to_string())
+                })
+                .unwrap_or_else(|| id.to_string()),
+            _ => raw_val.map(json_value_to_pattern).unwrap_or_default(),
+        }
     };
 
     Some(FormatCondition {
@@ -196,8 +345,11 @@ fn parse_cf_input(body: &Value) -> Result<SaveCustomFormatInput, ArrError> {
     })
 }
 
-pub async fn custom_format_schema(ArrPrincipal(_principal): ArrPrincipal) -> Json<Value> {
-    Json(json!([
+pub async fn custom_format_schema(
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    Ok(Json(json!([
         {
             "implementation": "ReleaseTitleSpecification",
             "implementationName": "Release Title",
@@ -224,6 +376,11 @@ pub async fn custom_format_schema(ArrPrincipal(_principal): ArrPrincipal) -> Jso
             "fields": [{ "name": "value", "label": "Resolution", "type": "select" }]
         },
         {
+            "implementation": "QualityModifierSpecification",
+            "implementationName": "Quality Modifier",
+            "fields": [{ "name": "value", "label": "Quality Modifier", "type": "select" }]
+        },
+        {
             "implementation": "LanguageSpecification",
             "implementationName": "Language",
             "fields": [{ "name": "value", "label": "Language", "type": "select" }]
@@ -238,7 +395,7 @@ pub async fn custom_format_schema(ArrPrincipal(_principal): ArrPrincipal) -> Jso
             "implementationName": "Size",
             "fields": [{ "name": "min", "type": "number" }, { "name": "max", "type": "number" }]
         }
-    ]))
+    ])))
 }
 
 pub async fn list_custom_formats(
@@ -309,14 +466,49 @@ pub async fn delete_custom_format(
 // ---------------------------------------------------------------------------
 
 fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> Value {
-    // Arr lists qualities from lowest to highest rank (reverse of Marquee's highest-first order).
+    // Arr lists qualities from lowest to highest rank (reverse of Marquee's highest-first order),
+    // coalescing contiguous qualities sharing the same `group` into Arr quality groups.
     let mut items: Vec<Value> = Vec::new();
-    for q in p.qualities.iter().rev() {
-        items.push(json!({
-            "quality": quality_object_json(&q.name),
-            "items": [],
-            "allowed": q.allowed,
-        }));
+    let mut next_group_id: i32 = 1000;
+    let mut cutoff_id = canonical_quality_id(&p.cutoff_quality);
+
+    let rev_qualities: Vec<&QualityTierConfig> = p.qualities.iter().rev().collect();
+    let mut idx = 0;
+    while idx < rev_qualities.len() {
+        let q = rev_qualities[idx];
+        if let Some(ref gname) = q.group {
+            let gid = next_group_id;
+            next_group_id += 1;
+            let mut sub_items = Vec::new();
+            let group_allowed = q.allowed;
+            while idx < rev_qualities.len()
+                && rev_qualities[idx].group.as_deref() == Some(gname.as_str())
+            {
+                let member = rev_qualities[idx];
+                if member.name.eq_ignore_ascii_case(&p.cutoff_quality) {
+                    cutoff_id = gid;
+                }
+                sub_items.push(json!({
+                    "quality": quality_object_json(&member.name),
+                    "items": [],
+                    "allowed": group_allowed,
+                }));
+                idx += 1;
+            }
+            items.push(json!({
+                "id": gid,
+                "name": gname,
+                "items": sub_items,
+                "allowed": group_allowed,
+            }));
+        } else {
+            items.push(json!({
+                "quality": quality_object_json(&q.name),
+                "items": [],
+                "allowed": q.allowed,
+            }));
+            idx += 1;
+        }
     }
 
     let format_items: Vec<Value> = all_cfs
@@ -335,7 +527,7 @@ fn profile_to_arr_json(p: &QualityProfileView, all_cfs: &[CustomFormatView]) -> 
         "id": p.id.as_i64(),
         "name": p.name,
         "upgradeAllowed": p.upgrade_allowed,
-        "cutoff": canonical_quality_id(&p.cutoff_quality),
+        "cutoff": cutoff_id,
         "items": items,
         "minFormatScore": p.min_format_score,
         "cutoffFormatScore": p.cutoff_format_score,
@@ -364,16 +556,18 @@ fn parse_quality_profile_input(
     let min_format_score = body
         .get("minFormatScore")
         .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
+        .unwrap_or(0)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let cutoff_format_score = body
         .get("cutoffFormatScore")
         .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
+        .unwrap_or(0)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let min_upgrade_increment = body
         .get("minUpgradeFormatScore")
         .and_then(Value::as_i64)
         .unwrap_or(1)
-        .max(1) as i32;
+        .clamp(1, i64::from(i32::MAX)) as i32;
 
     // Parse items (Arr sends lowest-first; we store highest-first).
     let mut qualities_rev: Vec<QualityTierConfig> = Vec::new();

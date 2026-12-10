@@ -1367,6 +1367,58 @@ impl TargetService {
         Ok(model_to_media_file_view(row, ep_ids))
     }
 
+    /// Bulk-load media files for a batch of version targets (chunked to avoid SQL parameter limits).
+    pub async fn list_media_files_for_targets(
+        &self,
+        target_ids: &[VersionTargetId],
+    ) -> Result<HashMap<VersionTargetId, Vec<MediaFileView>>, CoreError> {
+        if target_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.db.read().conn();
+        let raw_ids: Vec<i64> = target_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut rows = Vec::new();
+        for chunk in raw_ids.chunks(500) {
+            let mut batch = media_files::Entity::find()
+                .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+                .order_by_asc(media_files::Column::Id)
+                .all(conn)
+                .await?;
+            rows.append(&mut batch);
+        }
+
+        let file_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut ep_map: HashMap<i64, Vec<EpisodeId>> = HashMap::new();
+        for chunk in file_ids.chunks(500) {
+            let joins = media_file_episodes::Entity::find()
+                .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?;
+            for j in joins {
+                ep_map
+                    .entry(j.media_file_id)
+                    .or_default()
+                    .push(EpisodeId::new(j.episode_id));
+            }
+        }
+
+        let mut out: HashMap<VersionTargetId, Vec<MediaFileView>> = HashMap::new();
+        for r in rows {
+            let tid = VersionTargetId::new(r.version_target_id);
+            let eps = ep_map.remove(&r.id).unwrap_or_default();
+            out.entry(tid)
+                .or_default()
+                .push(model_to_media_file_view(r, eps));
+        }
+        Ok(out)
+    }
+
     pub async fn remove_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
         let ruleset = self.quality.compiled_ruleset().await?;
 

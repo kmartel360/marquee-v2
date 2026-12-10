@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::notification_channels};
 use marquee_domain::{NotificationChannelId, NotificationChannelType};
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text, validate_base_url};
+use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text};
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload,
@@ -109,26 +109,41 @@ impl NotificationService {
         }
     }
 
-    fn encrypt_secrets(&self, secrets: &ChannelSecretConfig) -> Result<Option<String>, CoreError> {
+    fn row_aad(id: i64) -> Vec<u8> {
+        format!("notification_channels:{id}:secret_config").into_bytes()
+    }
+
+    fn encrypt_secrets_for_id(
+        &self,
+        id: i64,
+        secrets: &ChannelSecretConfig,
+    ) -> Result<Option<String>, CoreError> {
         if secrets.is_empty() {
             return Ok(None);
         }
         let raw = Zeroizing::new(serde_json::to_string(secrets).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!("Failed serializing notification secrets: {e}"))
         })?);
-        let enc = self
-            .secret_key
-            .encrypt_with_aad(&raw, NOTIFICATION_SECRET_AAD)?;
+        let aad = Self::row_aad(id);
+        let enc = self.secret_key.encrypt_with_aad(&raw, &aad)?;
         Ok(Some(enc))
     }
 
-    fn decrypt_secrets(&self, enc: Option<&str>) -> Result<ChannelSecretConfig, CoreError> {
+    fn decrypt_secrets_for_id(
+        &self,
+        id: i64,
+        enc: Option<&str>,
+    ) -> Result<ChannelSecretConfig, CoreError> {
         let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
             return Ok(ChannelSecretConfig::default());
         };
-        let dec = self
-            .secret_key
-            .decrypt_with_aad(cipher, NOTIFICATION_SECRET_AAD)?;
+        let aad = Self::row_aad(id);
+        let dec = match self.secret_key.decrypt_with_aad(cipher, &aad) {
+            Ok(d) => d,
+            Err(_) => self
+                .secret_key
+                .decrypt_with_aad(cipher, NOTIFICATION_SECRET_AAD)?,
+        };
         let parsed: ChannelSecretConfig =
             serde_json::from_str(dec.expose_secret()).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!(
@@ -144,7 +159,7 @@ impl NotificationService {
         let config: ChannelPublicConfig =
             serde_json::from_str(&row.config_json).unwrap_or_default();
         let secrets = self
-            .decrypt_secrets(row.secret_config_enc.as_deref())
+            .decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())
             .unwrap_or_default();
         Ok(NotificationChannelView {
             id: NotificationChannelId::new(row.id),
@@ -199,8 +214,7 @@ impl NotificationService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_base_url(url, "")
-                .map_err(|e| CoreError::validation(e.to_string(), Some("config.url")))?;
+            validate_webhook_url(url, "config.url")?;
         }
         if let Some(wh) = input
             .secrets
@@ -209,8 +223,7 @@ impl NotificationService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_base_url(wh, "")
-                .map_err(|e| CoreError::validation(e.to_string(), Some("secrets.webhook_url")))?;
+            validate_webhook_url(wh, "secrets.webhook_url")?;
         }
         Ok(name)
     }
@@ -223,7 +236,7 @@ impl NotificationService {
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
         let public_config: ChannelPublicConfig =
             serde_json::from_str(&row.config_json).unwrap_or_default();
-        let secret_config = self.decrypt_secrets(row.secret_config_enc.as_deref())?;
+        let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
         Ok(HttpNotificationChannel {
             http: self.http.clone(),
             channel_type,
@@ -257,18 +270,17 @@ impl NotificationService {
         let config_json = serde_json::to_string(&input.config).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!("Failed serializing notification config: {e}"))
         })?;
-        let secret_enc = match input.secrets.as_ref() {
-            Some(s) => self.encrypt_secrets(s)?,
-            None => None,
-        };
+        let incoming_secrets = input.secrets.clone();
         let now = Utc::now().fixed_offset();
+        let svc = self.clone();
 
         let saved = self
             .db
             .write_tx(|tx| {
                 let name = name.clone();
                 let config_json = config_json.clone();
-                let secret_enc = secret_enc.clone();
+                let incoming_secrets = incoming_secrets.clone();
+                let svc = svc.clone();
                 Box::pin(async move {
                     let row = notification_channels::ActiveModel {
                         name: Set(name),
@@ -283,7 +295,7 @@ impl NotificationService {
                         on_download_failed: Set(input.on_download_failed),
                         on_health_issue: Set(input.on_health_issue),
                         config_json: Set(config_json),
-                        secret_config_enc: Set(secret_enc),
+                        secret_config_enc: Set(None),
                         created_at: Set(now),
                         updated_at: Set(now),
                         ..Default::default()
@@ -299,6 +311,14 @@ impl NotificationService {
                             CoreError::from(e)
                         }
                     })?;
+                    let row = if let Some(ref s) = incoming_secrets {
+                        let enc = svc.encrypt_secrets_for_id(row.id, s)?;
+                        let mut am: notification_channels::ActiveModel = row.into();
+                        am.secret_config_enc = Set(enc);
+                        am.update(tx).await?
+                    } else {
+                        row
+                    };
                     Ok::<_, CoreError>(row)
                 })
             })
@@ -337,10 +357,10 @@ impl NotificationService {
 
                     let merged_secret_enc = if let Some(ref incoming) = incoming_secrets {
                         let mut current = svc
-                            .decrypt_secrets(existing.secret_config_enc.as_deref())
+                            .decrypt_secrets_for_id(existing.id, existing.secret_config_enc.as_deref())
                             .unwrap_or_default();
                         current.merge_from(incoming);
-                        svc.encrypt_secrets(&current)?
+                        svc.encrypt_secrets_for_id(existing.id, &current)?
                     } else {
                         existing.secret_config_enc.clone()
                     };
@@ -459,8 +479,19 @@ impl NotificationService {
         row: &notification_channels::Model,
         payload: &NotificationPayload,
     ) -> Result<NotificationDispatchOutcome, CoreError> {
-        let channel = self.build_channel(row)?;
         let channel_id = NotificationChannelId::new(row.id);
+        let channel = match self.build_channel(row) {
+            Ok(c) => c,
+            Err(err) => {
+                let safe_err = redact_urls_in_text(&err.to_string());
+                return Ok(NotificationDispatchOutcome {
+                    channel_id,
+                    channel_name: row.name.clone(),
+                    ok: false,
+                    error: Some(safe_err),
+                });
+            }
+        };
         let now = Utc::now().fixed_offset();
 
         match channel.send(payload).await {
@@ -587,10 +618,65 @@ impl OutboxHandler for NotificationOutboxHandler {
             });
 
         let notif = NotificationPayload::new(event, title, message, Some(payload.clone()));
+
+        if let Some(cid) = payload.get("channel_id").and_then(Value::as_i64) {
+            let row = notification_channels::Entity::find_by_id(cid)
+                .one(self.service.db.read().conn())
+                .await?;
+            if let Some(row) = row {
+                let outcome = self.service.send_row(&row, &notif).await?;
+                if !outcome.ok {
+                    anyhow::bail!(
+                        "Notification delivery failed: {}: {}",
+                        outcome.channel_name,
+                        outcome.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            }
+            return Ok(());
+        }
+
         let outcomes = self.service.dispatch_event(&notif).await?;
-        let failures: Vec<String> = outcomes
+        let succeeded = outcomes.iter().filter(|o| o.ok).count();
+        let failed: Vec<&NotificationDispatchOutcome> =
+            outcomes.iter().filter(|o| !o.ok).collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+
+        if succeeded > 0 {
+            let failed_ids: Vec<i64> = failed.iter().map(|o| o.channel_id.as_i64()).collect();
+            let base_payload = payload.clone();
+            self.service
+                .db
+                .write_tx(|tx| {
+                    let failed_ids = failed_ids.clone();
+                    let base_payload = base_payload.clone();
+                    Box::pin(async move {
+                        for cid in failed_ids {
+                            let mut targeted = base_payload.clone();
+                            if let Some(obj) = targeted.as_object_mut() {
+                                obj.insert("channel_id".to_string(), Value::from(cid));
+                            }
+                            crate::outbox::OutboxDispatcher::enqueue_in_tx(
+                                tx,
+                                crate::outbox::OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                    dedup_key: None,
+                                    payload: targeted,
+                                },
+                            )
+                            .await?;
+                        }
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+            return Ok(());
+        }
+
+        let failures: Vec<String> = failed
             .iter()
-            .filter(|o| !o.ok)
             .map(|o| {
                 format!(
                     "{}: {}",
@@ -599,9 +685,26 @@ impl OutboxHandler for NotificationOutboxHandler {
                 )
             })
             .collect();
-        if !failures.is_empty() {
-            anyhow::bail!("Notification delivery failed: {}", failures.join("; "));
-        }
-        Ok(())
+        anyhow::bail!("Notification delivery failed: {}", failures.join("; "));
     }
+}
+
+fn validate_webhook_url(raw: &str, field: &str) -> Result<(), CoreError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| CoreError::validation(format!("Invalid URL: {e}"), Some(field)))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::validation(
+            "Webhook URL must use http or https",
+            Some(field),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(CoreError::validation(
+            "Webhook URL must include a host",
+            Some(field),
+        ));
+    }
+    marquee_integrations::http::reject_cloud_metadata_url(raw)
+        .map_err(|e| CoreError::validation(e.to_string(), Some(field)))?;
+    Ok(())
 }

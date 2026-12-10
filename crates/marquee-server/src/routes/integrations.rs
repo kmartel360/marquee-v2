@@ -80,7 +80,7 @@ impl From<MediaServerView> for MediaServerResponse {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct SaveMediaServerBody {
     pub name: String,
     pub server_type: MediaServerType,
@@ -204,7 +204,7 @@ impl From<NotificationChannelView> for NotificationChannelResponse {
     }
 }
 
-#[derive(Debug, Default, Deserialize, ToSchema)]
+#[derive(Default, Deserialize, ToSchema)]
 pub struct ChannelSecretBody {
     pub webhook_url: Option<String>,
     pub token: Option<String>,
@@ -223,7 +223,7 @@ impl From<ChannelSecretBody> for ChannelSecretConfig {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct SaveNotificationChannelBody {
     pub name: String,
     pub channel_type: NotificationChannelType,
@@ -497,7 +497,7 @@ async fn create_plex_pin(
 ) -> Result<Json<PlexPinResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let uid = principal.user_id.to_string();
-    let pin = state.runtime.media_servers.create_plex_pin(&uid, None).await?;
+    let pin = state.runtime.media_servers.create_plex_pin(&uid).await?;
     Ok(Json(pin))
 }
 

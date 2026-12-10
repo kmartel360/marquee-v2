@@ -883,6 +883,12 @@ async fn upsert_movie(
     Json(body): Json<UpsertMovieBody>,
 ) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if body.aliases.len() > 100 || body.genres.len() > 50 || body.external_ids.len() > 50 {
+        return Err(ApiError::BadRequest(
+            "aliases (max 100), genres (max 50), or external_ids (max 50) limit exceeded"
+                .to_string(),
+        ));
+    }
     let item = state
         .runtime
         .catalog
@@ -937,6 +943,12 @@ async fn upsert_series(
     Json(body): Json<UpsertSeriesBody>,
 ) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if body.aliases.len() > 100 || body.genres.len() > 50 || body.external_ids.len() > 50 {
+        return Err(ApiError::BadRequest(
+            "aliases (max 100), genres (max 50), or external_ids (max 50) limit exceeded"
+                .to_string(),
+        ));
+    }
     let item = state
         .runtime
         .catalog
@@ -1069,6 +1081,17 @@ async fn sync_media_episodes(
     Json(body): Json<SyncEpisodesBody>,
 ) -> Result<Json<EpisodeSyncResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    if body.seasons.len() > 200 {
+        return Err(ApiError::BadRequest(
+            "seasons cannot exceed 200 entries".to_string(),
+        ));
+    }
+    let total_episodes: usize = body.seasons.iter().map(|s| s.episodes.len()).sum();
+    if total_episodes > 5000 {
+        return Err(ApiError::BadRequest(
+            "total episodes cannot exceed 5000 entries".to_string(),
+        ));
+    }
     let seasons = body
         .seasons
         .into_iter()
@@ -1506,6 +1529,11 @@ async fn upsert_collection(
     Json(body): Json<UpsertCollectionBody>,
 ) -> Result<(StatusCode, Json<CollectionDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if body.parts.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "collection parts cannot exceed 500 entries".to_string(),
+        ));
+    }
     let col = state
         .runtime
         .catalog

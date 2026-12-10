@@ -15,10 +15,11 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthPrincipal, AuthProvidersSummary, OidcStartResponse, PlexLoginPinResponse,
+    AuthMethod, AuthPrincipal, AuthProvidersSummary, OidcStartResponse, PlexLoginPinResponse,
     PlexLoginPollResponse, SetupRequest,
 };
 use marquee_domain::UserId;
+use url::Url;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
@@ -26,8 +27,9 @@ use crate::middleware::{
 };
 use crate::proxy::RequestContext;
 
-const SESSION_COOKIE_MAX_AGE_DAYS: i64 = 30;
+const OIDC_STATE_COOKIE_NAME: &str = "marquee_oidc_state";
 const MAX_EMAIL_LEN: usize = 254;
+const MAX_PREFERENCES_JSON_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AuthStatusResponse {
@@ -89,14 +91,41 @@ impl From<AuthPrincipal> for PrincipalResponse {
     }
 }
 
-fn build_session_cookie(token: String, cookie_path: &str, is_https: bool) -> Cookie<'static> {
+fn build_session_cookie(
+    token: String,
+    cookie_path: &str,
+    is_https: bool,
+    lifetime_days: i64,
+) -> Cookie<'static> {
+    let days = lifetime_days.clamp(1, 365);
     Cookie::build((SESSION_COOKIE_NAME, token))
         .path(cookie_path.to_string())
-        .max_age(time::Duration::days(SESSION_COOKIE_MAX_AGE_DAYS))
+        .max_age(time::Duration::days(days))
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(is_https)
         .into()
+}
+
+fn build_oidc_state_cookie(state_val: String, cookie_path: &str, is_https: bool) -> Cookie<'static> {
+    Cookie::build((OIDC_STATE_COOKIE_NAME, state_val))
+        .path(cookie_path.to_string())
+        .max_age(time::Duration::minutes(10))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .into()
+}
+
+fn clear_oidc_state_cookie(cookie_path: &str, is_https: bool) -> Cookie<'static> {
+    let mut c = Cookie::build((OIDC_STATE_COOKIE_NAME, ""))
+        .path(cookie_path.to_string())
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .build();
+    c.make_removal();
+    c
 }
 
 fn clear_session_cookie(cookie_path: &str, is_https: bool) -> Cookie<'static> {
@@ -165,10 +194,18 @@ async fn setup(
         )
         .await?;
 
+    let lifetime_days = state
+        .runtime
+        .settings
+        .get_auth()
+        .await
+        .map(|a| a.settings.session_lifetime_days)
+        .unwrap_or(30);
     let jar = jar.add(build_session_cookie(
         raw_token,
         state.proxy.cookie_path(),
         ctx.is_https,
+        lifetime_days,
     ));
     Ok((StatusCode::CREATED, jar, Json(principal.into())))
 }
@@ -181,6 +218,7 @@ async fn setup(
     responses(
         (status = 200, description = "Authenticated session created", body = PrincipalResponse),
         (status = 401, description = "Invalid credentials", body = ErrorEnvelope),
+        (status = 403, description = "Local authentication is disabled", body = ErrorEnvelope),
         (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
@@ -190,14 +228,21 @@ async fn login(
     jar: CookieJar,
     Json(body): Json<LoginBody>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    let auth_cfg = state.runtime.settings.get_auth().await?.settings;
+    if !auth_cfg.local_auth_enabled {
+        return Err(ApiError::Forbidden(
+            "Local authentication is disabled".to_string(),
+        ));
+    }
     let (principal, raw_token) = state
         .runtime
         .auth
-        .login_local(
+        .login_local_with_ttl(
             &body.username,
             body.password.expose_secret(),
             ctx.client_ip_string(),
             ctx.user_agent,
+            Some(auth_cfg.session_lifetime_days),
         )
         .await?;
 
@@ -205,6 +250,7 @@ async fn login(
         raw_token,
         state.proxy.cookie_path(),
         ctx.is_https,
+        auth_cfg.session_lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
 }
@@ -369,14 +415,30 @@ async fn get_my_preferences(
     path = "/auth/me/preferences",
     tag = "Auth",
     request_body = Value,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Updated user UI preferences", body = Value))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Updated user UI preferences", body = Value),
+        (status = 400, description = "Preferences payload too large", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
 )]
 async fn update_my_preferences(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
     Json(prefs): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "User preferences can only be updated from an interactive session".to_string(),
+        ));
+    }
+    let serialized_len = serde_json::to_vec(&prefs).map(|b| b.len()).unwrap_or(usize::MAX);
+    if serialized_len > MAX_PREFERENCES_JSON_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "Preferences JSON must not exceed {MAX_PREFERENCES_JSON_BYTES} bytes"
+        )));
+    }
     let updated = state
         .runtime
         .iam
@@ -390,18 +452,51 @@ async fn update_my_preferences(
     path = "/auth/oidc/start",
     tag = "Auth",
     request_body = OidcStartBody,
-    responses((status = 200, description = "OIDC PKCE authorization URL", body = OidcStartDto))
+    responses(
+        (status = 200, description = "OIDC PKCE authorization URL", body = OidcStartDto),
+        (status = 400, description = "Invalid redirect_uri", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
+    )
 )]
 async fn oidc_start(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
     Json(body): Json<OidcStartBody>,
-) -> Result<Json<OidcStartDto>, ApiError> {
+) -> Result<(CookieJar, Json<OidcStartDto>), ApiError> {
+    let parsed_redirect = Url::parse(body.redirect_uri.trim())
+        .map_err(|_| ApiError::BadRequest("Invalid OIDC redirect_uri".to_string()))?;
+    if !matches!(parsed_redirect.scheme(), "http" | "https") {
+        return Err(ApiError::BadRequest(
+            "OIDC redirect_uri must use http or https".to_string(),
+        ));
+    }
+    let redirect_origin = parsed_redirect.origin().ascii_serialization();
+    let expected_origin = state
+        .proxy
+        .public_origin
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| ctx.effective_origin());
+    if let Some(expected) = expected_origin
+        && !redirect_origin.eq_ignore_ascii_case(&expected)
+    {
+        return Err(ApiError::BadRequest(
+            "OIDC redirect_uri origin does not match server origin".to_string(),
+        ));
+    }
+
     let res = state
         .runtime
         .external_auth
         .oidc_start(&body.redirect_uri)
         .await?;
-    Ok(Json(res.into()))
+    let jar = jar.add(build_oidc_state_cookie(
+        res.state.clone(),
+        state.proxy.cookie_path(),
+        ctx.is_https,
+    ));
+    Ok((jar, Json(res.into())))
 }
 
 #[utoipa::path(
@@ -409,7 +504,11 @@ async fn oidc_start(
     path = "/auth/oidc/callback",
     tag = "Auth",
     params(OidcCallbackQuery),
-    responses((status = 200, description = "OIDC login completed", body = PrincipalResponse))
+    responses(
+        (status = 200, description = "OIDC login completed", body = PrincipalResponse),
+        (status = 401, description = "Invalid or expired OIDC state", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
+    )
 )]
 async fn oidc_callback(
     State(state): State<Arc<ServerState>>,
@@ -417,16 +516,37 @@ async fn oidc_callback(
     jar: CookieJar,
     Query(q): Query<OidcCallbackQuery>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    let cookie_state = jar
+        .get(OIDC_STATE_COOKIE_NAME)
+        .map(|c| c.value().to_string());
+    if cookie_state.as_deref() != Some(q.state.as_str()) {
+        return Err(ApiError::Unauthorized(
+            "Missing or mismatched OIDC state cookie".to_string(),
+        ));
+    }
     let (principal, raw_token) = state
         .runtime
         .external_auth
         .oidc_callback(&q.state, &q.code, ctx.client_ip_string(), ctx.user_agent)
         .await?;
-    let jar = jar.add(build_session_cookie(
-        raw_token,
-        state.proxy.cookie_path(),
-        ctx.is_https,
-    ));
+    let lifetime_days = state
+        .runtime
+        .settings
+        .get_auth()
+        .await
+        .map(|a| a.settings.session_lifetime_days)
+        .unwrap_or(30);
+    let jar = jar
+        .add(clear_oidc_state_cookie(
+            state.proxy.cookie_path(),
+            ctx.is_https,
+        ))
+        .add(build_session_cookie(
+            raw_token,
+            state.proxy.cookie_path(),
+            ctx.is_https,
+            lifetime_days,
+        ));
     Ok((jar, Json(principal.into())))
 }
 
@@ -439,7 +559,7 @@ async fn oidc_callback(
 async fn plex_start(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<PlexLoginPinDto>, ApiError> {
-    let pin = state.runtime.external_auth.plex_start(None).await?;
+    let pin = state.runtime.external_auth.plex_start().await?;
     Ok(Json(pin.into()))
 }
 
@@ -462,10 +582,18 @@ async fn plex_poll(
         .plex_poll(body.pin_id, ctx.client_ip_string(), ctx.user_agent)
         .await?;
     let jar = if let Some(raw_token) = token_opt {
+        let lifetime_days = state
+            .runtime
+            .settings
+            .get_auth()
+            .await
+            .map(|a| a.settings.session_lifetime_days)
+            .unwrap_or(30);
         jar.add(build_session_cookie(
             raw_token,
             state.proxy.cookie_path(),
             ctx.is_https,
+            lifetime_days,
         ))
     } else {
         jar
@@ -499,10 +627,18 @@ async fn jellyfin_login(
             ctx.user_agent,
         )
         .await?;
+    let lifetime_days = state
+        .runtime
+        .settings
+        .get_auth()
+        .await
+        .map(|a| a.settings.session_lifetime_days)
+        .unwrap_or(30);
     let jar = jar.add(build_session_cookie(
         raw_token,
         state.proxy.cookie_path(),
         ctx.is_https,
+        lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
 }
@@ -513,7 +649,9 @@ async fn jellyfin_login(
     tag = "Auth",
     responses(
         (status = 200, description = "Forward-Auth session established", body = PrincipalResponse),
-        (status = 403, description = "Untrusted proxy or Forward-Auth disabled", body = ErrorEnvelope)
+        (status = 401, description = "Missing Forward-Auth user header", body = ErrorEnvelope),
+        (status = 403, description = "Untrusted proxy or Forward-Auth disabled", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 async fn forward_auth_login(
@@ -527,15 +665,26 @@ async fn forward_auth_login(
             "Forward-Auth headers are only accepted from trusted proxies".to_string(),
         ));
     }
-    let cfg = state.runtime.settings.get_auth().await?.settings.forward_auth;
+    let auth_cfg = state.runtime.settings.get_auth().await?.settings;
+    let cfg = auth_cfg.forward_auth;
+    if !cfg.enabled {
+        return Err(ApiError::Forbidden(
+            "Forward-Auth is disabled".to_string(),
+        ));
+    }
+    // Use the last header value appended by the trusted reverse proxy.
     let remote_user = headers
-        .get(cfg.user_header.as_str())
+        .get_all(cfg.user_header.as_str())
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::Unauthorized("Missing Forward-Auth user header".to_string()))?;
     let remote_email = headers
-        .get(cfg.email_header.as_str())
+        .get_all(cfg.email_header.as_str())
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -554,6 +703,7 @@ async fn forward_auth_login(
         raw_token,
         state.proxy.cookie_path(),
         ctx.is_https,
+        auth_cfg.session_lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
 }
@@ -566,6 +716,7 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
         .routes(routes!(plex_start))
         .routes(routes!(plex_poll))
         .routes(routes!(oidc_start))
+        .routes(routes!(oidc_callback))
         .routes(routes!(forward_auth_login))
         .route_layer(middleware::from_fn_with_state(
             rate_limiter,
@@ -578,6 +729,5 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
         .routes(routes!(logout))
         .routes(routes!(me))
         .routes(routes!(get_my_preferences, update_my_preferences))
-        .routes(routes!(oidc_callback))
         .merge(limited)
 }

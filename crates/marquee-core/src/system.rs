@@ -18,6 +18,7 @@ use marquee_domain::{JobState, OutboxState};
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::mediainfo::ffprobe_available;
 
+use crate::config_store::ConfigStore;
 use crate::crypto::SecretKeySource;
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
@@ -25,6 +26,8 @@ use crate::settings::SettingsService;
 
 pub const JOB_CONFIG_BACKUP: &str = "config_backup";
 const MAX_LOG_LINES: usize = 2000;
+const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatusView {
@@ -142,6 +145,7 @@ pub struct LogTailView {
 #[derive(Clone)]
 pub struct SystemService {
     db: DbPools,
+    config: ConfigStore,
     settings: SettingsService,
     started_at: DateTime<Utc>,
     secret_key_source: SecretKeySource,
@@ -153,6 +157,7 @@ pub struct SystemService {
 impl SystemService {
     pub fn new(
         db: DbPools,
+        config: ConfigStore,
         settings: SettingsService,
         started_at: DateTime<Utc>,
         secret_key_source: SecretKeySource,
@@ -162,6 +167,7 @@ impl SystemService {
         let log_dir = data_dir.join("logs");
         Self {
             db,
+            config,
             settings,
             started_at,
             secret_key_source,
@@ -518,10 +524,13 @@ impl SystemService {
                 .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed reading backup dir: {e}")))?
                 .flatten()
             {
-                let path = entry.path();
-                if !path.is_file() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() || ft.is_symlink() {
                     continue;
                 }
+                let path = entry.path();
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
@@ -624,11 +633,15 @@ impl SystemService {
 
     pub async fn delete_backup(&self, filename: &str) -> Result<(), CoreError> {
         let safe = Self::validate_safe_filename(filename)?;
-        let path = self.backup_dir.join(&safe);
+        if !safe.ends_with(".json") {
+            return Err(CoreError::validation(
+                "Backup filename must end with .json",
+                Some("filename"),
+            ));
+        }
+        let dir = self.backup_dir.clone();
         tokio::task::spawn_blocking(move || {
-            if !path.exists() {
-                return Err(CoreError::NotFound(format!("Backup '{safe}' not found")));
-            }
+            let path = resolve_confined_regular_file(&dir, &safe, "Backup")?;
             std::fs::remove_file(&path).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed deleting backup '{safe}': {e}"))
             })?;
@@ -640,13 +653,24 @@ impl SystemService {
 
     pub async fn restore_backup(&self, filename: &str) -> Result<BackupRestoreSummary, CoreError> {
         let safe = Self::validate_safe_filename(filename)?;
-        let path = self.backup_dir.join(&safe);
+        if !safe.ends_with(".json") {
+            return Err(CoreError::validation(
+                "Backup filename must end with .json",
+                Some("filename"),
+            ));
+        }
+        let dir = self.backup_dir.clone();
         let safe_clone = safe.clone();
         let snapshot: BackupSnapshot = tokio::task::spawn_blocking(move || {
-            if !path.exists() {
-                return Err(CoreError::NotFound(format!(
-                    "Backup '{safe_clone}' not found"
-                )));
+            let path = resolve_confined_regular_file(&dir, &safe_clone, "Backup")?;
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed stating backup '{safe_clone}': {e}"))
+            })?;
+            if meta.len() > MAX_BACKUP_BYTES {
+                return Err(CoreError::validation(
+                    format!("Backup exceeds maximum allowed size ({MAX_BACKUP_BYTES} bytes)"),
+                    Some("filename"),
+                ));
             }
             let raw = std::fs::read(&path).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed reading backup '{safe_clone}': {e}"))
@@ -657,6 +681,24 @@ impl SystemService {
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("restore_backup join failed: {e}")))??;
+
+        // Verify all encrypted settings in the backup can be decrypted with the active SecretKey
+        // before modifying the database.
+        for row in &snapshot.settings {
+            if row.encrypted {
+                self.config
+                    .can_decrypt_setting(&row.key, &row.value_text)
+                    .map_err(|_| {
+                        CoreError::validation(
+                            format!(
+                                "Encrypted setting '{}' in backup cannot be decrypted with the current SECRET_KEY",
+                                row.key
+                            ),
+                            Some("filename"),
+                        )
+                    })?;
+            }
+        }
 
         let now = Utc::now().fixed_offset();
         let count = snapshot.settings.len();
@@ -692,6 +734,8 @@ impl SystemService {
             })
             .await?;
 
+        self.config.invalidate_all();
+
         Ok(BackupRestoreSummary {
             filename: safe,
             settings_restored: count,
@@ -709,10 +753,13 @@ impl SystemService {
                 .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed reading log dir: {e}")))?
                 .flatten()
             {
-                let path = entry.path();
-                if !path.is_file() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() || ft.is_symlink() {
                     continue;
                 }
+                let path = entry.path();
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
@@ -754,7 +801,7 @@ impl SystemService {
                 total_matched: 0,
             });
         };
-        let path = self.log_dir.join(&fname);
+        let dir = self.log_dir.clone();
         let level_upper = level_filter
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -762,14 +809,40 @@ impl SystemService {
         let fname_clone = fname.clone();
 
         tokio::task::spawn_blocking(move || {
-            if !path.exists() {
-                return Err(CoreError::NotFound(format!(
-                    "Log file '{fname_clone}' not found"
-                )));
-            }
-            let content = std::fs::read_to_string(&path).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed reading log '{fname_clone}': {e}"))
+            use std::io::{Read, Seek, SeekFrom};
+
+            let path = resolve_confined_regular_file(&dir, &fname_clone, "Log file")?;
+            let mut file = std::fs::File::open(&path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed opening log '{fname_clone}': {e}"))
             })?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("Failed stating log '{fname_clone}': {e}"))
+                })?
+                .len();
+            let truncated = file_len > MAX_LOG_TAIL_BYTES;
+            if truncated {
+                file.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)))
+                    .map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed seeking log '{fname_clone}': {e}"
+                        ))
+                    })?;
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_LOG_TAIL_BYTES)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("Failed reading log '{fname_clone}': {e}"))
+                })?;
+            let raw = String::from_utf8_lossy(&buf);
+            // If we seeked mid-line into a large file, drop the first partial line.
+            let content = if truncated {
+                raw.split_once('\n').map(|(_, rest)| rest).unwrap_or(&raw)
+            } else {
+                &raw
+            };
             let matched: Vec<String> = content
                 .lines()
                 .filter(|line| {
@@ -794,11 +867,52 @@ impl SystemService {
     }
 }
 
+fn resolve_confined_regular_file(
+    dir: &Path,
+    safe_filename: &str,
+    label: &str,
+) -> Result<PathBuf, CoreError> {
+    let candidate = dir.join(safe_filename);
+    let meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::NotFound(format!(
+                "{label} '{safe_filename}' not found"
+            )));
+        }
+        Err(e) => {
+            return Err(CoreError::Internal(anyhow::anyhow!(
+                "Failed inspecting {label} '{safe_filename}': {e}"
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CoreError::validation(
+            format!("{label} '{safe_filename}' must be a regular non-symlink file"),
+            Some("filename"),
+        ));
+    }
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!("Failed canonicalizing directory: {e}"))
+    })?;
+    let canon_file = std::fs::canonicalize(&candidate).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!("Failed canonicalizing {label}: {e}"))
+    })?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(CoreError::validation(
+            format!("{label} '{safe_filename}' escapes its confined directory"),
+            Some("filename"),
+        ));
+    }
+    Ok(canon_file)
+}
+
 fn probe_disk_usage(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         let output = std::process::Command::new("df")
             .arg("-Pk")
+            .arg("--")
             .arg(path)
             .output()
             .ok()?;
@@ -808,11 +922,16 @@ fn probe_disk_usage(path: &Path) -> Option<(u64, u64)> {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let data_line = stdout.lines().nth(1)?;
         let cols: Vec<&str> = data_line.split_whitespace().collect();
-        if cols.len() < 4 {
+        // Locate the `<N>%` capacity column so filesystem or mount paths containing spaces
+        // cannot shift the numeric 1024-blocks / Used / Available columns.
+        let cap_idx = cols
+            .iter()
+            .position(|c| c.ends_with('%') && c[..c.len() - 1].parse::<u64>().is_ok())?;
+        if cap_idx < 3 {
             return None;
         }
-        let total_kb = cols[1].parse::<u64>().ok()?;
-        let avail_kb = cols[3].parse::<u64>().ok()?;
+        let total_kb = cols[cap_idx - 3].parse::<u64>().ok()?;
+        let avail_kb = cols[cap_idx - 1].parse::<u64>().ok()?;
         Some((total_kb.saturating_mul(1024), avail_kb.saturating_mul(1024)))
     }
     #[cfg(not(unix))]

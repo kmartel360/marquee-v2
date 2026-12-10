@@ -215,13 +215,113 @@ impl IamService {
     }
 
     pub async fn list_users(&self) -> Result<Vec<UserView>, CoreError> {
+        let conn = self.db.read().conn();
         let rows = users::Entity::find()
             .order_by_asc(users::Column::Username)
-            .all(self.db.read().conn())
+            .all(conn)
             .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Batch-load all roles, permissions, overrides, and external identities in 5 constant queries.
+        let all_roles = roles::Entity::find().all(conn).await?;
+        let role_name_by_id: HashMap<i64, String> =
+            all_roles.into_iter().map(|r| (r.id, r.name)).collect();
+
+        let all_role_perms = role_permissions::Entity::find().all(conn).await?;
+        let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
+        for rp in all_role_perms {
+            perms_by_role
+                .entry(rp.role_id)
+                .or_default()
+                .push(rp.permission);
+        }
+
+        let all_user_roles = user_roles::Entity::find().all(conn).await?;
+        let mut roles_by_user: HashMap<String, Vec<i64>> = HashMap::new();
+        for ur in all_user_roles {
+            roles_by_user.entry(ur.user_id).or_default().push(ur.role_id);
+        }
+
+        let all_overrides = user_permission_overrides::Entity::find().all(conn).await?;
+        let mut overrides_by_user: HashMap<String, Vec<PermissionOverrideInput>> = HashMap::new();
+        for o in all_overrides {
+            if let Ok(effect) = o.effect.parse::<PermissionEffect>() {
+                overrides_by_user
+                    .entry(o.user_id)
+                    .or_default()
+                    .push(PermissionOverrideInput {
+                        permission: o.permission,
+                        effect,
+                    });
+            }
+        }
+
+        let all_identities = user_identities::Entity::find()
+            .order_by_asc(user_identities::Column::Id)
+            .all(conn)
+            .await?;
+        let mut identities_by_user: HashMap<String, Vec<UserIdentityView>> = HashMap::new();
+        for r in all_identities {
+            identities_by_user
+                .entry(r.user_id)
+                .or_default()
+                .push(UserIdentityView {
+                    id: UserIdentityId::new(r.id),
+                    provider: r.provider,
+                    provider_subject: r.provider_subject,
+                    created_at: r.created_at.with_timezone(&Utc),
+                });
+        }
+
         let mut out = Vec::with_capacity(rows.len());
-        for u in &rows {
-            out.push(self.build_user_view(u).await?);
+        for user in rows {
+            let uid: UserId = user
+                .id
+                .parse()
+                .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid user UUID: {e}")))?;
+            let rids = roles_by_user.remove(&user.id).unwrap_or_default();
+            let mut role_names = BTreeSet::new();
+            let mut effective_perms = BTreeSet::new();
+            for rid in rids {
+                if let Some(name) = role_name_by_id.get(&rid) {
+                    role_names.insert(name.clone());
+                }
+                if let Some(perms) = perms_by_role.get(&rid) {
+                    for p in perms {
+                        effective_perms.insert(p.clone());
+                    }
+                }
+            }
+            let overrides = overrides_by_user.remove(&user.id).unwrap_or_default();
+            for ov in &overrides {
+                match ov.effect {
+                    PermissionEffect::Grant => {
+                        effective_perms.insert(ov.permission.clone());
+                    }
+                    PermissionEffect::Deny => {
+                        effective_perms.remove(&ov.permission);
+                    }
+                }
+            }
+            let identities = identities_by_user.remove(&user.id).unwrap_or_default();
+            out.push(UserView {
+                id: uid,
+                username: user.username,
+                email: user.email,
+                disabled: user.disabled,
+                has_local_password: user
+                    .password_hash
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+                roles: role_names.into_iter().collect(),
+                permissions: effective_perms.into_iter().collect(),
+                overrides,
+                identities,
+                created_at: user.created_at.with_timezone(&Utc),
+                updated_at: user.updated_at.with_timezone(&Utc),
+            });
         }
         Ok(out)
     }
@@ -258,7 +358,13 @@ impl IamService {
         };
         let new_id = UserId::new_v7();
         let now = Utc::now().fixed_offset();
-        let role_ids: Vec<i64> = input.role_ids.into_iter().map(|r| r.as_i64()).collect();
+        let mut seen_roles = BTreeSet::new();
+        let role_ids: Vec<i64> = input
+            .role_ids
+            .into_iter()
+            .map(|r| r.as_i64())
+            .filter(|rid| seen_roles.insert(*rid))
+            .collect();
         let actor_str = actor_id.map(|u| u.to_string());
 
         let saved = self
@@ -392,6 +498,8 @@ impl IamService {
                             .map(str::to_string);
                         am.email = Set(cleaned);
                     }
+                    let should_revoke_sessions =
+                        new_pw_hash.is_some() || input_disabled == Some(true);
                     if let Some(hash) = new_pw_hash {
                         am.password_hash = Set(Some(hash));
                     }
@@ -408,13 +516,25 @@ impl IamService {
                         }
                     })?;
 
+                    if should_revoke_sessions {
+                        sessions::Entity::delete_many()
+                            .filter(sessions::Column::UserId.eq(&uid_str))
+                            .exec(tx)
+                            .await?;
+                    }
+
                     if let Some(new_roles) = input_role_ids {
                         user_roles::Entity::delete_many()
                             .filter(user_roles::Column::UserId.eq(&uid_str))
                             .exec(tx)
                             .await?;
+                        let mut seen = BTreeSet::new();
                         for r in new_roles {
-                            let exists = roles::Entity::find_by_id(r.as_i64())
+                            let rid = r.as_i64();
+                            if !seen.insert(rid) {
+                                continue;
+                            }
+                            let exists = roles::Entity::find_by_id(rid)
                                 .one(tx)
                                 .await?
                                 .is_some();
@@ -426,7 +546,7 @@ impl IamService {
                             }
                             user_roles::ActiveModel {
                                 user_id: Set(uid_str.clone()),
-                                role_id: Set(r.as_i64()),
+                                role_id: Set(rid),
                                 source: Set("manual".to_string()),
                             }
                             .insert(tx)
@@ -495,14 +615,24 @@ impl IamService {
         overrides: Vec<PermissionOverrideInput>,
         actor_id: Option<UserId>,
     ) -> Result<UserView, CoreError> {
-        for ov in &overrides {
+        let mut deduped = std::collections::BTreeMap::new();
+        for ov in overrides {
             if !ALL_PERMISSIONS.contains(&ov.permission.as_str()) {
                 return Err(CoreError::validation(
                     format!("Unknown permission '{}'", ov.permission),
                     Some("overrides"),
                 ));
             }
+            deduped.insert(ov.permission, ov.effect);
         }
+        let denies_critical_admin = deduped.iter().any(|(perm, eff)| {
+            *eff == PermissionEffect::Deny
+                && matches!(perm.as_str(), "system.users" | "system.settings")
+        });
+        let overrides: Vec<PermissionOverrideInput> = deduped
+            .into_iter()
+            .map(|(permission, effect)| PermissionOverrideInput { permission, effect })
+            .collect();
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
         self.db
@@ -517,6 +647,9 @@ impl IamService {
                         .is_some();
                     if !exists {
                         return Err(CoreError::NotFound(format!("User {id} not found")));
+                    }
+                    if denies_critical_admin {
+                        ensure_not_last_admin(tx, id).await?;
                     }
                     user_permission_overrides::Entity::delete_many()
                         .filter(user_permission_overrides::Column::UserId.eq(&uid_str))

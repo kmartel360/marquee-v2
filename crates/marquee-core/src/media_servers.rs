@@ -95,6 +95,7 @@ pub struct MediaServerService {
     http: HttpClientFactory,
     plex_discovery: PlexDiscoveryStore,
     plex_client_id: String,
+    plex_api_base: String,
 }
 
 impl MediaServerService {
@@ -109,7 +110,13 @@ impl MediaServerService {
             http,
             plex_discovery: PlexDiscoveryStore::new(),
             plex_client_id: format!("marquee-{}", Uuid::new_v4()),
+            plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
         }
+    }
+
+    pub fn with_plex_api_base(mut self, base: impl Into<String>) -> Self {
+        self.plex_api_base = base.into().trim_end_matches('/').to_string();
+        self
     }
 
     pub fn plex_discovery(&self) -> &PlexDiscoveryStore {
@@ -191,24 +198,36 @@ impl MediaServerService {
         Ok(None)
     }
 
-    fn encrypt_token(&self, token: &str) -> Result<Option<String>, CoreError> {
+    fn row_aad(id: i64) -> Vec<u8> {
+        format!("media_servers:{id}:api_token").into_bytes()
+    }
+
+    fn encrypt_token_for_id(&self, id: i64, token: &str) -> Result<Option<String>, CoreError> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let enc = self
-            .secret_key
-            .encrypt_with_aad(trimmed, MEDIA_SERVER_TOKEN_AAD)?;
+        let aad = Self::row_aad(id);
+        let enc = self.secret_key.encrypt_with_aad(trimmed, &aad)?;
         Ok(Some(enc))
     }
 
-    fn decrypt_token(&self, enc: Option<&str>) -> Result<SecretString, CoreError> {
+    fn decrypt_token_for_id(
+        &self,
+        id: i64,
+        enc: Option<&str>,
+    ) -> Result<SecretString, CoreError> {
         let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
             return Err(CoreError::validation(
                 "Media server has no API token configured",
                 Some("api_token"),
             ));
         };
+        let aad = Self::row_aad(id);
+        if let Ok(dec) = self.secret_key.decrypt_with_aad(cipher, &aad) {
+            return Ok(dec);
+        }
+        // Fallback for legacy static-AAD ciphertexts.
         let dec = self
             .secret_key
             .decrypt_with_aad(cipher, MEDIA_SERVER_TOKEN_AAD)?;
@@ -218,7 +237,7 @@ impl MediaServerService {
     fn build_client(&self, row: &media_servers::Model) -> Result<HttpMediaServerClient, CoreError> {
         let server_type = MediaServerType::from_str(&row.server_type)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
-        let api_token = self.decrypt_token(row.api_token_enc.as_deref())?;
+        let api_token = self.decrypt_token_for_id(row.id, row.api_token_enc.as_deref())?;
         let path_mappings: Vec<PathMapping> =
             serde_json::from_str(&row.path_mappings_json).unwrap_or_default();
         Ok(HttpMediaServerClient {
@@ -254,27 +273,25 @@ impl MediaServerService {
     ) -> Result<MediaServerView, CoreError> {
         let (name, base_url) = Self::validate_input(&input)?;
         let token_opt = self.resolve_incoming_token(actor_user_id, &input).await?;
-        let api_token_enc = match token_opt {
-            Some(tok) => self.encrypt_token(&tok)?,
-            None => None,
-        };
         let mappings_json = serde_json::to_string(&input.path_mappings)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Failed serializing path_mappings: {e}")))?;
         let now = Utc::now().fixed_offset();
+        let svc = self.clone();
 
         let saved = self
             .db
             .write_tx(|tx| {
                 let name = name.clone();
                 let base_url = base_url.clone();
-                let api_token_enc = api_token_enc.clone();
+                let token_opt = token_opt.clone();
                 let mappings_json = mappings_json.clone();
+                let svc = svc.clone();
                 Box::pin(async move {
                     let row = media_servers::ActiveModel {
                         name: Set(name),
                         server_type: Set(input.server_type.as_str().to_string()),
                         base_url: Set(base_url),
-                        api_token_enc: Set(api_token_enc),
+                        api_token_enc: Set(None),
                         allow_insecure_tls: Set(input.allow_insecure_tls),
                         enabled: Set(input.enabled),
                         notify_on_import: Set(input.notify_on_import),
@@ -295,6 +312,14 @@ impl MediaServerService {
                             CoreError::from(e)
                         }
                     })?;
+                    let row = if let Some(tok) = token_opt {
+                        let enc = svc.encrypt_token_for_id(row.id, &tok)?;
+                        let mut am: media_servers::ActiveModel = row.into();
+                        am.api_token_enc = Set(enc);
+                        am.update(tx).await?
+                    } else {
+                        row
+                    };
                     Ok::<_, CoreError>(row)
                 })
             })
@@ -312,7 +337,7 @@ impl MediaServerService {
         let (name, base_url) = Self::validate_input(&input)?;
         let token_opt = self.resolve_incoming_token(actor_user_id, &input).await?;
         let new_token_enc = match token_opt {
-            Some(tok) => Some(self.encrypt_token(&tok)?),
+            Some(tok) => Some(self.encrypt_token_for_id(id.as_i64(), &tok)?),
             None => None,
         };
         let mappings_json = serde_json::to_string(&input.path_mappings)
@@ -443,6 +468,28 @@ impl MediaServerService {
         actor_user_id: Option<&str>,
     ) -> Result<MediaServerTestResult, CoreError> {
         let (_name, base_url) = Self::validate_input(&input)?;
+        if input
+            .plex_discovery_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            if input.server_type != MediaServerType::Plex {
+                return Err(CoreError::validation(
+                    "plex_discovery_token can only be used with Plex media servers",
+                    Some("plex_discovery_token"),
+                ));
+            }
+            if input
+                .plex_machine_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(CoreError::validation(
+                    "plex_machine_id is required when testing with plex_discovery_token",
+                    Some("plex_machine_id"),
+                ));
+            }
+        }
         let token = self
             .resolve_incoming_token(actor_user_id, &input)
             .await?
@@ -513,13 +560,24 @@ impl MediaServerService {
         path: Option<&str>,
         event: MediaServerEvent,
     ) -> Result<MediaServerRefreshOutcome, CoreError> {
-        let client = self.build_client(row)?;
+        let server_id = MediaServerId::new(row.id);
+        let client = match self.build_client(row) {
+            Ok(c) => c,
+            Err(err) => {
+                let safe_err = redact_urls_in_text(&err.to_string());
+                return Ok(MediaServerRefreshOutcome {
+                    server_id,
+                    server_name: row.name.clone(),
+                    ok: false,
+                    message: safe_err,
+                });
+            }
+        };
         let res = match path {
             Some(p) if !p.trim().is_empty() => client.refresh_path(p, event).await,
             _ => client.refresh_all().await,
         };
         let now = Utc::now().fixed_offset();
-        let server_id = MediaServerId::new(row.id);
 
         match res {
             Ok(msg) => {
@@ -578,20 +636,12 @@ impl MediaServerService {
         }
     }
 
-    pub async fn create_plex_pin(
-        &self,
-        user_id: &str,
-        api_base_url: Option<&str>,
-    ) -> Result<PlexPinResponse, CoreError> {
-        let base = api_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_PLEX_API_BASE);
+    pub async fn create_plex_pin(&self, user_id: &str) -> Result<PlexPinResponse, CoreError> {
         create_discovery_pin(
             &self.http,
             &self.plex_discovery,
             user_id,
-            base,
+            &self.plex_api_base,
             &self.plex_client_id,
         )
         .await
@@ -637,15 +687,67 @@ impl OutboxHandler for MediaServerOutboxHandler {
             "delete" | "on_delete" => MediaServerEvent::Delete,
             _ => MediaServerEvent::Import,
         };
+        let target_server_id = payload
+            .get("server_id")
+            .and_then(Value::as_i64)
+            .map(MediaServerId::new);
+
+        if let Some(sid) = target_server_id {
+            let outcome = self.service.refresh_server(sid, path, event).await?;
+            if !outcome.ok {
+                anyhow::bail!(
+                    "Media server refresh failed: {}: {}",
+                    outcome.server_name,
+                    outcome.message
+                );
+            }
+            return Ok(());
+        }
+
         let outcomes = self.service.refresh_all(path, event).await?;
-        let failures: Vec<String> = outcomes
+        let succeeded = outcomes.iter().filter(|o| o.ok).count();
+        let failed: Vec<&MediaServerRefreshOutcome> = outcomes.iter().filter(|o| !o.ok).collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+
+        // On partial failure, enqueue targeted per-server retries so already-succeeded servers
+        // are not re-refreshed on backoff retry.
+        if succeeded > 0 {
+            let failed_ids: Vec<i64> = failed.iter().map(|o| o.server_id.as_i64()).collect();
+            let base_payload = payload.clone();
+            self.service
+                .db
+                .write_tx(|tx| {
+                    let failed_ids = failed_ids.clone();
+                    let base_payload = base_payload.clone();
+                    Box::pin(async move {
+                        for sid in failed_ids {
+                            let mut targeted = base_payload.clone();
+                            if let Some(obj) = targeted.as_object_mut() {
+                                obj.insert("server_id".to_string(), Value::from(sid));
+                            }
+                            crate::outbox::OutboxDispatcher::enqueue_in_tx(
+                                tx,
+                                crate::outbox::OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                    dedup_key: None,
+                                    payload: targeted,
+                                },
+                            )
+                            .await?;
+                        }
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+            return Ok(());
+        }
+
+        let failures: Vec<String> = failed
             .iter()
-            .filter(|o| !o.ok)
             .map(|o| format!("{}: {}", o.server_name, o.message))
             .collect();
-        if !failures.is_empty() {
-            anyhow::bail!("Media server refresh failed: {}", failures.join("; "));
-        }
-        Ok(())
+        anyhow::bail!("Media server refresh failed: {}", failures.join("; "));
     }
 }

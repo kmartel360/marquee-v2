@@ -764,6 +764,7 @@ async fn wanted_missing(
         .wanted_missing(WantedFilter {
             library_id: params.library_id.map(LibraryId::new),
             media_type: params.media_type,
+            media_types: None,
             include_unreleased: params.include_unreleased,
             page: params.page,
             page_size: params.page_size,
@@ -794,6 +795,7 @@ async fn wanted_cutoff(
         .wanted_cutoff(WantedFilter {
             library_id: params.library_id.map(LibraryId::new),
             media_type: params.media_type,
+            media_types: None,
             include_unreleased: params.include_unreleased,
             page: params.page,
             page_size: params.page_size,

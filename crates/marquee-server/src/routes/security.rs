@@ -50,10 +50,19 @@ pub struct CreateApiKeyBody {
     pub scopes: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct CreatedApiKeyResponse {
     pub key: ApiKeyResponse,
     pub raw_key: String,
+}
+
+impl std::fmt::Debug for CreatedApiKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedApiKeyResponse")
+            .field("key", &self.key)
+            .field("raw_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn require_session_auth(method: AuthMethod) -> Result<(), ApiError> {

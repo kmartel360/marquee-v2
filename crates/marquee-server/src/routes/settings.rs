@@ -248,7 +248,7 @@ impl From<AuthSettingsView> for AuthSettingsResponse {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct UpdateAuthSettingsBody {
     pub local_auth_enabled: bool,
     pub session_lifetime_days: i64,

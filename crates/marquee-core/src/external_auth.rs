@@ -2,17 +2,19 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use moka::future::Cache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 use url::Url;
 use uuid::Uuid;
 
 use marquee_db::{
     DbPools,
-    entities::{roles, user_identities, user_roles, users},
+    entities::{roles, sessions, settings as settings_entity, user_identities, user_roles, users},
 };
 use marquee_domain::UserId;
 use marquee_integrations::http::{
@@ -26,6 +28,7 @@ use crate::error::CoreError;
 use crate::settings::SettingsService;
 
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
+const PLEX_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthProvidersSummary {
@@ -62,8 +65,10 @@ struct PendingOidcState {
     code_verifier: String,
     nonce: String,
     redirect_uri: String,
+    expected_issuer: String,
     token_endpoint: String,
     userinfo_endpoint: Option<String>,
+    jwks_uri: Option<String>,
     allow_insecure_tls: bool,
 }
 
@@ -76,10 +81,14 @@ struct PendingPlexLoginPin {
 
 #[derive(Deserialize)]
 struct OidcDiscoveryDoc {
+    #[serde(default)]
+    issuer: Option<String>,
     authorization_endpoint: String,
     token_endpoint: String,
     #[serde(default)]
     userinfo_endpoint: Option<String>,
+    #[serde(default)]
+    jwks_uri: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,8 +118,10 @@ pub struct ExternalAuthService {
     settings: SettingsService,
     http: HttpClientFactory,
     oidc_states: Cache<String, PendingOidcState>,
+    jwks_cache: Cache<String, JwkSet>,
     plex_pins: Cache<i64, PendingPlexLoginPin>,
-    plex_client_id: String,
+    plex_client_id: std::sync::Arc<OnceCell<String>>,
+    plex_api_base: String,
 }
 
 impl ExternalAuthService {
@@ -129,12 +140,73 @@ impl ExternalAuthService {
                 .max_capacity(1000)
                 .time_to_live(Duration::from_secs(600))
                 .build(),
+            jwks_cache: Cache::builder()
+                .max_capacity(32)
+                .time_to_live(Duration::from_secs(900))
+                .build(),
             plex_pins: Cache::builder()
                 .max_capacity(500)
                 .time_to_live(Duration::from_secs(600))
                 .build(),
-            plex_client_id: format!("marquee-auth-{}", Uuid::new_v4()),
+            plex_client_id: std::sync::Arc::new(OnceCell::new()),
+            plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
         }
+    }
+
+    /// Override the Plex API base URL (intended for integration tests using wiremock).
+    pub fn with_plex_api_base(mut self, base_url: impl Into<String>) -> Self {
+        self.plex_api_base = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    async fn plex_client_id(&self) -> Result<String, CoreError> {
+        let id = self
+            .plex_client_id
+            .get_or_try_init(|| async {
+                if let Some(row) = settings_entity::Entity::find_by_id(PLEX_CLIENT_ID_SETTING_KEY)
+                    .one(self.db.read().conn())
+                    .await?
+                {
+                    let trimmed = row.value_text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        return Ok::<String, CoreError>(trimmed);
+                    }
+                }
+                let generated = format!("marquee-auth-{}", Uuid::new_v4());
+                let gen_clone = generated.clone();
+                let now = Utc::now().fixed_offset();
+                let stored = self
+                    .db
+                    .write_tx(|tx| {
+                        let gen_clone = gen_clone.clone();
+                        Box::pin(async move {
+                            if let Some(row) =
+                                settings_entity::Entity::find_by_id(PLEX_CLIENT_ID_SETTING_KEY)
+                                    .one(tx)
+                                    .await?
+                            {
+                                let trimmed = row.value_text.trim().to_string();
+                                if !trimmed.is_empty() {
+                                    return Ok::<String, CoreError>(trimmed);
+                                }
+                            }
+                            settings_entity::ActiveModel {
+                                key: Set(PLEX_CLIENT_ID_SETTING_KEY.to_string()),
+                                schema_version: Set(1),
+                                value_text: Set(gen_clone.clone()),
+                                encrypted: Set(false),
+                                updated_at: Set(now),
+                            }
+                            .insert(tx)
+                            .await?;
+                            Ok(gen_clone)
+                        })
+                    })
+                    .await?;
+                Ok(stored)
+            })
+            .await?;
+        Ok(id.clone())
     }
 
     pub async fn list_providers(&self) -> Result<AuthProvidersSummary, CoreError> {
@@ -207,6 +279,22 @@ impl ExternalAuthService {
         let mut auth_url = Url::parse(&doc.authorization_endpoint).map_err(|e| {
             CoreError::External(format!("Invalid OIDC authorization_endpoint: {e}"))
         })?;
+        if !matches!(auth_url.scheme(), "http" | "https") {
+            return Err(CoreError::External(
+                "OIDC authorization_endpoint must use http or https".into(),
+            ));
+        }
+        let expected_issuer = if let Some(ref doc_issuer) = doc.issuer {
+            let trimmed_doc = doc_issuer.trim().trim_end_matches('/');
+            if !trimmed_doc.is_empty() && trimmed_doc != issuer {
+                return Err(CoreError::External(format!(
+                    "OIDC discovery issuer '{trimmed_doc}' does not match configured issuer '{issuer}'"
+                )));
+            }
+            doc_issuer.trim().to_string()
+        } else {
+            issuer.to_string()
+        };
         auth_url
             .query_pairs_mut()
             .append_pair("response_type", "code")
@@ -225,8 +313,10 @@ impl ExternalAuthService {
                     code_verifier,
                     nonce,
                     redirect_uri: redirect_uri.trim().to_string(),
+                    expected_issuer,
                     token_endpoint: doc.token_endpoint,
                     userinfo_endpoint: doc.userinfo_endpoint,
+                    jwks_uri: doc.jwks_uri,
                     allow_insecure_tls: cfg.oidc.allow_insecure_tls,
                 },
             )
@@ -295,8 +385,28 @@ impl ExternalAuthService {
             .await
             .map_err(|e| CoreError::External(format!("Invalid OIDC token response: {e}")))?;
 
-        // Prefer UserInfo endpoint (authenticated over TLS with access_token) so we don't rely on
-        // unverified JWT payload decoding; fall back to ID token payload check only if userinfo is absent.
+        // Cryptographically verify id_token whenever present (signature via jwks_uri, iss, aud, exp, nonce).
+        let verified_id_claims = if let Some(ref id_tok) = token.id_token {
+            let jwks_uri = pending.jwks_uri.as_deref().ok_or_else(|| {
+                CoreError::External(
+                    "OIDC discovery document missing jwks_uri required to verify id_token".into(),
+                )
+            })?;
+            Some(
+                self.verify_oidc_id_token(
+                    &client,
+                    jwks_uri,
+                    id_tok,
+                    &pending.expected_issuer,
+                    cfg.oidc.client_id.trim(),
+                    &pending.nonce,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let claims: OidcClaims = if let Some(ref userinfo_url) = pending.userinfo_endpoint {
             reject_cloud_metadata_url(userinfo_url)
                 .map_err(|e| CoreError::External(e.to_string()))?;
@@ -314,15 +424,28 @@ impl ExternalAuthService {
                     ui_res.status()
                 )));
             }
-            read_limited_json(ui_res, DEFAULT_MAX_RESPONSE_BYTES)
+            let mut ui_claims: OidcClaims = read_limited_json(ui_res, DEFAULT_MAX_RESPONSE_BYTES)
                 .await
-                .map_err(|e| CoreError::External(format!("Invalid OIDC userinfo JSON: {e}")))?
-        } else if let Some(ref id_tok) = token.id_token {
-            let parsed = decode_jwt_payload_claims(id_tok)?;
-            if parsed.nonce.as_deref() != Some(pending.nonce.as_str()) {
-                return Err(CoreError::Unauthorized("OIDC nonce mismatch".into()));
+                .map_err(|e| CoreError::External(format!("Invalid OIDC userinfo JSON: {e}")))?;
+            if let Some(id_claims) = verified_id_claims {
+                if ui_claims.sub != id_claims.sub {
+                    return Err(CoreError::Unauthorized(
+                        "OIDC userinfo subject does not match verified id_token subject".into(),
+                    ));
+                }
+                if ui_claims.preferred_username.is_none() {
+                    ui_claims.preferred_username = id_claims.preferred_username;
+                }
+                if ui_claims.name.is_none() {
+                    ui_claims.name = id_claims.name;
+                }
+                if ui_claims.email.is_none() {
+                    ui_claims.email = id_claims.email;
+                }
             }
-            parsed
+            ui_claims
+        } else if let Some(id_claims) = verified_id_claims {
+            id_claims
         } else {
             return Err(CoreError::External(
                 "OIDC provider returned neither userinfo_endpoint nor id_token".into(),
@@ -355,23 +478,16 @@ impl ExternalAuthService {
     // Plex PIN Login
     // -----------------------------------------------------------------------
 
-    pub async fn plex_start(
-        &self,
-        api_base_url: Option<&str>,
-    ) -> Result<PlexLoginPinResponse, CoreError> {
+    pub async fn plex_start(&self) -> Result<PlexLoginPinResponse, CoreError> {
         let cfg = self.settings.get_auth().await?.settings;
         if !cfg.plex.enabled {
             return Err(CoreError::Forbidden("Plex authentication is disabled".into()));
         }
-        let base = api_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_PLEX_API_BASE)
-            .trim_end_matches('/')
-            .to_string();
+        let base = self.plex_api_base.clone();
         reject_cloud_metadata_url(&base)
-            .map_err(|e| CoreError::validation(e.to_string(), Some("api_base_url")))?;
+            .map_err(|e| CoreError::External(e.to_string()))?;
 
+        let client_identifier = self.plex_client_id().await?;
         let client = self
             .http
             .get_or_build_no_redirects(false, None)
@@ -384,7 +500,7 @@ impl ExternalAuthService {
             .header("Accept", "application/json")
             .header("X-Plex-Product", "Marquee")
             .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
-            .header("X-Plex-Client-Identifier", &self.plex_client_id)
+            .header("X-Plex-Client-Identifier", &client_identifier)
             .send()
             .await
             .map_err(|e| CoreError::External(format!("Plex PIN request failed: {}", e.without_url())))?;
@@ -408,14 +524,14 @@ impl ExternalAuthService {
                 pin.id,
                 PendingPlexLoginPin {
                     code: pin.code.clone(),
-                    client_identifier: self.plex_client_id.clone(),
+                    client_identifier: client_identifier.clone(),
                     api_base_url: base,
                 },
             )
             .await;
 
         let mut qs = url::form_urlencoded::Serializer::new(String::new());
-        qs.append_pair("clientID", &self.plex_client_id)
+        qs.append_pair("clientID", &client_identifier)
             .append_pair("code", &pin.code)
             .append_pair("context[device][product]", "Marquee");
         let auth_url = format!("https://app.plex.tv/auth#?{}", qs.finish());
@@ -484,6 +600,75 @@ impl ExternalAuthService {
         };
 
         self.plex_pins.invalidate(&pin_id).await;
+
+        if cfg.plex.require_server_access || !cfg.plex.allowed_machine_ids.is_empty() {
+            let resources_url = format!(
+                "{}/api/v2/resources?includeHttps=1&includeRelay=1",
+                pending.api_base_url
+            );
+            let rres = client
+                .get(&resources_url)
+                .header("Accept", "application/json")
+                .header("X-Plex-Token", &auth_token)
+                .header("X-Plex-Product", "Marquee")
+                .header("X-Plex-Client-Identifier", &pending.client_identifier)
+                .send()
+                .await
+                .map_err(|e| {
+                    CoreError::External(format!(
+                        "Plex resources lookup failed: {}",
+                        e.without_url()
+                    ))
+                })?;
+            if !rres.status().is_success() {
+                return Err(CoreError::Forbidden(format!(
+                    "Unable to verify Plex server access (HTTP {})",
+                    rres.status()
+                )));
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PlexResource {
+                client_identifier: String,
+                #[serde(default)]
+                provides: Option<String>,
+            }
+            let resources: Vec<PlexResource> =
+                read_limited_json(rres, DEFAULT_MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| CoreError::External(format!("Invalid Plex resources JSON: {e}")))?;
+            let server_ids: Vec<&str> = resources
+                .iter()
+                .filter(|r| {
+                    r.provides
+                        .as_deref()
+                        .unwrap_or("")
+                        .split(',')
+                        .any(|p| p.trim().eq_ignore_ascii_case("server"))
+                })
+                .map(|r| r.client_identifier.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if !cfg.plex.allowed_machine_ids.is_empty() {
+                let allowed = cfg.plex.allowed_machine_ids.iter().any(|allowed_id| {
+                    let target = allowed_id.trim();
+                    !target.is_empty()
+                        && server_ids
+                            .iter()
+                            .any(|sid| sid.eq_ignore_ascii_case(target))
+                });
+                if !allowed {
+                    return Err(CoreError::Forbidden(
+                        "Plex account does not have access to an allowed Plex server".into(),
+                    ));
+                }
+            } else if server_ids.is_empty() {
+                return Err(CoreError::Forbidden(
+                    "Plex account does not have access to any Plex server".into(),
+                ));
+            }
+        }
 
         let user_url = format!("{}/api/v2/user", pending.api_base_url);
         let ures = client
@@ -575,6 +760,7 @@ impl ExternalAuthService {
             .await
             .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
 
+        let device_id = self.plex_client_id().await?;
         let auth_url = format!("{server_url}/Users/AuthenticateByName");
         let res = client
             .post(&auth_url)
@@ -582,7 +768,7 @@ impl ExternalAuthService {
                 "X-Emby-Authorization",
                 format!(
                     "MediaBrowser Client=\"Marquee\", Device=\"Server\", DeviceId=\"{}\", Version=\"{}\"",
-                    self.plex_client_id,
+                    device_id,
                     env!("CARGO_PKG_VERSION")
                 ),
             )
@@ -722,6 +908,11 @@ impl ExternalAuthService {
                     am.disabled = Set(false);
                     am.updated_at = Set(now);
                     am.update(tx).await?;
+                    // Revoke all persisted sessions for this user in the database.
+                    sessions::Entity::delete_many()
+                        .filter(sessions::Column::UserId.eq(uid.to_string()))
+                        .exec(tx)
+                        .await?;
                     record_audit_tx(
                         tx,
                         Some(&uid.to_string()),
@@ -780,31 +971,6 @@ impl ExternalAuthService {
                         return Ok::<UserId, CoreError>(uid);
                     }
 
-                    // Link by matching email if an account already exists with that email
-                    if let Some(ref em) = email
-                        && let Some(existing_user) = users::Entity::find()
-                            .filter(users::Column::Email.eq(em))
-                            .one(tx)
-                            .await?
-                    {
-                        let now = Utc::now().fixed_offset();
-                        user_identities::ActiveModel {
-                            user_id: Set(existing_user.id.clone()),
-                            provider: Set(provider),
-                            provider_subject: Set(subject),
-                            metadata_json: Set(None),
-                            created_at: Set(now),
-                            updated_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await?;
-                        let uid: UserId = existing_user.id.parse().map_err(|e| {
-                            CoreError::Internal(anyhow::anyhow!("Invalid user UUID: {e}"))
-                        })?;
-                        return Ok(uid);
-                    }
-
                     if !auto_provision {
                         return Err(CoreError::Unauthorized(
                             "No Marquee account is linked to this identity and auto-provisioning is disabled".into(),
@@ -823,6 +989,7 @@ impl ExternalAuthService {
                         base_name
                     };
                     let mut candidate = base_name.clone();
+                    let mut found_free = false;
                     for suffix in 1..=20 {
                         let taken = users::Entity::find()
                             .filter(users::Column::Username.eq(&candidate))
@@ -830,9 +997,14 @@ impl ExternalAuthService {
                             .await?
                             .is_some();
                         if !taken {
+                            found_free = true;
                             break;
                         }
                         candidate = format!("{base_name}_{suffix}");
+                    }
+                    if !found_free {
+                        let short = &Uuid::new_v4().simple().to_string()[..8];
+                        candidate = format!("{base_name}_{short}");
                     }
 
                     let new_uid = UserId::new_v7();
@@ -892,19 +1064,108 @@ impl ExternalAuthService {
             })
             .await
     }
+    async fn fetch_jwks(
+        &self,
+        client: &reqwest::Client,
+        jwks_uri: &str,
+        force_refresh: bool,
+    ) -> Result<JwkSet, CoreError> {
+        reject_cloud_metadata_url(jwks_uri).map_err(|e| CoreError::External(e.to_string()))?;
+        if !force_refresh && let Some(cached) = self.jwks_cache.get(jwks_uri).await {
+            return Ok(cached);
+        }
+        let res = client
+            .get(jwks_uri)
+            .send()
+            .await
+            .map_err(|e| CoreError::External(format!("OIDC JWKS fetch failed: {}", e.without_url())))?;
+        if !res.status().is_success() {
+            return Err(CoreError::External(format!(
+                "OIDC JWKS endpoint returned HTTP {}",
+                res.status()
+            )));
+        }
+        let jwks: JwkSet = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| CoreError::External(format!("Invalid OIDC JWKS JSON: {e}")))?;
+        self.jwks_cache
+            .insert(jwks_uri.to_string(), jwks.clone())
+            .await;
+        Ok(jwks)
+    }
+
+    async fn verify_oidc_id_token(
+        &self,
+        client: &reqwest::Client,
+        jwks_uri: &str,
+        id_token: &str,
+        expected_issuer: &str,
+        expected_audience: &str,
+        expected_nonce: &str,
+    ) -> Result<OidcClaims, CoreError> {
+        let header = decode_header(id_token)
+            .map_err(|e| CoreError::Unauthorized(format!("Malformed OIDC id_token header: {e}")))?;
+        if !is_allowed_asymmetric_jws_alg(header.alg) {
+            return Err(CoreError::Unauthorized(format!(
+                "Unsupported OIDC id_token algorithm: {:?}",
+                header.alg
+            )));
+        }
+
+        let mut jwks = self.fetch_jwks(client, jwks_uri, false).await?;
+        let jwk = match find_matching_jwk(&jwks, header.kid.as_deref()) {
+            Some(k) => k,
+            None => {
+                // Key rotation: force a single JWKS refresh and retry lookup.
+                jwks = self.fetch_jwks(client, jwks_uri, true).await?;
+                find_matching_jwk(&jwks, header.kid.as_deref()).ok_or_else(|| {
+                    CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())
+                })?
+            }
+        };
+
+        let decoding_key = DecodingKey::from_jwk(jwk)
+            .map_err(|e| CoreError::Unauthorized(format!("Invalid OIDC JWK: {e}")))?;
+
+        let mut validation = Validation::new(header.alg);
+        validation.set_issuer(&[expected_issuer]);
+        validation.set_audience(&[expected_audience]);
+        validation.validate_exp = true;
+        validation.set_required_spec_claims(&["sub", "exp", "iss", "aud"]);
+
+        let token_data = decode::<OidcClaims>(id_token, &decoding_key, &validation)
+            .map_err(|e| CoreError::Unauthorized(format!("OIDC id_token verification failed: {e}")))?;
+        if token_data.claims.nonce.as_deref() != Some(expected_nonce) {
+            return Err(CoreError::Unauthorized("OIDC nonce mismatch".into()));
+        }
+        Ok(token_data.claims)
+    }
 }
 
-fn decode_jwt_payload_claims(jwt: &str) -> Result<OidcClaims, CoreError> {
-    let mut parts = jwt.split('.');
-    let _header = parts
-        .next()
-        .ok_or_else(|| CoreError::Unauthorized("Malformed OIDC id_token".into()))?;
-    let payload_b64 = parts
-        .next()
-        .ok_or_else(|| CoreError::Unauthorized("Malformed OIDC id_token".into()))?;
-    let bytes = URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .map_err(|e| CoreError::Unauthorized(format!("Invalid OIDC id_token encoding: {e}")))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| CoreError::Unauthorized(format!("Invalid OIDC id_token claims: {e}")))
+fn is_allowed_asymmetric_jws_alg(alg: Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::EdDSA
+    )
+}
+
+fn find_matching_jwk<'a>(
+    jwks: &'a JwkSet,
+    kid: Option<&str>,
+) -> Option<&'a jsonwebtoken::jwk::Jwk> {
+    if let Some(kid) = kid {
+        jwks.find(kid)
+    } else if jwks.keys.len() == 1 {
+        jwks.keys.first()
+    } else {
+        None
+    }
 }

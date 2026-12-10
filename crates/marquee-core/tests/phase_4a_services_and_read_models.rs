@@ -717,8 +717,17 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
         .wanted_missing(WantedFilter::default())
         .await
         .expect("wanted missing");
-    // Arrival (movie) + Severance S01E01 (aired yesterday; S01E02 is unreleased)
-    assert_eq!(missing.total, 2);
+    // Only Severance S01E01 (aired yesterday); Arrival (digital release +2d) and S01E02 (+3d) are unreleased.
+    assert_eq!(missing.total, 1);
+    let missing_all = runtime
+        .read_models
+        .wanted_missing(WantedFilter {
+            include_unreleased: true,
+            ..Default::default()
+        })
+        .await
+        .expect("wanted missing including unreleased");
+    assert_eq!(missing_all.total, 3);
 
     let cutoff = runtime
         .read_models

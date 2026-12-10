@@ -14,8 +14,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
     AddImportExclusionInput, EnqueueJobRequest, ImportExclusionView, ImportFileRequest,
-    ImportFileResult, ImportMode, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyReport,
-    OrganizePreviewItem, TransferOutcome,
+    ImportFileResult, ImportMode, JOB_ORGANIZE_APPLY, JOB_RECYCLE_BIN_CLEANUP,
+    OrganizeApplyReport, OrganizePreviewItem, TransferOutcome,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::hygiene::HygienePolicy;
@@ -300,20 +300,28 @@ async fn organize_preview(
     tag = "MediaManagement",
     params(("target_id" = VersionTargetId, Path, description = "Version target ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Organize renames applied", body = OrganizeApplyReportResponse))
+    responses((status = 202, description = "Organize apply job queued", body = AsyncJobAcceptedResponse))
 )]
 async fn organize_apply(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
     Path(target_id): Path<i64>,
-) -> Result<Json<OrganizeApplyReportResponse>, ApiError> {
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("library.manage")?;
-    let report = state
+    let enqueued = state
         .runtime
-        .importer
-        .apply_organize(VersionTargetId::new(target_id))
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_ORGANIZE_APPLY.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(format!("organize_apply:{target_id}")),
+            priority: 5,
+            payload: json!({ "target_id": target_id }),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
         .await?;
-    Ok(Json(report.into()))
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
 #[utoipa::path(
@@ -330,6 +338,11 @@ async fn import_file(
     Json(body): Json<ImportFileBody>,
 ) -> Result<Json<ImportFileResultResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    if body.episode_ids.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "episode_ids cannot exceed 500 entries".to_string(),
+        ));
+    }
     let res = state
         .runtime
         .importer

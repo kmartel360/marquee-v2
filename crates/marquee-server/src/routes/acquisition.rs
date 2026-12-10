@@ -1200,6 +1200,11 @@ async fn grab_release(
     Json(body): Json<GrabReleaseBody>,
 ) -> Result<Json<GrabOutcomeResponse>, ApiError> {
     principal.require_permission("queue.manage")?;
+    if body.episode_ids.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "episode_ids cannot exceed 500 entries".to_string(),
+        ));
+    }
     let outcome = state
         .runtime
         .acquisition
@@ -1240,6 +1245,11 @@ async fn manual_import_download(
     Json(body): Json<ManualImportBody>,
 ) -> Result<Json<ImportFileResultResponse>, ApiError> {
     principal.require_permission("queue.manage")?;
+    if body.episode_ids.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "episode_ids cannot exceed 500 entries".to_string(),
+        ));
+    }
     let res = state
         .runtime
         .acquisition
@@ -1384,6 +1394,7 @@ async fn list_history(
                 media_item_id: q.media_item_id.map(MediaItemId::new),
                 version_target_id: q.version_target_id.map(VersionTargetId::new),
                 event_type: q.event_type,
+                ..Default::default()
             },
             page,
         )

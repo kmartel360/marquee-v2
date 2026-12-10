@@ -230,6 +230,9 @@ pub struct LibraryBrowseResponse {
 pub struct WantedFilter {
     pub library_id: Option<LibraryId>,
     pub media_type: Option<MediaType>,
+    /// Optional multi-type filter (e.g., `[Series, Anime]` for Sonarr scope).
+    #[serde(default)]
+    pub media_types: Option<Vec<MediaType>>,
     #[serde(default)]
     pub include_unreleased: bool,
     pub page: Option<u64>,
@@ -361,7 +364,13 @@ impl ReadModelService {
             }
         }
 
-        let active_downloads = tracked_downloads::Entity::find().count(conn).await?;
+        let active_downloads = tracked_downloads::Entity::find()
+            .filter(
+                tracked_downloads::Column::State
+                    .is_not_in(["imported", "failed", "ignored", "removed"]),
+            )
+            .count(conn)
+            .await?;
 
         let recent_rows = activity_history::Entity::find()
             .order_by_desc(activity_history::Column::CreatedAt)
@@ -581,39 +590,58 @@ impl ReadModelService {
         let conn = self.db.read().conn();
 
         let vl = if let Some(vl_id) = query.virtual_library_id {
-            Some(self.get_virtual_library(vl_id).await?)
+            let loaded = self.get_virtual_library(vl_id).await?;
+            if !loaded.enabled {
+                return Ok(empty_browse_response(&query));
+            }
+            Some(loaded)
         } else {
             None
         };
 
         let mut target_q = version_targets::Entity::find();
         if let Some(lib_id) = query.library_id {
+            if let Some(ref v) = vl
+                && !v.rules.library_ids.is_empty()
+                && !v.rules.library_ids.contains(&lib_id)
+            {
+                return Ok(empty_browse_response(&query));
+            }
             target_q = target_q.filter(version_targets::Column::LibraryId.eq(lib_id.as_i64()));
-        }
-        if let Some(ref v) = vl
+        } else if let Some(ref v) = vl
             && !v.rules.library_ids.is_empty()
         {
             let ids: Vec<i64> = v.rules.library_ids.iter().map(|i| i.as_i64()).collect();
             target_q = target_q.filter(version_targets::Column::LibraryId.is_in(ids));
         }
 
-        let effective_monitored = query
-            .monitored
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.monitored));
+        // Strict AND intersection between Virtual Library rules and query filters.
+        let effective_monitored = match (query.monitored, vl.as_ref().and_then(|v| v.rules.monitored))
+        {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         if let Some(m) = effective_monitored {
             target_q = target_q.filter(version_targets::Column::Monitored.eq(m));
         }
 
-        let effective_cutoff = query
-            .cutoff_met
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.cutoff_met));
+        let effective_cutoff = match (query.cutoff_met, vl.as_ref().and_then(|v| v.rules.cutoff_met))
+        {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         if let Some(cm) = effective_cutoff {
             target_q = target_q.filter(version_targets::Column::CutoffMet.eq(cm));
         }
 
-        let effective_has_file = query
-            .has_file
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.has_file));
+        let effective_has_file = match (query.has_file, vl.as_ref().and_then(|v| v.rules.has_file))
+        {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         if let Some(hf) = effective_has_file {
             if hf {
                 target_q = target_q.filter(version_targets::Column::FileCount.gt(0));
@@ -623,6 +651,12 @@ impl ReadModelService {
         }
 
         if let Some(qp_id) = query.quality_profile_id {
+            if let Some(ref v) = vl
+                && !v.rules.quality_profile_ids.is_empty()
+                && !v.rules.quality_profile_ids.contains(&qp_id)
+            {
+                return Ok(empty_browse_response(&query));
+            }
             target_q =
                 target_q.filter(version_targets::Column::QualityProfileId.eq(qp_id.as_i64()));
         } else if let Some(ref v) = vl
@@ -637,32 +671,34 @@ impl ReadModelService {
             target_q = target_q.filter(version_targets::Column::QualityProfileId.is_in(ids));
         }
 
-        // Optional tag filter
-        let mut required_tag_ids: Vec<i64> = Vec::new();
-        if let Some(tid) = query.tag_id {
-            required_tag_ids.push(tid.as_i64());
-        }
-        if let Some(ref v) = vl {
-            for tid in &v.rules.tag_ids {
-                if !required_tag_ids.contains(&tid.as_i64()) {
-                    required_tag_ids.push(tid.as_i64());
-                }
-            }
-        }
-        if !required_tag_ids.is_empty() {
-            let tag_rows = version_target_tags::Entity::find()
-                .filter(version_target_tags::Column::TagId.is_in(required_tag_ids))
-                .all(conn)
-                .await?;
-            let allowed_target_ids: Vec<i64> =
-                tag_rows.into_iter().map(|r| r.version_target_id).collect();
-            if allowed_target_ids.is_empty() {
+        // Tag filter: intersect VL tag set and query tag filter (AND), and filter in memory to
+        // avoid unbounded SQL `IN (...)` parameter lists.
+        let mut allowed_target_ids: Option<HashSet<i64>> = None;
+        if let Some(ref v) = vl
+            && !v.rules.tag_ids.is_empty()
+        {
+            let vl_tids: Vec<i64> = v.rules.tag_ids.iter().map(|t| t.as_i64()).collect();
+            let set = fetch_target_ids_for_tags(conn, &vl_tids).await?;
+            if set.is_empty() {
                 return Ok(empty_browse_response(&query));
             }
-            target_q = target_q.filter(version_targets::Column::Id.is_in(allowed_target_ids));
+            allowed_target_ids = Some(set);
+        }
+        if let Some(tid) = query.tag_id {
+            let q_set = fetch_target_ids_for_tags(conn, &[tid.as_i64()]).await?;
+            allowed_target_ids = Some(match allowed_target_ids {
+                Some(existing) => existing.intersection(&q_set).copied().collect(),
+                None => q_set,
+            });
+            if allowed_target_ids.as_ref().is_some_and(HashSet::is_empty) {
+                return Ok(empty_browse_response(&query));
+            }
         }
 
-        let target_rows = target_q.all(conn).await?;
+        let mut target_rows = target_q.all(conn).await?;
+        if let Some(ref allowed) = allowed_target_ids {
+            target_rows.retain(|t| allowed.contains(&t.id));
+        }
         if target_rows.is_empty() {
             return Ok(empty_browse_response(&query));
         }
@@ -673,58 +709,71 @@ impl ReadModelService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let items = media_items::Entity::find()
-            .filter(media_items::Column::Id.is_in(item_ids.clone()))
-            .all(conn)
-            .await?;
-        let item_map: HashMap<i64, media_items::Model> =
-            items.into_iter().map(|m| (m.id, m)).collect();
+        let item_map = fetch_media_items_by_ids(conn, &item_ids).await?;
 
-        // Optional genre filter
-        let mut required_genre_ids: Vec<i64> = Vec::new();
-        if let Some(gid) = query.genre_id {
-            required_genre_ids.push(gid.as_i64());
+        // Genre filter: intersect VL genres and query genre (AND), chunked over item_ids.
+        let mut genre_allowed_items: Option<HashSet<i64>> = None;
+        if let Some(ref v) = vl
+            && !v.rules.genre_ids.is_empty()
+        {
+            let vl_gids: Vec<i64> = v.rules.genre_ids.iter().map(|g| g.as_i64()).collect();
+            let set = fetch_item_ids_for_genres(conn, &vl_gids, &item_ids).await?;
+            if set.is_empty() {
+                return Ok(empty_browse_response(&query));
+            }
+            genre_allowed_items = Some(set);
         }
-        if let Some(ref v) = vl {
-            for gid in &v.rules.genre_ids {
-                if !required_genre_ids.contains(&gid.as_i64()) {
-                    required_genre_ids.push(gid.as_i64());
-                }
+        if let Some(gid) = query.genre_id {
+            let q_set = fetch_item_ids_for_genres(conn, &[gid.as_i64()], &item_ids).await?;
+            genre_allowed_items = Some(match genre_allowed_items {
+                Some(existing) => existing.intersection(&q_set).copied().collect(),
+                None => q_set,
+            });
+            if genre_allowed_items.as_ref().is_some_and(HashSet::is_empty) {
+                return Ok(empty_browse_response(&query));
             }
         }
-        let genre_allowed_items: Option<HashSet<i64>> = if !required_genre_ids.is_empty() {
-            let rows = media_item_genres::Entity::find()
-                .filter(media_item_genres::Column::GenreId.is_in(required_genre_ids))
-                .filter(media_item_genres::Column::MediaItemId.is_in(item_ids))
-                .all(conn)
-                .await?;
-            Some(rows.into_iter().map(|r| r.media_item_id).collect())
-        } else {
-            None
-        };
 
-        let effective_media_type = query.media_type.or_else(|| {
-            vl.as_ref().and_then(|v| match v.media_type {
-                VirtualMediaType::Any => None,
-                VirtualMediaType::Movie => Some(MediaType::Movie),
-                VirtualMediaType::Series => Some(MediaType::Series),
-                VirtualMediaType::Anime => Some(MediaType::Anime),
-            })
+        let vl_media_type = vl.as_ref().and_then(|v| match v.media_type {
+            VirtualMediaType::Any => None,
+            VirtualMediaType::Movie => Some(MediaType::Movie),
+            VirtualMediaType::Series => Some(MediaType::Series),
+            VirtualMediaType::Anime => Some(MediaType::Anime),
         });
-        let search_lower = query
+        let effective_media_type = match (query.media_type, vl_media_type) {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let query_search_lower = query
             .search
             .as_deref()
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.search.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
-        let status_filter = query
+        let vl_search_lower = vl
+            .as_ref()
+            .and_then(|v| v.rules.search.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let query_status = query
             .status
             .as_deref()
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.status.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
+        let vl_status = vl
+            .as_ref()
+            .and_then(|v| v.rules.status.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let status_filter = match (query_status, vl_status) {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         let res_filter = query
             .resolution
             .as_deref()
@@ -757,12 +806,16 @@ impl ReadModelService {
                     .collect()
             })
             .unwrap_or_default();
-        let year_min = query
-            .year_min
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.year_min));
-        let year_max = query
-            .year_max
-            .or_else(|| vl.as_ref().and_then(|v| v.rules.year_max));
+        let year_min = match (query.year_min, vl.as_ref().and_then(|v| v.rules.year_min)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let year_max = match (query.year_max, vl.as_ref().and_then(|v| v.rules.year_max)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         let starts_with = query
             .starts_with
             .as_deref()
@@ -786,7 +839,13 @@ impl ReadModelService {
             {
                 continue;
             }
-            if let Some(ref q) = search_lower
+            if let Some(ref q) = vl_search_lower
+                && !item.title.to_lowercase().contains(q)
+                && !item.sort_title.to_lowercase().contains(q)
+            {
+                continue;
+            }
+            if let Some(ref q) = query_search_lower
                 && !item.title.to_lowercase().contains(q)
                 && !item.sort_title.to_lowercase().contains(q)
             {
@@ -895,7 +954,7 @@ impl ReadModelService {
         };
 
         let scrubber = if query.include_scrubber {
-            Some(compute_scrubber(&cards))
+            Some(compute_scrubber(&cards, query.sort_dir))
         } else {
             None
         };
@@ -907,13 +966,14 @@ impl ReadModelService {
         let total = cards.len() as u64;
         let page = query.page.unwrap_or(1).max(1);
         let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
-        let offset = ((page - 1) * page_size) as usize;
+        let offset_u64 = (page - 1).saturating_mul(page_size);
+        let offset = usize::try_from(offset_u64).unwrap_or(usize::MAX);
         let page_items: Vec<BrowseTargetCard> = cards
             .into_iter()
             .skip(offset)
             .take(page_size as usize)
             .collect();
-        let has_more = (offset as u64 + page_items.len() as u64) < total;
+        let has_more = offset_u64.saturating_add(page_items.len() as u64) < total;
 
         Ok(LibraryBrowseResponse {
             items: page_items,
@@ -964,12 +1024,17 @@ impl ReadModelService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let items = media_items::Entity::find()
-            .filter(media_items::Column::Id.is_in(item_ids))
-            .all(conn)
-            .await?;
-        let item_map: HashMap<i64, media_items::Model> =
-            items.into_iter().map(|m| (m.id, m)).collect();
+        let item_map = fetch_media_items_by_ids(conn, &item_ids).await?;
+        let movie_item_ids: Vec<i64> = item_map
+            .values()
+            .filter(|m| m.media_type == "movie")
+            .map(|m| m.id)
+            .collect();
+        let md_map = if !filter.include_unreleased && !movie_item_ids.is_empty() {
+            fetch_movie_details_by_item_ids(conn, &movie_item_ids).await?
+        } else {
+            HashMap::new()
+        };
 
         let mut results: Vec<WantedItemView> = Vec::new();
         let mut episodic_target_ids: Vec<i64> = Vec::new();
@@ -980,13 +1045,14 @@ impl ReadModelService {
                 continue;
             };
             let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
-            if let Some(req_mt) = filter.media_type
-                && mt != req_mt
-            {
+            if !wanted_filter_matches_media_type(&filter, mt) {
                 continue;
             }
             if mt == MediaType::Movie {
                 if t.file_count == 0 {
+                    if !filter.include_unreleased && is_movie_unreleased(item, md_map.get(&item.id), &today) {
+                        continue;
+                    }
                     results.push(WantedItemView {
                         version_target_id: VersionTargetId::new(t.id),
                         media_item_id: MediaItemId::new(item.id),
@@ -1011,14 +1077,7 @@ impl ReadModelService {
         }
 
         if !episodic_target_ids.is_empty() {
-            let vte_rows = version_target_episodes::Entity::find()
-                .filter(
-                    version_target_episodes::Column::VersionTargetId.is_in(episodic_target_ids),
-                )
-                .filter(version_target_episodes::Column::Monitored.eq(true))
-                .filter(version_target_episodes::Column::HasFile.eq(false))
-                .all(conn)
-                .await?;
+            let vte_rows = fetch_vte_by_targets(conn, &episodic_target_ids, false, None).await?;
             let ep_ids: Vec<i64> = vte_rows
                 .iter()
                 .map(|r| r.episode_id)
@@ -1026,12 +1085,7 @@ impl ReadModelService {
                 .into_iter()
                 .collect();
             if !ep_ids.is_empty() {
-                let eps = episodes::Entity::find()
-                    .filter(episodes::Column::Id.is_in(ep_ids))
-                    .all(conn)
-                    .await?;
-                let ep_map: HashMap<i64, episodes::Model> =
-                    eps.into_iter().map(|e| (e.id, e)).collect();
+                let ep_map = fetch_episodes_by_ids(conn, &ep_ids).await?;
 
                 for vte in vte_rows {
                     let (Some(target), Some(ep)) = (
@@ -1040,10 +1094,12 @@ impl ReadModelService {
                     ) else {
                         continue;
                     };
-                    if !filter.include_unreleased
-                        && ep.air_date.as_deref().is_some_and(|d| d > today.as_str())
-                    {
-                        continue;
+                    if !filter.include_unreleased {
+                        match ep.air_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            None => continue, // TBA episode
+                            Some(d) if d > today.as_str() => continue,
+                            _ => {}
+                        }
                     }
                     let Some(item) = item_map.get(&target.media_item_id) else {
                         continue;
@@ -1104,12 +1160,7 @@ impl ReadModelService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let items = media_items::Entity::find()
-            .filter(media_items::Column::Id.is_in(item_ids))
-            .all(conn)
-            .await?;
-        let item_map: HashMap<i64, media_items::Model> =
-            items.into_iter().map(|m| (m.id, m)).collect();
+        let item_map = fetch_media_items_by_ids(conn, &item_ids).await?;
 
         let mut results: Vec<WantedItemView> = Vec::new();
         let mut episodic_target_ids: Vec<i64> = Vec::new();
@@ -1120,9 +1171,7 @@ impl ReadModelService {
                 continue;
             };
             let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
-            if let Some(req_mt) = filter.media_type
-                && mt != req_mt
-            {
+            if !wanted_filter_matches_media_type(&filter, mt) {
                 continue;
             }
             if mt == MediaType::Movie {
@@ -1149,15 +1198,8 @@ impl ReadModelService {
         }
 
         if !episodic_target_ids.is_empty() {
-            let vte_rows = version_target_episodes::Entity::find()
-                .filter(
-                    version_target_episodes::Column::VersionTargetId.is_in(episodic_target_ids),
-                )
-                .filter(version_target_episodes::Column::Monitored.eq(true))
-                .filter(version_target_episodes::Column::HasFile.eq(true))
-                .filter(version_target_episodes::Column::CutoffMet.eq(false))
-                .all(conn)
-                .await?;
+            let vte_rows =
+                fetch_vte_by_targets(conn, &episodic_target_ids, true, Some(false)).await?;
             let ep_ids: Vec<i64> = vte_rows
                 .iter()
                 .map(|r| r.episode_id)
@@ -1165,12 +1207,7 @@ impl ReadModelService {
                 .into_iter()
                 .collect();
             if !ep_ids.is_empty() {
-                let eps = episodes::Entity::find()
-                    .filter(episodes::Column::Id.is_in(ep_ids))
-                    .all(conn)
-                    .await?;
-                let ep_map: HashMap<i64, episodes::Model> =
-                    eps.into_iter().map(|e| (e.id, e)).collect();
+                let ep_map = fetch_episodes_by_ids(conn, &ep_ids).await?;
                 for vte in vte_rows {
                     let (Some(target), Some(ep)) = (
                         target_map.get(&vte.version_target_id),
@@ -1242,35 +1279,37 @@ impl ReadModelService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let items = media_items::Entity::find()
-            .filter(media_items::Column::Id.is_in(item_ids.clone()))
-            .all(conn)
-            .await?;
-        let item_map: HashMap<i64, media_items::Model> =
-            items.into_iter().map(|m| (m.id, m)).collect();
+        let item_map = fetch_media_items_by_ids(conn, &item_ids).await?;
 
         let mut entries: Vec<CalendarEntryView> = Vec::new();
 
         // 1. Episodes airing in [start, end]
-        let ep_rows = episodes::Entity::find()
-            .filter(episodes::Column::MediaItemId.is_in(item_ids.clone()))
-            .filter(episodes::Column::AirDate.gte(start_s.clone()))
-            .filter(episodes::Column::AirDate.lte(end_s.clone()))
-            .all(conn)
-            .await?;
+        let mut ep_rows: Vec<episodes::Model> = Vec::new();
+        for chunk in item_ids.chunks(IN_CHUNK_SIZE) {
+            let mut batch = episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.is_in(chunk.to_vec()))
+                .filter(episodes::Column::AirDate.gte(start_s.clone()))
+                .filter(episodes::Column::AirDate.lte(end_s.clone()))
+                .all(conn)
+                .await?;
+            ep_rows.append(&mut batch);
+        }
 
         if !ep_rows.is_empty() {
             let ep_ids: Vec<i64> = ep_rows.iter().map(|e| e.id).collect();
-            let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
-            let vte_rows = version_target_episodes::Entity::find()
-                .filter(version_target_episodes::Column::VersionTargetId.is_in(target_ids))
-                .filter(version_target_episodes::Column::EpisodeId.is_in(ep_ids))
-                .all(conn)
-                .await?;
-            let vte_map: HashMap<(i64, i64), version_target_episodes::Model> = vte_rows
-                .into_iter()
-                .map(|r| ((r.version_target_id, r.episode_id), r))
-                .collect();
+            let target_id_set: HashSet<i64> = targets.iter().map(|t| t.id).collect();
+            let mut vte_map: HashMap<(i64, i64), version_target_episodes::Model> = HashMap::new();
+            for chunk in ep_ids.chunks(IN_CHUNK_SIZE) {
+                let rows = version_target_episodes::Entity::find()
+                    .filter(version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?;
+                for r in rows {
+                    if target_id_set.contains(&r.version_target_id) {
+                        vte_map.insert((r.version_target_id, r.episode_id), r);
+                    }
+                }
+            }
 
             let mut targets_by_item: HashMap<i64, Vec<&version_targets::Model>> = HashMap::new();
             for t in &targets {
@@ -1314,12 +1353,7 @@ impl ReadModelService {
         }
 
         // 2. Movie releases in [start, end]
-        let md_rows = movie_details::Entity::find()
-            .filter(movie_details::Column::MediaItemId.is_in(item_ids))
-            .all(conn)
-            .await?;
-        let md_map: HashMap<i64, movie_details::Model> =
-            md_rows.into_iter().map(|m| (m.media_item_id, m)).collect();
+        let md_map = fetch_movie_details_by_item_ids(conn, &item_ids).await?;
 
         for t in &targets {
             let Some(item) = item_map.get(&t.media_item_id) else {
@@ -1439,7 +1473,11 @@ impl ReadModelService {
         page: u32,
     ) -> Result<Vec<DiscoverEntryView>, CoreError> {
         let page = page.max(1);
-        let cache_key = format!("tmdb:discover:{shelf}:p{page}");
+        let meta = self.settings.get_metadata().await?;
+        let cache_key = format!(
+            "tmdb:discover:{shelf}:p{page}:{}:{}:{}",
+            meta.settings.language, meta.settings.region, meta.settings.include_adult
+        );
         let now = Utc::now().fixed_offset();
 
         let entries: Vec<TmdbDiscoverEntry> = if let Some(cached) =
@@ -1451,7 +1489,6 @@ impl ReadModelService {
         {
             parsed
         } else {
-            let meta = self.settings.get_metadata().await?;
             let secrets = self.settings.get_metadata_secrets().await?;
             let api_key = secrets.tmdb_api_key.clone().ok_or_else(|| {
                 CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
@@ -1957,22 +1994,30 @@ fn scrubber_letter(sort_title: &str) -> String {
     }
 }
 
-fn compute_scrubber(cards: &[BrowseTargetCard]) -> Vec<ScrubberBucket> {
+fn compute_scrubber(cards: &[BrowseTargetCard], sort_dir: SortDirection) -> Vec<ScrubberBucket> {
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     for c in cards {
         *counts.entry(scrubber_letter(&c.sort_title)).or_insert(0) += 1;
     }
-    let mut buckets = Vec::with_capacity(counts.len());
-    let mut offset = 0u64;
-    if let Some(hash_count) = counts.remove("#") {
-        buckets.push(ScrubberBucket {
-            letter: "#".to_string(),
-            count: hash_count,
-            offset,
-        });
-        offset += hash_count;
+    let mut ordered: Vec<(String, u64)> = Vec::with_capacity(counts.len());
+    let hash_count = counts.remove("#");
+    match sort_dir {
+        SortDirection::Asc => {
+            if let Some(hc) = hash_count {
+                ordered.push(("#".to_string(), hc));
+            }
+            ordered.extend(counts);
+        }
+        SortDirection::Desc => {
+            ordered.extend(counts.into_iter().rev());
+            if let Some(hc) = hash_count {
+                ordered.push(("#".to_string(), hc));
+            }
+        }
     }
-    for (letter, count) in counts {
+    let mut buckets = Vec::with_capacity(ordered.len());
+    let mut offset = 0u64;
+    for (letter, count) in ordered {
         buckets.push(ScrubberBucket {
             letter,
             count,
@@ -1981,6 +2026,158 @@ fn compute_scrubber(cards: &[BrowseTargetCard]) -> Vec<ScrubberBucket> {
         offset += count;
     }
     buckets
+}
+
+const IN_CHUNK_SIZE: usize = 500;
+
+fn wanted_filter_matches_media_type(filter: &WantedFilter, mt: MediaType) -> bool {
+    if let Some(req_mt) = filter.media_type
+        && mt != req_mt
+    {
+        return false;
+    }
+    if let Some(ref allowed) = filter.media_types
+        && !allowed.is_empty()
+        && !allowed.contains(&mt)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_movie_unreleased(
+    item: &media_items::Model,
+    details: Option<&movie_details::Model>,
+    today: &str,
+) -> bool {
+    if let Some(md) = details {
+        let dates = [
+            md.digital_release_date.as_deref(),
+            md.physical_release_date.as_deref(),
+            md.in_cinemas_date.as_deref(),
+        ];
+        let known_dates: Vec<&str> = dates
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !known_dates.is_empty() {
+            return known_dates.into_iter().all(|d| d > today);
+        }
+    }
+    let st = item.status.trim().to_ascii_lowercase();
+    matches!(st.as_str(), "announced" | "tba" | "in_production" | "planned")
+}
+
+async fn fetch_media_items_by_ids(
+    conn: &sea_orm::DatabaseConnection,
+    ids: &[i64],
+) -> Result<HashMap<i64, media_items::Model>, CoreError> {
+    let mut map = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(IN_CHUNK_SIZE) {
+        let rows = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for m in rows {
+            map.insert(m.id, m);
+        }
+    }
+    Ok(map)
+}
+
+async fn fetch_episodes_by_ids(
+    conn: &sea_orm::DatabaseConnection,
+    ids: &[i64],
+) -> Result<HashMap<i64, episodes::Model>, CoreError> {
+    let mut map = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(IN_CHUNK_SIZE) {
+        let rows = episodes::Entity::find()
+            .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for e in rows {
+            map.insert(e.id, e);
+        }
+    }
+    Ok(map)
+}
+
+async fn fetch_movie_details_by_item_ids(
+    conn: &sea_orm::DatabaseConnection,
+    ids: &[i64],
+) -> Result<HashMap<i64, movie_details::Model>, CoreError> {
+    let mut map = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(IN_CHUNK_SIZE) {
+        let rows = movie_details::Entity::find()
+            .filter(movie_details::Column::MediaItemId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for m in rows {
+            map.insert(m.media_item_id, m);
+        }
+    }
+    Ok(map)
+}
+
+async fn fetch_target_ids_for_tags(
+    conn: &sea_orm::DatabaseConnection,
+    tag_ids: &[i64],
+) -> Result<HashSet<i64>, CoreError> {
+    let mut out = HashSet::new();
+    for chunk in tag_ids.chunks(IN_CHUNK_SIZE) {
+        let rows = version_target_tags::Entity::find()
+            .filter(version_target_tags::Column::TagId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for r in rows {
+            out.insert(r.version_target_id);
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_item_ids_for_genres(
+    conn: &sea_orm::DatabaseConnection,
+    genre_ids: &[i64],
+    item_ids: &[i64],
+) -> Result<HashSet<i64>, CoreError> {
+    let item_set: HashSet<i64> = item_ids.iter().copied().collect();
+    let mut out = HashSet::new();
+    for g_chunk in genre_ids.chunks(IN_CHUNK_SIZE) {
+        let rows = media_item_genres::Entity::find()
+            .filter(media_item_genres::Column::GenreId.is_in(g_chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for r in rows {
+            if item_set.contains(&r.media_item_id) {
+                out.insert(r.media_item_id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_vte_by_targets(
+    conn: &sea_orm::DatabaseConnection,
+    target_ids: &[i64],
+    has_file: bool,
+    cutoff_met: Option<bool>,
+) -> Result<Vec<version_target_episodes::Model>, CoreError> {
+    let mut out = Vec::new();
+    for chunk in target_ids.chunks(IN_CHUNK_SIZE) {
+        let mut q = version_target_episodes::Entity::find()
+            .filter(version_target_episodes::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .filter(version_target_episodes::Column::Monitored.eq(true))
+            .filter(version_target_episodes::Column::HasFile.eq(has_file));
+        if let Some(cm) = cutoff_met {
+            q = q.filter(version_target_episodes::Column::CutoffMet.eq(cm));
+        }
+        let mut batch = q.all(conn).await?;
+        out.append(&mut batch);
+    }
+    Ok(out)
 }
 
 fn ics_escape(input: &str) -> String {
