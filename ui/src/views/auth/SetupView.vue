@@ -327,50 +327,71 @@ onMounted(() => {
 
         <p v-if="adminError" class="alert alert-err" role="alert">{{ adminError }}</p>
 
-        <label class="flex flex-col gap-1.5">
-          <span class="micro-label block">Username</span>
-          <input v-model="username" type="text" autocomplete="username" required class="field text-base sm:text-sm" />
-        </label>
-        <label class="flex flex-col gap-1.5">
-          <span class="micro-label block">Email (optional)</span>
-          <input v-model="email" type="email" autocomplete="email" class="field text-base sm:text-sm" />
-        </label>
-        <label class="flex flex-col gap-1.5">
-          <span class="micro-label block">Password</span>
+        <div class="flex flex-col gap-1.5">
+          <label for="setup-username" class="micro-label block">Username</label>
+          <input
+            id="setup-username"
+            v-model="username"
+            name="username"
+            type="text"
+            autocomplete="username"
+            required
+            class="field text-base sm:text-sm"
+          />
+        </div>
+        <div class="flex flex-col gap-1.5">
+          <label for="setup-email" class="micro-label block">Email (optional)</label>
+          <input
+            id="setup-email"
+            v-model="email"
+            name="email"
+            type="email"
+            autocomplete="email"
+            class="field text-base sm:text-sm"
+          />
+        </div>
+        <div class="flex flex-col gap-1.5">
+          <label for="setup-password" class="micro-label block">Password</label>
           <div class="relative">
             <input
+              id="setup-password"
               v-model="password"
+              name="password"
               :type="showPassword ? 'text' : 'password'"
               autocomplete="new-password"
               required
-              class="field pr-10 text-base sm:text-sm"
+              class="field pr-11 text-base sm:text-sm"
             />
             <button
               type="button"
-              class="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted hover:text-fg cursor-pointer"
+              class="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-8 w-8 items-center justify-center rounded-ui text-muted hover:text-fg cursor-pointer"
               :aria-label="showPassword ? 'Hide password' : 'Show password'"
+              :aria-pressed="showPassword"
               @click="showPassword = !showPassword"
             >
               <EyeOff v-if="showPassword" class="h-4 w-4" />
               <Eye v-else class="h-4 w-4" />
             </button>
           </div>
-        </label>
-        <label class="flex flex-col gap-1.5">
-          <span class="micro-label block">Confirm Password</span>
+        </div>
+        <div class="flex flex-col gap-1.5">
+          <label for="setup-confirm-password" class="micro-label block">Confirm Password</label>
           <div class="relative">
             <input
+              id="setup-confirm-password"
               v-model="confirmPassword"
+              name="confirm-password"
               :type="showConfirmPassword ? 'text' : 'password'"
               autocomplete="new-password"
               required
-              class="field pr-10 text-base sm:text-sm"
+              class="field pr-11 text-base sm:text-sm"
               :class="passwordMismatch ? 'border-err focus:border-err' : ''"
             />
             <button
               type="button"
-              class="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted hover:text-fg cursor-pointer"
+              class="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-8 w-8 items-center justify-center rounded-ui text-muted hover:text-fg cursor-pointer"
               :aria-label="showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'"
+              :aria-pressed="showConfirmPassword"
               @click="showConfirmPassword = !showConfirmPassword"
             >
               <EyeOff v-if="showConfirmPassword" class="h-4 w-4" />
@@ -384,7 +405,7 @@ onMounted(() => {
             <Check class="h-3.5 w-3.5" />
             <span>Passwords match</span>
           </p>
-        </label>
+        </div>
 
         <div class="flex items-center justify-between pt-2">
           <button type="button" class="btn" @click="phase = 'welcome'">

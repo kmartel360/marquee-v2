@@ -596,25 +596,45 @@
     }
   }
 
+  .field,
   .field-input,
   .field-select,
   .field-textarea {
+    display: block;
     width: 100%;
     min-width: 0;
     min-height: 2.5rem;
     padding: 0 0.75rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-strong);
     border-radius: var(--radius);
     background: var(--bg);
     color: var(--fg);
     font-size: 1rem; /* 16px floor on phones (no iOS zoom) */
+    transition: border-color 120ms ease;
   }
+  .field::placeholder,
+  .field-input::placeholder,
+  .field-textarea::placeholder {
+    color: var(--subtle);
+  }
+  .field:-webkit-autofill,
+  .field:-webkit-autofill:hover,
+  .field:-webkit-autofill:focus,
+  .field-input:-webkit-autofill,
+  .field-input:-webkit-autofill:hover,
+  .field-input:-webkit-autofill:focus {
+    -webkit-text-fill-color: var(--fg);
+    box-shadow: 0 0 0 1000px var(--bg) inset;
+    transition: background-color 9999s ease-in-out 0s;
+  }
+  textarea.field,
   .field-textarea {
     padding: 0.5rem 0.75rem;
     min-height: 5rem;
     line-height: 1.45;
   }
   @media (min-width: 640px) {
+    .field,
     .field-input,
     .field-select,
     .field-textarea {
@@ -622,12 +642,14 @@
       font-size: 0.875rem;
     }
   }
+  .field:focus,
   .field-input:focus,
   .field-select:focus,
   .field-textarea:focus {
     outline: none;
     border-color: var(--accent);
   }
+  .field:disabled,
   .field-input:disabled,
   .field-select:disabled,
   .field-textarea:disabled {
