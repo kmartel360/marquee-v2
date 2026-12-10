@@ -1,3 +1,4 @@
+pub mod acquisition;
 pub mod auth;
 pub mod catalog;
 pub mod config_store;
@@ -15,6 +16,15 @@ pub mod scanner;
 pub mod tags;
 pub mod targets;
 
+pub use acquisition::{
+    AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
+    BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary, DownloadClientView,
+    EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest, IndexerView,
+    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
+    JOB_RSS_SYNC, PendingDelayedGrabView, QueueEntryView, RemotePathMappingView, RssSyncSummary,
+    SaveDownloadClientInput, SaveIndexerInput, SaveRemotePathMappingInput, SweepSummary,
+    TargetSearchResult, TrackedDownloadView,
+};
 pub use auth::{
     ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,
 };
