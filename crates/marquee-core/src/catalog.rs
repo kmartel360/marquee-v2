@@ -1,0 +1,1954 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use chrono::{DateTime, Utc};
+use marquee_domain::parser::make_sort_title;
+use marquee_domain::{
+    AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,
+    LibraryId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId,
+    RootFolderId, SeasonId, SeriesType, VersionTargetId,
+};
+use marquee_integrations::metadata::{
+    AnimeCourAiring, FribbEntry, ShowEpisodeKey, XemEpisodeMapping, correlate_anime_episodes,
+};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, OnConflict, Query};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
+use serde::Serialize;
+
+use marquee_db::entities::{
+    anime_id_mappings, collection_parts, collections, episodes, genres, media_aliases,
+    media_external_ids, media_item_genres, media_items, movie_details, seasons, series_details,
+    version_target_episodes, version_targets,
+};
+use marquee_db::rollups::recompute_target_rollups;
+use marquee_db::{DbPools, PageRequest, Paginated};
+
+use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
+use crate::events::{DomainEvent, EventBus};
+use crate::quality::{QualityService, profile_view_to_domain};
+
+const FRIBB_INSERT_CHUNK_SIZE: usize = 100;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalIdView {
+    pub provider: ExternalIdProvider,
+    pub external_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaAliasView {
+    pub alias: String,
+    pub language: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GenreView {
+    pub id: GenreId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MovieDetailsView {
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SeriesDetailsView {
+    pub series_type: SeriesType,
+    pub broadcast_type: Option<String>,
+    pub network_name: Option<String>,
+    pub episode_ordering: EpisodeOrdering,
+    pub tmdb_episode_group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaItemSummary {
+    pub id: MediaItemId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub sort_title: String,
+    pub year: Option<i32>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub collection_id: Option<CollectionId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EpisodeView {
+    pub id: EpisodeId,
+    pub season_id: SeasonId,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    pub scene_season_number: Option<i32>,
+    pub scene_episode_number: Option<i32>,
+    pub scene_absolute_number: Option<i32>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SeasonWithEpisodesView {
+    pub id: SeasonId,
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+    pub episodes: Vec<EpisodeView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaItemDetail {
+    pub id: MediaItemId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub sort_title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    pub collection_id: Option<CollectionId>,
+    pub last_metadata_sync_at: Option<DateTime<Utc>>,
+    pub movie_details: Option<MovieDetailsView>,
+    pub series_details: Option<SeriesDetailsView>,
+    pub external_ids: Vec<ExternalIdView>,
+    pub aliases: Vec<MediaAliasView>,
+    pub genres: Vec<GenreView>,
+    pub seasons: Vec<SeasonWithEpisodesView>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertAliasInput {
+    pub alias: String,
+    pub language: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertMovieInput {
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    pub collection_id: Option<CollectionId>,
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+    pub external_ids: Vec<(ExternalIdProvider, String)>,
+    pub aliases: Vec<UpsertAliasInput>,
+    pub genres: Vec<String>,
+    pub synced_now: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertSeriesInput {
+    pub media_type: MediaType,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    pub series_type: SeriesType,
+    pub broadcast_type: Option<String>,
+    pub network_name: Option<String>,
+    pub episode_ordering: EpisodeOrdering,
+    pub tmdb_episode_group_id: Option<String>,
+    pub external_ids: Vec<(ExternalIdProvider, String)>,
+    pub aliases: Vec<UpsertAliasInput>,
+    pub genres: Vec<String>,
+    pub synced_now: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertEpisodeInput {
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    pub scene_season_number: Option<i32>,
+    pub scene_episode_number: Option<i32>,
+    pub scene_absolute_number: Option<i32>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertSeasonInput {
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+    pub episodes: Vec<UpsertEpisodeInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EpisodeSyncSummary {
+    pub media_item_id: MediaItemId,
+    pub seasons_upserted: usize,
+    pub episodes_upserted: usize,
+    pub target_episodes_added: usize,
+    pub targets_recomputed: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaCatalogFilter {
+    pub media_type: Option<MediaType>,
+    pub search: Option<String>,
+    pub year: Option<i32>,
+    pub genre: Option<String>,
+    pub collection_id: Option<CollectionId>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionPartView {
+    pub tmdb_movie_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub release_date: Option<String>,
+    pub media_item_id: Option<MediaItemId>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionSummary {
+    pub id: CollectionId,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub monitored: bool,
+    pub library_id: Option<LibraryId>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub minimum_availability: MinimumAvailability,
+    pub search_on_add: bool,
+    pub part_count: usize,
+    pub available_count: usize,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionDetail {
+    pub summary: CollectionSummary,
+    pub parts: Vec<CollectionPartView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertCollectionPartInput {
+    pub tmdb_movie_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub release_date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertCollectionInput {
+    pub tmdb_id: i32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub parts: Vec<UpsertCollectionPartInput>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateCollectionInput {
+    pub monitored: Option<bool>,
+    pub library_id: Option<Option<LibraryId>>,
+    pub root_folder_id: Option<Option<RootFolderId>>,
+    pub quality_profile_id: Option<Option<QualityProfileId>>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    pub search_on_add: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnimeMappingQuery {
+    pub anilist_id: Option<i32>,
+    pub anidb_id: Option<i32>,
+    pub mal_id: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnimeMappingView {
+    pub id: AnimeMappingId,
+    pub anilist_id: Option<i32>,
+    pub anidb_id: Option<i32>,
+    pub mal_id: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub media_type: String,
+    pub season_tmdb: Option<i32>,
+    pub season_tvdb: Option<i32>,
+    pub source: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Evaluate whether an episode should be monitored under `preset`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_monitor_preset(
+    preset: MonitorPreset,
+    season_number: i32,
+    episode_number: i32,
+    air_date: Option<&str>,
+    air_timestamp: Option<DateTime<Utc>>,
+    has_file: bool,
+    latest_season: Option<i32>,
+    now: DateTime<Utc>,
+) -> bool {
+    match preset {
+        MonitorPreset::None => false,
+        MonitorPreset::All => season_number > 0,
+        MonitorPreset::Future => {
+            if season_number <= 0 {
+                return false;
+            }
+            if let Some(ts) = air_timestamp {
+                return ts > now;
+            }
+            if let Some(date_str) = air_date.map(str::trim).filter(|s| !s.is_empty()) {
+                let today = now.format("%Y-%m-%d").to_string();
+                return date_str > today.as_str();
+            }
+            true
+        }
+        MonitorPreset::Missing => season_number > 0 && !has_file,
+        MonitorPreset::Existing => season_number > 0 && has_file,
+        MonitorPreset::FirstSeason => season_number == 1,
+        MonitorPreset::LatestSeason => latest_season.is_some_and(|s| s > 0 && season_number == s),
+        MonitorPreset::Pilot => season_number == 1 && episode_number == 1,
+    }
+}
+
+#[derive(Clone)]
+pub struct CatalogService {
+    db: DbPools,
+    events: EventBus,
+}
+
+impl CatalogService {
+    pub fn new(db: DbPools, events: EventBus) -> Self {
+        Self { db, events }
+    }
+
+    pub async fn upsert_movie(&self, input: UpsertMovieInput) -> Result<MediaItemDetail, CoreError> {
+        let title = validate_title(&input.title)?;
+        let sort_title = compute_sort_title(&title);
+        let ext_ids = normalize_external_ids(&input.external_ids)?;
+        let aliases = normalize_aliases(&input.aliases);
+        let genre_names = normalize_genres(&input.genres);
+        let now = Utc::now().fixed_offset();
+
+        let (item_id, was_created) = self
+            .db
+            .write_tx(|tx| {
+                let input = input.clone();
+                let title = title.clone();
+                let sort_title = sort_title.clone();
+                let ext_ids = ext_ids.clone();
+                let aliases = aliases.clone();
+                let genre_names = genre_names.clone();
+                Box::pin(async move {
+                    let resolved_id =
+                        resolve_existing_item_id(tx, MediaType::Movie, &ext_ids).await?;
+                    let status = input
+                        .status
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown")
+                        .chars()
+                        .take(32)
+                        .collect::<String>();
+                    let collection_id = input.collection_id.map(CollectionId::as_i64);
+
+                    let (item_id, created) = if let Some(eid) = resolved_id {
+                        let existing = media_items::Entity::find_by_id(eid)
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| CoreError::NotFound("Media item vanished".to_string()))?;
+                        let mut active: media_items::ActiveModel = existing.into();
+                        active.title = Set(title);
+                        active.sort_title = Set(sort_title);
+                        active.year = Set(input.year);
+                        active.overview = Set(input.overview);
+                        active.status = Set(status);
+                        active.poster_url = Set(input.poster_url);
+                        active.backdrop_url = Set(input.backdrop_url);
+                        active.runtime_mins = Set(input.runtime_mins);
+                        active.content_rating = Set(clean_opt_len(input.content_rating, 32));
+                        active.original_language = Set(clean_opt_len(input.original_language, 32));
+                        if collection_id.is_some() {
+                            active.collection_id = Set(collection_id);
+                        }
+                        if input.synced_now {
+                            active.last_metadata_sync_at = Set(Some(now));
+                        }
+                        active.updated_at = Set(now);
+                        active.update(tx).await.map_err(map_catalog_db_err)?;
+                        (eid, false)
+                    } else {
+                        let inserted = media_items::ActiveModel {
+                            media_type: Set(MediaType::Movie.as_str().to_string()),
+                            title: Set(title),
+                            sort_title: Set(sort_title),
+                            year: Set(input.year),
+                            overview: Set(input.overview),
+                            status: Set(status),
+                            poster_url: Set(input.poster_url),
+                            backdrop_url: Set(input.backdrop_url),
+                            runtime_mins: Set(input.runtime_mins),
+                            content_rating: Set(clean_opt_len(input.content_rating, 32)),
+                            original_language: Set(clean_opt_len(input.original_language, 32)),
+                            collection_id: Set(collection_id),
+                            last_metadata_sync_at: Set(input.synced_now.then_some(now)),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await
+                        .map_err(map_catalog_db_err)?;
+                        (inserted.id, true)
+                    };
+
+                    if let Some(existing_md) = movie_details::Entity::find_by_id(item_id).one(tx).await?
+                    {
+                        let mut active: movie_details::ActiveModel = existing_md.into();
+                        active.in_cinemas_date = Set(clean_opt_len(input.in_cinemas_date, 32));
+                        active.digital_release_date =
+                            Set(clean_opt_len(input.digital_release_date, 32));
+                        active.physical_release_date =
+                            Set(clean_opt_len(input.physical_release_date, 32));
+                        active.update(tx).await?;
+                    } else {
+                        movie_details::ActiveModel {
+                            media_item_id: Set(item_id),
+                            in_cinemas_date: Set(clean_opt_len(input.in_cinemas_date, 32)),
+                            digital_release_date: Set(clean_opt_len(input.digital_release_date, 32)),
+                            physical_release_date: Set(clean_opt_len(
+                                input.physical_release_date,
+                                32,
+                            )),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    sync_external_ids(tx, item_id, &ext_ids).await?;
+                    sync_aliases(tx, item_id, &aliases).await?;
+                    sync_genres(tx, item_id, &genre_names).await?;
+
+                    // Link matching collection_parts by TMDB movie ID if present.
+                    for (provider, val) in &ext_ids {
+                        if *provider == ExternalIdProvider::TmdbMovie
+                            && let Ok(tmdb_movie_id) = val.parse::<i32>()
+                        {
+                            let matching_parts = collection_parts::Entity::find()
+                                .filter(collection_parts::Column::TmdbMovieId.eq(tmdb_movie_id))
+                                .all(tx)
+                                .await?;
+                            for part in matching_parts {
+                                if part.media_item_id != Some(item_id) {
+                                    let cid = part.collection_id;
+                                    let mut active_part: collection_parts::ActiveModel = part.into();
+                                    active_part.media_item_id = Set(Some(item_id));
+                                    active_part.update(tx).await?;
+                                    if collection_id.is_none()
+                                        && let Some(item_row) =
+                                            media_items::Entity::find_by_id(item_id).one(tx).await?
+                                    {
+                                        let mut active_item: media_items::ActiveModel =
+                                            item_row.into();
+                                        active_item.collection_id = Set(Some(cid));
+                                        active_item.update(tx).await?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Ok::<_, CoreError>((item_id, created))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: MediaItemId::new(item_id),
+            reason: if was_created {
+                "catalog.movie_created".to_string()
+            } else {
+                "catalog.movie_updated".to_string()
+            },
+        });
+
+        self.get_item(MediaItemId::new(item_id)).await
+    }
+
+    pub async fn upsert_series(
+        &self,
+        input: UpsertSeriesInput,
+    ) -> Result<MediaItemDetail, CoreError> {
+        if input.media_type == MediaType::Movie {
+            return Err(CoreError::validation(
+                "upsert_series requires media_type 'series' or 'anime'",
+                Some("media_type"),
+            ));
+        }
+        let title = validate_title(&input.title)?;
+        let sort_title = compute_sort_title(&title);
+        let ext_ids = normalize_external_ids(&input.external_ids)?;
+        let aliases = normalize_aliases(&input.aliases);
+        let genre_names = normalize_genres(&input.genres);
+        let now = Utc::now().fixed_offset();
+
+        let (item_id, was_created) = self
+            .db
+            .write_tx(|tx| {
+                let input = input.clone();
+                let title = title.clone();
+                let sort_title = sort_title.clone();
+                let ext_ids = ext_ids.clone();
+                let aliases = aliases.clone();
+                let genre_names = genre_names.clone();
+                Box::pin(async move {
+                    let resolved_id =
+                        resolve_existing_item_id(tx, input.media_type, &ext_ids).await?;
+                    let status = input
+                        .status
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown")
+                        .chars()
+                        .take(32)
+                        .collect::<String>();
+
+                    let (item_id, created) = if let Some(eid) = resolved_id {
+                        let existing = media_items::Entity::find_by_id(eid)
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| CoreError::NotFound("Media item vanished".to_string()))?;
+                        let mut active: media_items::ActiveModel = existing.into();
+                        active.media_type = Set(input.media_type.as_str().to_string());
+                        active.title = Set(title);
+                        active.sort_title = Set(sort_title);
+                        active.year = Set(input.year);
+                        active.overview = Set(input.overview);
+                        active.status = Set(status);
+                        active.poster_url = Set(input.poster_url);
+                        active.backdrop_url = Set(input.backdrop_url);
+                        active.runtime_mins = Set(input.runtime_mins);
+                        active.content_rating = Set(clean_opt_len(input.content_rating, 32));
+                        active.original_language = Set(clean_opt_len(input.original_language, 32));
+                        if input.synced_now {
+                            active.last_metadata_sync_at = Set(Some(now));
+                        }
+                        active.updated_at = Set(now);
+                        active.update(tx).await.map_err(map_catalog_db_err)?;
+                        (eid, false)
+                    } else {
+                        let inserted = media_items::ActiveModel {
+                            media_type: Set(input.media_type.as_str().to_string()),
+                            title: Set(title),
+                            sort_title: Set(sort_title),
+                            year: Set(input.year),
+                            overview: Set(input.overview),
+                            status: Set(status),
+                            poster_url: Set(input.poster_url),
+                            backdrop_url: Set(input.backdrop_url),
+                            runtime_mins: Set(input.runtime_mins),
+                            content_rating: Set(clean_opt_len(input.content_rating, 32)),
+                            original_language: Set(clean_opt_len(input.original_language, 32)),
+                            collection_id: Set(None),
+                            last_metadata_sync_at: Set(input.synced_now.then_some(now)),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await
+                        .map_err(map_catalog_db_err)?;
+                        (inserted.id, true)
+                    };
+
+                    if let Some(existing_sd) =
+                        series_details::Entity::find_by_id(item_id).one(tx).await?
+                    {
+                        let mut active: series_details::ActiveModel = existing_sd.into();
+                        active.series_type = Set(input.series_type.as_str().to_string());
+                        active.broadcast_type = Set(clean_opt_len(input.broadcast_type, 32));
+                        active.network_name = Set(clean_opt_len(input.network_name, 128));
+                        active.episode_ordering = Set(input.episode_ordering.as_str().to_string());
+                        active.tmdb_episode_group_id =
+                            Set(clean_opt_len(input.tmdb_episode_group_id, 64));
+                        active.update(tx).await?;
+                    } else {
+                        series_details::ActiveModel {
+                            media_item_id: Set(item_id),
+                            series_type: Set(input.series_type.as_str().to_string()),
+                            broadcast_type: Set(clean_opt_len(input.broadcast_type, 32)),
+                            network_name: Set(clean_opt_len(input.network_name, 128)),
+                            episode_ordering: Set(input.episode_ordering.as_str().to_string()),
+                            tmdb_episode_group_id: Set(clean_opt_len(
+                                input.tmdb_episode_group_id,
+                                64,
+                            )),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    sync_external_ids(tx, item_id, &ext_ids).await?;
+                    sync_aliases(tx, item_id, &aliases).await?;
+                    sync_genres(tx, item_id, &genre_names).await?;
+
+                    Ok::<_, CoreError>((item_id, created))
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: MediaItemId::new(item_id),
+            reason: if was_created {
+                "catalog.series_created".to_string()
+            } else {
+                "catalog.series_updated".to_string()
+            },
+        });
+
+        self.get_item(MediaItemId::new(item_id)).await
+    }
+
+    /// Upsert seasons and episodes for a series/anime, preserving existing PKs, backfilling
+    /// missing `version_target_episodes` using each target's `monitor_preset`, and recomputing
+    /// `version_targets` rollups inside the same write transaction.
+    pub async fn sync_seasons_and_episodes(
+        &self,
+        media_item_id: MediaItemId,
+        seasons_in: Vec<UpsertSeasonInput>,
+        quality: Option<&QualityService>,
+    ) -> Result<EpisodeSyncSummary, CoreError> {
+        let mut profiles_by_id = HashMap::new();
+        let ruleset = if let Some(qs) = quality {
+            let targets = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+                .all(self.db.read().conn())
+                .await?;
+            let unique_pids: BTreeSet<i64> = targets
+                .into_iter()
+                .filter_map(|t| t.quality_profile_id)
+                .collect();
+            for pid in unique_pids {
+                if let Ok(view) = qs.get_profile(QualityProfileId::new(pid)).await {
+                    profiles_by_id.insert(pid, profile_view_to_domain(&view));
+                }
+            }
+            Some(qs.compiled_ruleset().await?)
+        } else {
+            None
+        };
+
+        let now_utc = Utc::now();
+        let summary = self
+            .db
+            .write_tx(|tx| {
+                let seasons_in = seasons_in.clone();
+                let profiles_by_id = profiles_by_id.clone();
+                let ruleset = ruleset.clone();
+                Box::pin(async move {
+                    let Some(item) = media_items::Entity::find_by_id(media_item_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            media_item_id.as_i64()
+                        )));
+                    };
+                    if item.media_type == "movie" {
+                        return Err(CoreError::validation(
+                            "Cannot sync seasons/episodes for a movie media item",
+                            Some("media_item_id"),
+                        ));
+                    }
+
+                    let mut seasons_upserted = 0usize;
+                    let mut episodes_upserted = 0usize;
+
+                    for season_in in seasons_in {
+                        let season_row = if let Some(existing_s) = seasons::Entity::find()
+                            .filter(seasons::Column::MediaItemId.eq(media_item_id.as_i64()))
+                            .filter(seasons::Column::SeasonNumber.eq(season_in.season_number))
+                            .one(tx)
+                            .await?
+                        {
+                            let mut active: seasons::ActiveModel = existing_s.into();
+                            active.name = Set(clean_opt_len(season_in.name, 255));
+                            active.overview = Set(season_in.overview);
+                            active.poster_url = Set(season_in.poster_url);
+                            active.air_date = Set(clean_opt_len(season_in.air_date, 32));
+                            active.update(tx).await?
+                        } else {
+                            seasons::ActiveModel {
+                                media_item_id: Set(media_item_id.as_i64()),
+                                season_number: Set(season_in.season_number),
+                                name: Set(clean_opt_len(season_in.name, 255)),
+                                overview: Set(season_in.overview),
+                                poster_url: Set(season_in.poster_url),
+                                air_date: Set(clean_opt_len(season_in.air_date, 32)),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?
+                        };
+                        seasons_upserted += 1;
+
+                        for ep_in in season_in.episodes {
+                            let existing_ep = episodes::Entity::find()
+                                .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
+                                .filter(episodes::Column::SeasonNumber.eq(season_in.season_number))
+                                .filter(episodes::Column::EpisodeNumber.eq(ep_in.episode_number))
+                                .one(tx)
+                                .await?;
+                            let air_ts = ep_in.air_timestamp.map(|ts| ts.fixed_offset());
+                            if let Some(ep) = existing_ep {
+                                let mut active: episodes::ActiveModel = ep.into();
+                                active.season_id = Set(season_row.id);
+                                active.absolute_number = Set(ep_in.absolute_number);
+                                active.scene_season_number = Set(ep_in.scene_season_number);
+                                active.scene_episode_number = Set(ep_in.scene_episode_number);
+                                active.scene_absolute_number = Set(ep_in.scene_absolute_number);
+                                active.title = Set(clean_opt_len(ep_in.title, 255));
+                                active.overview = Set(ep_in.overview);
+                                active.air_date = Set(clean_opt_len(ep_in.air_date, 32));
+                                active.air_timestamp = Set(air_ts);
+                                active.runtime_mins = Set(ep_in.runtime_mins);
+                                active.update(tx).await?;
+                            } else {
+                                episodes::ActiveModel {
+                                    media_item_id: Set(media_item_id.as_i64()),
+                                    season_id: Set(season_row.id),
+                                    season_number: Set(season_in.season_number),
+                                    episode_number: Set(ep_in.episode_number),
+                                    absolute_number: Set(ep_in.absolute_number),
+                                    scene_season_number: Set(ep_in.scene_season_number),
+                                    scene_episode_number: Set(ep_in.scene_episode_number),
+                                    scene_absolute_number: Set(ep_in.scene_absolute_number),
+                                    title: Set(clean_opt_len(ep_in.title, 255)),
+                                    overview: Set(ep_in.overview),
+                                    air_date: Set(clean_opt_len(ep_in.air_date, 32)),
+                                    air_timestamp: Set(air_ts),
+                                    runtime_mins: Set(ep_in.runtime_mins),
+                                    ..Default::default()
+                                }
+                                .insert(tx)
+                                .await?;
+                            }
+                            episodes_upserted += 1;
+                        }
+                    }
+
+                    // Reconcile missing version_target_episodes and rollups for all targets on this item.
+                    let all_episodes = episodes::Entity::find()
+                        .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    let latest_season = all_episodes
+                        .iter()
+                        .map(|e| e.season_number)
+                        .filter(|&s| s > 0)
+                        .max();
+
+                    let targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+                        .all(tx)
+                        .await?;
+
+                    let mut target_episodes_added = 0usize;
+                    let mut targets_recomputed = 0usize;
+
+                    for target in targets {
+                        let existing_vte_ids: BTreeSet<i64> = version_target_episodes::Entity::find()
+                            .filter(
+                                version_target_episodes::Column::VersionTargetId.eq(target.id),
+                            )
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|r| r.episode_id)
+                            .collect();
+
+                        let preset = target
+                            .monitor_preset
+                            .parse::<MonitorPreset>()
+                            .unwrap_or(MonitorPreset::All);
+
+                        for ep in &all_episodes {
+                            if existing_vte_ids.contains(&ep.id) {
+                                continue;
+                            }
+                            let monitored = evaluate_monitor_preset(
+                                preset,
+                                ep.season_number,
+                                ep.episode_number,
+                                ep.air_date.as_deref(),
+                                ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+                                false,
+                                latest_season,
+                                now_utc,
+                            );
+                            version_target_episodes::ActiveModel {
+                                version_target_id: Set(target.id),
+                                episode_id: Set(ep.id),
+                                monitored: Set(monitored),
+                                has_file: Set(false),
+                                cutoff_met: Set(false),
+                            }
+                            .insert(tx)
+                            .await?;
+                            target_episodes_added += 1;
+                        }
+
+                        let profile_opt = target
+                            .quality_profile_id
+                            .and_then(|pid| profiles_by_id.get(&pid));
+                        recompute_target_rollups(
+                            tx,
+                            VersionTargetId::new(target.id),
+                            profile_opt,
+                            ruleset.as_deref(),
+                        )
+                        .await?;
+                        targets_recomputed += 1;
+                    }
+
+                    Ok::<_, CoreError>(EpisodeSyncSummary {
+                        media_item_id,
+                        seasons_upserted,
+                        episodes_upserted,
+                        target_episodes_added,
+                        targets_recomputed,
+                    })
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id,
+            reason: "catalog.episodes_synced".to_string(),
+        });
+
+        Ok(summary)
+    }
+
+    pub async fn apply_anime_episode_correlation(
+        &self,
+        media_item_id: MediaItemId,
+        xem_mappings: &[XemEpisodeMapping],
+        cours: &[AnimeCourAiring],
+    ) -> Result<usize, CoreError> {
+        let updated_count = self
+            .db
+            .write_tx(|tx| {
+                let xem_mappings = xem_mappings.to_vec();
+                let cours = cours.to_vec();
+                Box::pin(async move {
+                    let Some(_item) = media_items::Entity::find_by_id(media_item_id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            media_item_id.as_i64()
+                        )));
+                    };
+                    let ep_rows = episodes::Entity::find()
+                        .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
+                        .order_by_asc(episodes::Column::SeasonNumber)
+                        .order_by_asc(episodes::Column::EpisodeNumber)
+                        .all(tx)
+                        .await?;
+                    if ep_rows.is_empty() {
+                        return Ok(0usize);
+                    }
+
+                    let keys: Vec<ShowEpisodeKey> = ep_rows
+                        .iter()
+                        .map(|e| ShowEpisodeKey {
+                            season_number: e.season_number,
+                            episode_number: e.episode_number,
+                            existing_absolute: e.absolute_number,
+                            has_air_timestamp: e.air_timestamp.is_some(),
+                        })
+                        .collect();
+
+                    let correlated = correlate_anime_episodes(&keys, &xem_mappings, &cours);
+                    let mut by_pair: HashMap<(i32, i32), &episodes::Model> =
+                        HashMap::with_capacity(ep_rows.len());
+                    for row in &ep_rows {
+                        by_pair.insert((row.season_number, row.episode_number), row);
+                    }
+
+                    let mut updates = 0usize;
+                    for upd in correlated {
+                        let Some(&orig) = by_pair.get(&(upd.season_number, upd.episode_number))
+                        else {
+                            continue;
+                        };
+                        let next_abs = upd.absolute_number.or(orig.absolute_number);
+                        let next_scene_s = upd.scene_season.or(orig.scene_season_number);
+                        let next_scene_e = upd.scene_episode.or(orig.scene_episode_number);
+                        let next_scene_abs = upd.scene_absolute.or(orig.scene_absolute_number);
+                        let next_air = upd
+                            .air_timestamp
+                            .map(|ts| ts.fixed_offset())
+                            .or(orig.air_timestamp);
+
+                        if (
+                            orig.absolute_number,
+                            orig.scene_season_number,
+                            orig.scene_episode_number,
+                            orig.scene_absolute_number,
+                            orig.air_timestamp,
+                        ) != (
+                            next_abs,
+                            next_scene_s,
+                            next_scene_e,
+                            next_scene_abs,
+                            next_air,
+                        ) {
+                            let mut active: episodes::ActiveModel = orig.clone().into();
+                            active.absolute_number = Set(next_abs);
+                            active.scene_season_number = Set(next_scene_s);
+                            active.scene_episode_number = Set(next_scene_e);
+                            active.scene_absolute_number = Set(next_scene_abs);
+                            active.air_timestamp = Set(next_air);
+                            active.update(tx).await?;
+                            updates += 1;
+                        }
+                    }
+
+                    Ok::<_, CoreError>(updates)
+                })
+            })
+            .await?;
+
+        if updated_count > 0 {
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id,
+                reason: "catalog.anime_correlated".to_string(),
+            });
+        }
+        Ok(updated_count)
+    }
+
+    pub async fn get_item(&self, id: MediaItemId) -> Result<MediaItemDetail, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(row) = media_items::Entity::find_by_id(id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Media item {} not found",
+                id.as_i64()
+            )));
+        };
+        hydrate_media_item_detail(conn, row).await
+    }
+
+    pub async fn find_by_external_id(
+        &self,
+        provider: ExternalIdProvider,
+        external_id: &str,
+    ) -> Result<Option<MediaItemDetail>, CoreError> {
+        let clean = external_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.db.read().conn();
+        let Some(mapping) = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
+            .filter(media_external_ids::Column::ExternalId.eq(clean))
+            .one(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.get_item(MediaItemId::new(mapping.media_item_id))
+            .await
+            .map(Some)
+    }
+
+    pub async fn list_items(
+        &self,
+        filter: MediaCatalogFilter,
+        page: PageRequest,
+    ) -> Result<Paginated<MediaItemSummary>, CoreError> {
+        let conn = self.db.read().conn();
+        let norm = page.normalized();
+        let mut cond = Condition::all();
+
+        if let Some(mt) = filter.media_type {
+            cond = cond.add(media_items::Column::MediaType.eq(mt.as_str()));
+        }
+        if let Some(year) = filter.year {
+            cond = cond.add(media_items::Column::Year.eq(year));
+        }
+        if let Some(cid) = filter.collection_id {
+            cond = cond.add(media_items::Column::CollectionId.eq(cid.as_i64()));
+        }
+        if let Some(search) = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let sanitized = sanitize_like_literal(&search.to_ascii_lowercase());
+            let pattern = format!("%{sanitized}%");
+            let alias_subquery = Query::select()
+                .column(media_aliases::Column::MediaItemId)
+                .from(media_aliases::Entity)
+                .and_where(
+                    Expr::expr(Func::lower(Expr::col(
+                        media_aliases::Column::NormalizedAlias,
+                    )))
+                    .like(&pattern),
+                )
+                .to_owned();
+            cond = cond.add(
+                Condition::any()
+                    .add(
+                        Expr::expr(Func::lower(Expr::col(media_items::Column::Title)))
+                            .like(&pattern),
+                    )
+                    .add(
+                        Expr::expr(Func::lower(Expr::col(media_items::Column::SortTitle)))
+                            .like(&pattern),
+                    )
+                    .add(media_items::Column::Id.in_subquery(alias_subquery)),
+            );
+        }
+        if let Some(genre) = filter
+            .genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower_genre = genre.to_ascii_lowercase();
+            let genre_subquery = Query::select()
+                .column(media_item_genres::Column::MediaItemId)
+                .from(media_item_genres::Entity)
+                .inner_join(
+                    genres::Entity,
+                    Expr::col((media_item_genres::Entity, media_item_genres::Column::GenreId))
+                        .equals((genres::Entity, genres::Column::Id)),
+                )
+                .and_where(
+                    Expr::expr(Func::lower(Expr::col((genres::Entity, genres::Column::Name))))
+                        .eq(lower_genre),
+                )
+                .to_owned();
+            cond = cond.add(media_items::Column::Id.in_subquery(genre_subquery));
+        }
+
+        let total = media_items::Entity::find()
+            .filter(cond.clone())
+            .count(conn)
+            .await?;
+        let rows = media_items::Entity::find()
+            .filter(cond)
+            .order_by_asc(media_items::Column::SortTitle)
+            .order_by_asc(media_items::Column::Id)
+            .offset(norm.offset)
+            .limit(norm.page_size)
+            .all(conn)
+            .await?;
+
+        let items = rows.into_iter().map(model_to_item_summary).collect();
+        Ok(Paginated::new(items, norm, total))
+    }
+
+    pub async fn list_genres(&self) -> Result<Vec<GenreView>, CoreError> {
+        let rows = genres::Entity::find()
+            .order_by_asc(genres::Column::Name)
+            .all(self.db.read().conn())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|g| GenreView {
+                id: GenreId::new(g.id),
+                name: g.name,
+            })
+            .collect())
+    }
+
+    pub async fn upsert_collection(
+        &self,
+        input: UpsertCollectionInput,
+    ) -> Result<CollectionDetail, CoreError> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() || title.len() > 255 {
+            return Err(CoreError::validation(
+                "Collection title must be between 1 and 255 characters",
+                Some("title"),
+            ));
+        }
+        if input.tmdb_id <= 0 {
+            return Err(CoreError::validation(
+                "Collection tmdb_id must be positive",
+                Some("tmdb_id"),
+            ));
+        }
+        let now = Utc::now().fixed_offset();
+
+        let cid = self
+            .db
+            .write_tx(|tx| {
+                let input = input.clone();
+                let title = title.clone();
+                Box::pin(async move {
+                    let existing = collections::Entity::find()
+                        .filter(collections::Column::TmdbId.eq(input.tmdb_id))
+                        .one(tx)
+                        .await?;
+                    let cid = if let Some(col) = existing {
+                        let mut active: collections::ActiveModel = col.into();
+                        active.title = Set(title);
+                        active.overview = Set(input.overview);
+                        active.poster_url = Set(input.poster_url);
+                        active.backdrop_url = Set(input.backdrop_url);
+                        active.last_synced_at = Set(Some(now));
+                        active.updated_at = Set(now);
+                        active.update(tx).await?.id
+                    } else {
+                        collections::ActiveModel {
+                            tmdb_id: Set(input.tmdb_id),
+                            title: Set(title),
+                            overview: Set(input.overview),
+                            poster_url: Set(input.poster_url),
+                            backdrop_url: Set(input.backdrop_url),
+                            monitored: Set(false),
+                            library_id: Set(None),
+                            root_folder_id: Set(None),
+                            quality_profile_id: Set(None),
+                            minimum_availability: Set(
+                                MinimumAvailability::Released.as_str().to_string()
+                            ),
+                            search_on_add: Set(false),
+                            last_synced_at: Set(Some(now)),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?
+                        .id
+                    };
+
+                    // Resolve matching movies already in the catalog by tmdb_movie ID.
+                    let part_ids_str: Vec<String> = input
+                        .parts
+                        .iter()
+                        .filter(|p| p.tmdb_movie_id > 0)
+                        .map(|p| p.tmdb_movie_id.to_string())
+                        .collect();
+                    let mut tmdb_to_item: HashMap<i32, i64> = HashMap::new();
+                    if !part_ids_str.is_empty() {
+                        let ext_rows = media_external_ids::Entity::find()
+                            .filter(
+                                media_external_ids::Column::Provider
+                                    .eq(ExternalIdProvider::TmdbMovie.as_str()),
+                            )
+                            .filter(media_external_ids::Column::ExternalId.is_in(part_ids_str))
+                            .all(tx)
+                            .await?;
+                        for row in ext_rows {
+                            if let Ok(tmdb_num) = row.external_id.parse::<i32>() {
+                                tmdb_to_item.insert(tmdb_num, row.media_item_id);
+                            }
+                        }
+                    }
+
+                    collection_parts::Entity::delete_many()
+                        .filter(collection_parts::Column::CollectionId.eq(cid))
+                        .exec(tx)
+                        .await?;
+
+                    let mut seen_parts = BTreeSet::new();
+                    for part in input.parts {
+                        if part.tmdb_movie_id <= 0 || !seen_parts.insert(part.tmdb_movie_id) {
+                            continue;
+                        }
+                        let part_title = part.title.trim();
+                        if part_title.is_empty() {
+                            continue;
+                        }
+                        let matched_item_id = tmdb_to_item.get(&part.tmdb_movie_id).copied();
+                        collection_parts::ActiveModel {
+                            collection_id: Set(cid),
+                            tmdb_movie_id: Set(part.tmdb_movie_id),
+                            title: Set(part_title.chars().take(255).collect()),
+                            year: Set(part.year),
+                            poster_url: Set(part.poster_url),
+                            release_date: Set(clean_opt_len(part.release_date, 32)),
+                            media_item_id: Set(matched_item_id),
+                        }
+                        .insert(tx)
+                        .await?;
+
+                        if let Some(item_id) = matched_item_id {
+                            media_items::Entity::update_many()
+                                .col_expr(media_items::Column::CollectionId, Expr::value(cid))
+                                .filter(media_items::Column::Id.eq(item_id))
+                                .exec(tx)
+                                .await?;
+                        }
+                    }
+
+                    Ok::<_, CoreError>(CollectionId::new(cid))
+                })
+            })
+            .await?;
+
+        self.get_collection(cid).await
+    }
+
+    pub async fn list_collections(
+        &self,
+        page: PageRequest,
+    ) -> Result<Paginated<CollectionSummary>, CoreError> {
+        let conn = self.db.read().conn();
+        let norm = page.normalized();
+        let total = collections::Entity::find().count(conn).await?;
+        let rows = collections::Entity::find()
+            .order_by_asc(collections::Column::Title)
+            .order_by_asc(collections::Column::Id)
+            .offset(norm.offset)
+            .limit(norm.page_size)
+            .all(conn)
+            .await?;
+
+        let parts_by_col = load_collection_parts_map(conn, &rows).await?;
+        let items = rows
+            .into_iter()
+            .map(|c| {
+                let parts = parts_by_col.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+                build_collection_summary(c, parts)
+            })
+            .collect();
+        Ok(Paginated::new(items, norm, total))
+    }
+
+    pub async fn get_collection(&self, id: CollectionId) -> Result<CollectionDetail, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(row) = collections::Entity::find_by_id(id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Collection {} not found",
+                id.as_i64()
+            )));
+        };
+        let parts = collection_parts::Entity::find()
+            .filter(collection_parts::Column::CollectionId.eq(row.id))
+            .order_by_asc(collection_parts::Column::ReleaseDate)
+            .order_by_asc(collection_parts::Column::TmdbMovieId)
+            .all(conn)
+            .await?;
+        Ok(CollectionDetail {
+            summary: build_collection_summary(row, &parts),
+            parts: parts
+                .into_iter()
+                .map(|p| CollectionPartView {
+                    tmdb_movie_id: p.tmdb_movie_id,
+                    title: p.title,
+                    year: p.year,
+                    poster_url: p.poster_url,
+                    release_date: p.release_date,
+                    media_item_id: p.media_item_id.map(MediaItemId::new),
+                })
+                .collect(),
+        })
+    }
+
+    pub async fn update_collection(
+        &self,
+        id: CollectionId,
+        input: UpdateCollectionInput,
+    ) -> Result<CollectionDetail, CoreError> {
+        let now = Utc::now().fixed_offset();
+        self.db
+            .write_tx(|tx| {
+                let input = input.clone();
+                Box::pin(async move {
+                    let Some(existing) = collections::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Collection {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let mut active: collections::ActiveModel = existing.into();
+                    if let Some(m) = input.monitored {
+                        active.monitored = Set(m);
+                    }
+                    if let Some(lid) = input.library_id {
+                        active.library_id = Set(lid.map(LibraryId::as_i64));
+                    }
+                    if let Some(rfid) = input.root_folder_id {
+                        active.root_folder_id = Set(rfid.map(RootFolderId::as_i64));
+                    }
+                    if let Some(qpid) = input.quality_profile_id {
+                        active.quality_profile_id = Set(qpid.map(QualityProfileId::as_i64));
+                    }
+                    if let Some(avail) = input.minimum_availability {
+                        active.minimum_availability = Set(avail.as_str().to_string());
+                    }
+                    if let Some(s) = input.search_on_add {
+                        active.search_on_add = Set(s);
+                    }
+                    active.updated_at = Set(now);
+                    active.update(tx).await.map_err(|e| {
+                        if is_foreign_key_violation(&e) {
+                            CoreError::validation(
+                                "Referenced library, root folder, or quality profile does not exist",
+                                None::<&str>,
+                            )
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        self.get_collection(id).await
+    }
+
+    pub async fn replace_fribb_mappings(&self, entries: &[FribbEntry]) -> Result<usize, CoreError> {
+        let now = Utc::now().fixed_offset();
+        let total = entries.len();
+        self.db
+            .write_tx(|tx| {
+                let entries = entries.to_vec();
+                Box::pin(async move {
+                    anime_id_mappings::Entity::delete_many()
+                        .filter(anime_id_mappings::Column::Source.eq("fribb"))
+                        .exec(tx)
+                        .await?;
+
+                    for chunk in entries.chunks(FRIBB_INSERT_CHUNK_SIZE) {
+                        let models: Vec<anime_id_mappings::ActiveModel> = chunk
+                            .iter()
+                            .map(|e| anime_id_mappings::ActiveModel {
+                                anilist_id: Set(e.anilist_id),
+                                anidb_id: Set(e.anidb_id),
+                                mal_id: Set(e.mal_id),
+                                tmdb_id: Set(e.tmdb_id),
+                                tvdb_id: Set(e.tvdb_id),
+                                imdb_id: Set(clean_opt_len(e.imdb_id.clone(), 32)),
+                                media_type: Set(e.media_type.chars().take(32).collect()),
+                                season_tmdb: Set(e.season_tmdb),
+                                season_tvdb: Set(e.season_tvdb),
+                                source: Set("fribb".to_string()),
+                                updated_at: Set(now),
+                                ..Default::default()
+                            })
+                            .collect();
+                        anime_id_mappings::Entity::insert_many(models)
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        Ok(total)
+    }
+
+    pub async fn lookup_anime_mappings(
+        &self,
+        query: AnimeMappingQuery,
+    ) -> Result<Vec<AnimeMappingView>, CoreError> {
+        let mut cond = Condition::any();
+        let mut has_filter = false;
+        if let Some(id) = query.anilist_id {
+            cond = cond.add(anime_id_mappings::Column::AnilistId.eq(id));
+            has_filter = true;
+        }
+        if let Some(id) = query.anidb_id {
+            cond = cond.add(anime_id_mappings::Column::AnidbId.eq(id));
+            has_filter = true;
+        }
+        if let Some(id) = query.mal_id {
+            cond = cond.add(anime_id_mappings::Column::MalId.eq(id));
+            has_filter = true;
+        }
+        if let Some(id) = query.tmdb_id {
+            cond = cond.add(anime_id_mappings::Column::TmdbId.eq(id));
+            has_filter = true;
+        }
+        if let Some(id) = query.tvdb_id {
+            cond = cond.add(anime_id_mappings::Column::TvdbId.eq(id));
+            has_filter = true;
+        }
+        if let Some(imdb) = query
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cond = cond.add(anime_id_mappings::Column::ImdbId.eq(imdb.to_string()));
+            has_filter = true;
+        }
+        if !has_filter {
+            return Ok(Vec::new());
+        }
+
+        let rows = anime_id_mappings::Entity::find()
+            .filter(cond)
+            .order_by_asc(anime_id_mappings::Column::Id)
+            .all(self.db.read().conn())
+            .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| AnimeMappingView {
+                id: AnimeMappingId::new(r.id),
+                anilist_id: r.anilist_id,
+                anidb_id: r.anidb_id,
+                mal_id: r.mal_id,
+                tmdb_id: r.tmdb_id,
+                tvdb_id: r.tvdb_id,
+                imdb_id: r.imdb_id,
+                media_type: r.media_type,
+                season_tmdb: r.season_tmdb,
+                season_tvdb: r.season_tvdb,
+                source: r.source,
+                updated_at: r.updated_at.with_timezone(&Utc),
+            })
+            .collect())
+    }
+}
+
+fn validate_title(raw: &str) -> Result<String, CoreError> {
+    let clean = raw.trim().to_string();
+    if clean.is_empty() || clean.len() > 255 {
+        return Err(CoreError::validation(
+            "Media title must be between 1 and 255 characters",
+            Some("title"),
+        ));
+    }
+    Ok(clean)
+}
+
+fn compute_sort_title(title: &str) -> String {
+    let generated = make_sort_title(title);
+    let clean = generated.trim();
+    if clean.is_empty() {
+        title.trim().to_ascii_lowercase().chars().take(255).collect()
+    } else {
+        clean.chars().take(255).collect()
+    }
+}
+
+fn clean_opt_len(raw: Option<String>, max_len: usize) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(max_len).collect())
+}
+
+fn sanitize_like_literal(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '%' | '_' | '\\' | '\0'))
+        .collect()
+}
+
+fn normalize_external_ids(
+    raw: &[(ExternalIdProvider, String)],
+) -> Result<Vec<(ExternalIdProvider, String)>, CoreError> {
+    let mut map: BTreeMap<ExternalIdProvider, String> = BTreeMap::new();
+    for (provider, val) in raw {
+        let clean = val.trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.len() > 64 {
+            return Err(CoreError::validation(
+                "External ID must not exceed 64 characters",
+                Some("external_ids"),
+            ));
+        }
+        map.insert(*provider, clean);
+    }
+    Ok(map.into_iter().collect())
+}
+
+fn normalize_aliases(raw: &[UpsertAliasInput]) -> Vec<(String, String, Option<String>, String)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let alias = item.alias.trim();
+        if alias.is_empty() {
+            continue;
+        }
+        let alias_capped: String = alias.chars().take(255).collect();
+        let norm: String = alias_capped.to_ascii_lowercase();
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        let source = item
+            .source
+            .trim()
+            .chars()
+            .take(32)
+            .collect::<String>();
+        let source = if source.is_empty() {
+            "metadata".to_string()
+        } else {
+            source
+        };
+        out.push((
+            alias_capped,
+            norm,
+            clean_opt_len(item.language.clone(), 32),
+            source,
+        ));
+    }
+    out
+}
+
+fn normalize_genres(raw: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for g in raw {
+        let clean = g.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let capped: String = clean.chars().take(64).collect();
+        if seen.insert(capped.to_ascii_lowercase()) {
+            out.push(capped);
+        }
+    }
+    out
+}
+
+async fn resolve_existing_item_id(
+    tx: &DatabaseTransaction,
+    expected_type: MediaType,
+    ext_ids: &[(ExternalIdProvider, String)],
+) -> Result<Option<i64>, CoreError> {
+    let mut matched_ids = BTreeSet::new();
+    for (provider, val) in ext_ids {
+        if let Some(row) = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
+            .filter(media_external_ids::Column::ExternalId.eq(val))
+            .one(tx)
+            .await?
+        {
+            matched_ids.insert(row.media_item_id);
+        }
+    }
+    if matched_ids.len() > 1 {
+        return Err(CoreError::Conflict(
+            "Supplied external IDs resolve to different existing media items".to_string(),
+        ));
+    }
+    if let Some(&item_id) = matched_ids.iter().next() {
+        if let Some(existing) = media_items::Entity::find_by_id(item_id).one(tx).await? {
+            let existing_is_movie = existing.media_type == MediaType::Movie.as_str();
+            let expected_is_movie = expected_type == MediaType::Movie;
+            if existing_is_movie != expected_is_movie {
+                return Err(CoreError::Conflict(format!(
+                    "External ID belongs to a '{}' media item, incompatible with '{}'",
+                    existing.media_type,
+                    expected_type.as_str()
+                )));
+            }
+        }
+        return Ok(Some(item_id));
+    }
+    Ok(None)
+}
+
+async fn sync_external_ids(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    ext_ids: &[(ExternalIdProvider, String)],
+) -> Result<(), CoreError> {
+    for (provider, val) in ext_ids {
+        let existing_for_item = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::MediaItemId.eq(media_item_id))
+            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
+            .one(tx)
+            .await?;
+
+        if let Some(row) = existing_for_item {
+            if row.external_id != *val {
+                let mut active: media_external_ids::ActiveModel = row.into();
+                active.external_id = Set(val.clone());
+                active.update(tx).await.map_err(map_catalog_db_err)?;
+            }
+        } else {
+            media_external_ids::ActiveModel {
+                media_item_id: Set(media_item_id),
+                provider: Set(provider.as_str().to_string()),
+                external_id: Set(val.clone()),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await
+            .map_err(map_catalog_db_err)?;
+        }
+    }
+    Ok(())
+}
+
+async fn sync_aliases(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    aliases: &[(String, String, Option<String>, String)],
+) -> Result<(), CoreError> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let existing_norms: BTreeSet<String> = media_aliases::Entity::find()
+        .filter(media_aliases::Column::MediaItemId.eq(media_item_id))
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|a| a.normalized_alias)
+        .collect();
+    for (alias, norm, lang, source) in aliases {
+        if existing_norms.contains(norm) {
+            continue;
+        }
+        media_aliases::ActiveModel {
+            media_item_id: Set(media_item_id),
+            alias: Set(alias.clone()),
+            normalized_alias: Set(norm.clone()),
+            language: Set(lang.clone()),
+            source: Set(source.clone()),
+            ..Default::default()
+        }
+        .insert(tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn sync_genres(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    genre_names: &[String],
+) -> Result<(), CoreError> {
+    media_item_genres::Entity::delete_many()
+        .filter(media_item_genres::Column::MediaItemId.eq(media_item_id))
+        .exec(tx)
+        .await?;
+    if genre_names.is_empty() {
+        return Ok(());
+    }
+    for name in genre_names {
+        genres::Entity::insert(genres::ActiveModel {
+            name: Set(name.clone()),
+            ..Default::default()
+        })
+        .on_conflict(OnConflict::column(genres::Column::Name).do_nothing().to_owned())
+        .exec(tx)
+        .await?;
+    }
+    let genre_rows = genres::Entity::find()
+        .filter(genres::Column::Name.is_in(genre_names.to_vec()))
+        .all(tx)
+        .await?;
+    for gr in genre_rows {
+        media_item_genres::ActiveModel {
+            media_item_id: Set(media_item_id),
+            genre_id: Set(gr.id),
+        }
+        .insert(tx)
+        .await?;
+    }
+    Ok(())
+}
+
+fn map_catalog_db_err(err: sea_orm::DbErr) -> CoreError {
+    if is_unique_violation(&err) {
+        CoreError::Conflict("Duplicate external ID or unique catalog constraint violated".to_string())
+    } else if is_foreign_key_violation(&err) {
+        CoreError::validation(
+            "Referenced collection or foreign key does not exist",
+            None::<&str>,
+        )
+    } else {
+        CoreError::from(err)
+    }
+}
+
+fn model_to_item_summary(row: media_items::Model) -> MediaItemSummary {
+    let media_type = row.media_type.parse::<MediaType>().unwrap_or(MediaType::Movie);
+    MediaItemSummary {
+        id: MediaItemId::new(row.id),
+        media_type,
+        title: row.title,
+        sort_title: row.sort_title,
+        year: row.year,
+        status: row.status,
+        poster_url: row.poster_url,
+        backdrop_url: row.backdrop_url,
+        collection_id: row.collection_id.map(CollectionId::new),
+        created_at: row.created_at.with_timezone(&Utc),
+        updated_at: row.updated_at.with_timezone(&Utc),
+    }
+}
+
+async fn hydrate_media_item_detail(
+    conn: &DatabaseConnection,
+    row: media_items::Model,
+) -> Result<MediaItemDetail, CoreError> {
+    let media_type = row.media_type.parse::<MediaType>().unwrap_or(MediaType::Movie);
+    let movie_details_row = if media_type == MediaType::Movie {
+        movie_details::Entity::find_by_id(row.id).one(conn).await?
+    } else {
+        None
+    };
+    let series_details_row = if media_type != MediaType::Movie {
+        series_details::Entity::find_by_id(row.id).one(conn).await?
+    } else {
+        None
+    };
+
+    let ext_rows = media_external_ids::Entity::find()
+        .filter(media_external_ids::Column::MediaItemId.eq(row.id))
+        .order_by_asc(media_external_ids::Column::Provider)
+        .all(conn)
+        .await?;
+    let external_ids = ext_rows
+        .into_iter()
+        .filter_map(|e| {
+            e.provider
+                .parse::<ExternalIdProvider>()
+                .ok()
+                .map(|provider| ExternalIdView {
+                    provider,
+                    external_id: e.external_id,
+                })
+        })
+        .collect();
+
+    let alias_rows = media_aliases::Entity::find()
+        .filter(media_aliases::Column::MediaItemId.eq(row.id))
+        .order_by_asc(media_aliases::Column::Id)
+        .all(conn)
+        .await?;
+    let aliases = alias_rows
+        .into_iter()
+        .map(|a| MediaAliasView {
+            alias: a.alias,
+            language: a.language,
+            source: a.source,
+        })
+        .collect();
+
+    let genre_joins = media_item_genres::Entity::find()
+        .filter(media_item_genres::Column::MediaItemId.eq(row.id))
+        .all(conn)
+        .await?;
+    let genre_ids: Vec<i64> = genre_joins.into_iter().map(|j| j.genre_id).collect();
+    let genre_list = if genre_ids.is_empty() {
+        Vec::new()
+    } else {
+        genres::Entity::find()
+            .filter(genres::Column::Id.is_in(genre_ids))
+            .order_by_asc(genres::Column::Name)
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|g| GenreView {
+                id: GenreId::new(g.id),
+                name: g.name,
+            })
+            .collect()
+    };
+
+    let season_rows = seasons::Entity::find()
+        .filter(seasons::Column::MediaItemId.eq(row.id))
+        .order_by_asc(seasons::Column::SeasonNumber)
+        .all(conn)
+        .await?;
+    let episode_rows = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(row.id))
+        .order_by_asc(episodes::Column::SeasonNumber)
+        .order_by_asc(episodes::Column::EpisodeNumber)
+        .all(conn)
+        .await?;
+
+    let mut eps_by_season: HashMap<i64, Vec<EpisodeView>> = HashMap::new();
+    for ep in episode_rows {
+        eps_by_season
+            .entry(ep.season_id)
+            .or_default()
+            .push(EpisodeView {
+                id: EpisodeId::new(ep.id),
+                season_id: SeasonId::new(ep.season_id),
+                season_number: ep.season_number,
+                episode_number: ep.episode_number,
+                absolute_number: ep.absolute_number,
+                scene_season_number: ep.scene_season_number,
+                scene_episode_number: ep.scene_episode_number,
+                scene_absolute_number: ep.scene_absolute_number,
+                title: ep.title,
+                overview: ep.overview,
+                air_date: ep.air_date,
+                air_timestamp: ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+                runtime_mins: ep.runtime_mins,
+            });
+    }
+
+    let seasons = season_rows
+        .into_iter()
+        .map(|s| {
+            let episodes = eps_by_season.remove(&s.id).unwrap_or_default();
+            SeasonWithEpisodesView {
+                id: SeasonId::new(s.id),
+                season_number: s.season_number,
+                name: s.name,
+                overview: s.overview,
+                poster_url: s.poster_url,
+                air_date: s.air_date,
+                episodes,
+            }
+        })
+        .collect();
+
+    Ok(MediaItemDetail {
+        id: MediaItemId::new(row.id),
+        media_type,
+        title: row.title,
+        sort_title: row.sort_title,
+        year: row.year,
+        overview: row.overview,
+        status: row.status,
+        poster_url: row.poster_url,
+        backdrop_url: row.backdrop_url,
+        runtime_mins: row.runtime_mins,
+        content_rating: row.content_rating,
+        original_language: row.original_language,
+        collection_id: row.collection_id.map(CollectionId::new),
+        last_metadata_sync_at: row.last_metadata_sync_at.map(|ts| ts.with_timezone(&Utc)),
+        movie_details: movie_details_row.map(|md| MovieDetailsView {
+            in_cinemas_date: md.in_cinemas_date,
+            digital_release_date: md.digital_release_date,
+            physical_release_date: md.physical_release_date,
+        }),
+        series_details: series_details_row.map(|sd| SeriesDetailsView {
+            series_type: sd.series_type.parse::<SeriesType>().unwrap_or(SeriesType::Standard),
+            broadcast_type: sd.broadcast_type,
+            network_name: sd.network_name,
+            episode_ordering: sd
+                .episode_ordering
+                .parse::<EpisodeOrdering>()
+                .unwrap_or(EpisodeOrdering::TmdbAired),
+            tmdb_episode_group_id: sd.tmdb_episode_group_id,
+        }),
+        external_ids,
+        aliases,
+        genres: genre_list,
+        seasons,
+        created_at: row.created_at.with_timezone(&Utc),
+        updated_at: row.updated_at.with_timezone(&Utc),
+    })
+}
+
+async fn load_collection_parts_map(
+    conn: &DatabaseConnection,
+    cols: &[collections::Model],
+) -> Result<HashMap<i64, Vec<collection_parts::Model>>, CoreError> {
+    if cols.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<i64> = cols.iter().map(|c| c.id).collect();
+    let rows = collection_parts::Entity::find()
+        .filter(collection_parts::Column::CollectionId.is_in(ids))
+        .all(conn)
+        .await?;
+    let mut map: HashMap<i64, Vec<collection_parts::Model>> = HashMap::new();
+    for r in rows {
+        map.entry(r.collection_id).or_default().push(r);
+    }
+    Ok(map)
+}
+
+fn build_collection_summary(
+    row: collections::Model,
+    parts: &[collection_parts::Model],
+) -> CollectionSummary {
+    let available_count = parts.iter().filter(|p| p.media_item_id.is_some()).count();
+    CollectionSummary {
+        id: CollectionId::new(row.id),
+        tmdb_id: row.tmdb_id,
+        title: row.title,
+        overview: row.overview,
+        poster_url: row.poster_url,
+        backdrop_url: row.backdrop_url,
+        monitored: row.monitored,
+        library_id: row.library_id.map(LibraryId::new),
+        root_folder_id: row.root_folder_id.map(RootFolderId::new),
+        quality_profile_id: row.quality_profile_id.map(QualityProfileId::new),
+        minimum_availability: row
+            .minimum_availability
+            .parse::<MinimumAvailability>()
+            .unwrap_or(MinimumAvailability::Released),
+        search_on_add: row.search_on_add,
+        part_count: parts.len(),
+        available_count,
+        last_synced_at: row.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
+        created_at: row.created_at.with_timezone(&Utc),
+        updated_at: row.updated_at.with_timezone(&Utc),
+    }
+}

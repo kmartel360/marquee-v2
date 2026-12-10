@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod catalog;
 pub mod config_store;
 pub mod crypto;
 pub mod error;
@@ -12,6 +13,14 @@ pub mod tags;
 
 pub use auth::{
     ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,
+};
+pub use catalog::{
+    AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
+    CollectionSummary, EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView,
+    MediaAliasView, MediaCatalogFilter, MediaItemDetail, MediaItemSummary, MovieDetailsView,
+    SeasonWithEpisodesView, SeriesDetailsView, UpdateCollectionInput, UpsertAliasInput,
+    UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
+    UpsertSeasonInput, UpsertSeriesInput,
 };
 pub use config_store::ConfigStore;
 pub use crypto::{SecretKey, SecretKeySource};
