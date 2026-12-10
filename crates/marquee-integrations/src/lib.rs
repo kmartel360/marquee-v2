@@ -3,14 +3,9 @@ pub mod http;
 pub mod indexers;
 pub mod media_servers;
 pub mod mediainfo;
+pub mod metadata;
 pub mod notifications;
 pub mod resilience;
-
-use anyhow::Result;
-use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-
-use marquee_domain::MediaType;
 
 pub use downloads::{
     AddDownloadRequest, AddDownloadResult, ClientConnection, ClientTestResult, DownloadClient,
@@ -35,31 +30,19 @@ pub use media_servers::{
     PlexDiscoveryStore, RemoteLibraryInfo, apply_path_mappings,
 };
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
+pub use metadata::{
+    AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
+    CorrelatedEpisodeUpdate, FribbEntry, FribbIndex, FribbSyncResult, MetadataProvider,
+    MetadataSearchResult, ShowEpisodeKey, TmdbClient, TmdbCollectionDetails, TmdbCollectionPart,
+    TmdbDiscoverEntry, TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary,
+    TmdbEpisodeSummary, TmdbMovieDetails, TmdbMultiSearchResult, TmdbPreferences, TmdbSearchResult,
+    TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails, TvMazeClient, TvMazeEpisodeAir,
+    TvMazeShowMeta, TvdbClient, TvdbEpisode, TvdbSeriesExtended, TvdbTestOutcome,
+    XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes,
+    normalize_episode_ordering,
+};
 pub use notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload, hmac_sha256_hex,
 };
 pub use resilience::{HttpResilience, TransientError, is_transient_status};
-
-// ============================================================================
-// Phase 2B-2b Forward-Compatible Contracts (Metadata Providers)
-// ============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetadataSearchResult {
-    pub external_id: String,
-    pub media_type: MediaType,
-    pub title: String,
-    pub year: Option<i32>,
-    pub overview: Option<String>,
-    pub poster_url: Option<String>,
-}
-
-#[async_trait]
-pub trait MetadataProvider: Send + Sync {
-    async fn search(
-        &self,
-        query: &str,
-        media_type: Option<MediaType>,
-    ) -> Result<Vec<MetadataSearchResult>>;
-}
