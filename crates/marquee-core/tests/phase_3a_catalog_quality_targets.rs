@@ -921,6 +921,22 @@ async fn target_service_presets_multi_version_rollups_bulk_exclusions_and_recomp
 
     let executed = rt.jobs.dispatch_due_once(&rt).await.unwrap();
     assert_eq!(executed, 1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let jobs_page = rt.jobs.list(PageRequest::default(), None, None).await.unwrap();
+        if !jobs_page
+            .items
+            .iter()
+            .any(|j| matches!(j.state, JobState::Queued | JobState::Running))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for recompute job to finish"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let d1_recomputed = rt.targets.get_target(vt_1080.summary.id).await.unwrap();
     assert!(d1_recomputed.summary.cutoff_met);
     let jobs_list = rt

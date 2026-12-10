@@ -1,0 +1,1103 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use marquee_core::media_fs::{ensure_within_root, resolve_target_dir};
+use marquee_core::{
+    AppRuntime, CoreError, CreateLibraryInput, CreateVersionTargetInput, EnqueueJobRequest,
+    ImportFileRequest, ImportMode, JOB_LIBRARY_SCAN, JOB_RECYCLE_BIN_CLEANUP,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+    SaveQualityProfileInput, ScanOptions, SecretKey, TransferOutcome, UpsertEpisodeInput,
+    UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
+};
+use marquee_db::DbPools;
+use marquee_db::entities::{activity_history, outbox_events};
+use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::quality::QualityTierConfig;
+use marquee_domain::{
+    DownloadProtocol, EpisodeOrdering, ExternalIdProvider, JobState, MediaType, MinimumAvailability,
+    MonitorPreset, ProfileMode, QueueClass, ScanProfileMode, SeriesType, SourceKind,
+    VirtualMediaType,
+};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("phase_3b_test.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let rt = Arc::new(AppRuntime::new(db, key));
+
+    let mut cfg = MediaManagementConfig::preset_trash();
+    cfg.use_ffprobe = false;
+    rt.importer
+        .update_media_management_config(cfg)
+        .await
+        .expect("disable ffprobe in tests");
+
+    (dir, rt)
+}
+
+async fn create_movie_and_tv_profiles(
+    rt: &AppRuntime,
+) -> (marquee_domain::QualityProfileId, marquee_domain::QualityProfileId) {
+    let movie_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Movie 4K Cutoff".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Remux-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Remux-2160p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let tv_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV 1080p".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "WEBDL-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    (movie_prof.id, tv_prof.id)
+}
+
+#[tokio::test]
+async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing() {
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, tv_prof) = create_movie_and_tv_profiles(&rt).await;
+
+    let movies_root = dir.path().join("movies");
+    let tv_root = dir.path().join("tv");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Movie catalog item + target
+    let dune = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(155),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "438631".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let movie_folder = movies_root.join("Dune (2021)");
+    std::fs::create_dir_all(&movie_folder).unwrap();
+    let movie_file = movie_folder.join("Dune.2021.1080p.BluRay.x264-GROUP.mkv");
+    std::fs::write(&movie_file, b"fake-movie-bytes-12345").unwrap();
+    // Sample and unmatched files
+    let sample_dir = movie_folder.join("Sample");
+    std::fs::create_dir_all(&sample_dir).unwrap();
+    std::fs::write(sample_dir.join("sample.mkv"), b"sample").unwrap();
+    let unmatched_dir = movies_root.join("Unmatched Movie (2024)");
+    std::fs::create_dir_all(&unmatched_dir).unwrap();
+    std::fs::write(
+        unmatched_dir.join("Unmatched.Movie.2024.2160p.WEB-DL.mkv"),
+        b"unmatched-video",
+    )
+    .unwrap();
+
+    let dune_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: dune.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Dune (2021)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Series catalog item + episodes + target
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: Some("Apple TV+".to_string()),
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "95396".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2022-02-18".to_string()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Good News About Hell".to_string()),
+                        overview: None,
+                        air_date: Some("2022-02-18".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(57),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Half Loop".to_string()),
+                        overview: None,
+                        air_date: Some("2022-02-18".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(55),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 3,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("In Perpetuity".to_string()),
+                        overview: None,
+                        air_date: Some("2022-02-25".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(55),
+                    },
+                ],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+
+    let show_dir = tv_root.join("Severance (2022)").join("Season 01");
+    std::fs::create_dir_all(&show_dir).unwrap();
+    let multi_ep_file = show_dir.join("Severance.S01E01E02.1080p.WEB-DL.mkv");
+    std::fs::write(&multi_ep_file, b"s01e01e02").unwrap();
+    // Anime extra should be ignored by scanner
+    std::fs::write(show_dir.join("NCOP1.mkv"), b"creditless-op").unwrap();
+
+    let show_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Severance (2022)".to_string(),
+            quality_profile_id: Some(tv_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // First scan of movies library
+    let mov_rep1 = rt
+        .scanner
+        .scan_library(
+            mov_lib.id,
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mov_rep1.targets_scanned, 1);
+    assert_eq!(mov_rep1.files_scanned, 1);
+    assert_eq!(mov_rep1.files_added, 1);
+    assert_eq!(mov_rep1.files_pruned, 0);
+    assert_eq!(mov_rep1.unmatched_files.len(), 1);
+    assert!(
+        mov_rep1.unmatched_files[0]
+            .relative_path
+            .contains("Unmatched.Movie.2024")
+    );
+
+    let dune_after = rt.targets.get_target(dune_vt.summary.id).await.unwrap();
+    assert_eq!(dune_after.summary.file_count, 1);
+    assert_eq!(dune_after.summary.best_resolution.as_deref(), Some("1080p"));
+    assert!(!dune_after.summary.cutoff_met); // 1080p < Remux-2160p cutoff
+
+    // Second scan of movies library -> incremental skip
+    let mov_rep2 = rt
+        .scanner
+        .scan_library(
+            mov_lib.id,
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mov_rep2.files_added, 0);
+    assert_eq!(mov_rep2.files_updated, 0);
+    assert_eq!(mov_rep2.files_unchanged, 1);
+
+    // Scan TV library -> multi-episode file covers E01 + E02, E03 still missing, NCOP1 ignored
+    let tv_rep = rt
+        .scanner
+        .scan_library(
+            tv_lib.id,
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tv_rep.files_added, 1);
+    let show_after = rt.targets.get_target(show_vt.summary.id).await.unwrap();
+    assert_eq!(show_after.summary.file_count, 1);
+    assert_eq!(show_after.summary.monitored_episode_count, 3);
+    assert_eq!(show_after.summary.available_episode_count, 2);
+    assert_eq!(show_after.summary.missing_monitored_count, 1);
+
+    // Enable unmonitor_deleted_media, remove the movie file from disk, and rescan
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.unmonitor_deleted_media = true;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+    std::fs::remove_file(&movie_file).unwrap();
+
+    let mov_rep3 = rt
+        .scanner
+        .scan_target(
+            dune_vt.summary.id,
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mov_rep3.files_pruned, 1);
+
+    let dune_pruned = rt.targets.get_target(dune_vt.summary.id).await.unwrap();
+    assert_eq!(dune_pruned.summary.file_count, 0);
+    assert!(!dune_pruned.summary.monitored);
+}
+
+#[tokio::test]
+async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+
+    let movies_root = dir.path().join("movies");
+    let downloads_dir = dir.path().join("downloads");
+    let recycle_dir = dir.path().join("recycle_bin");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+    std::fs::create_dir_all(&recycle_dir).unwrap();
+
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.recycle_bin_path = Some(recycle_dir.to_string_lossy().to_string());
+    cfg.use_hardlinks = true;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let blade = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Blade Runner".to_string(),
+            year: Some(1982),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(117),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "78".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: blade.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Blade Runner (1982)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: Some("Final Cut".to_string()),
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // 1. Import 1080p BluRay + matching .en.srt sidecar
+    let dl_1080 = downloads_dir.join("Blade.Runner.1982.Final.Cut.1080p.BluRay.x264-CTRLHD.mkv");
+    let dl_sub = downloads_dir.join("Blade.Runner.1982.Final.Cut.1080p.BluRay.x264-CTRLHD.en.srt");
+    std::fs::write(&dl_1080, b"1080p-stream").unwrap();
+    std::fs::write(&dl_sub, b"1\n00:00:01,000 --> 00:00:02,000\nWake up.\n").unwrap();
+
+    let res1 = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: dl_1080.clone(),
+            version_target_id: vt.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Auto,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: Some(DownloadProtocol::Torrent),
+            indexer_name: Some("BTN".to_string()),
+            download_client_name: Some("qBittorrent".to_string()),
+        })
+        .await
+        .unwrap();
+
+    assert!(!res1.is_upgrade);
+    assert!(matches!(
+        res1.transfer_outcome,
+        TransferOutcome::Hardlinked | TransferOutcome::Copied
+    ));
+    assert!(res1.destination_path.exists());
+    assert!(res1.relative_path.contains("Blade Runner (1982)"));
+    assert!(res1.relative_path.contains("{edition-Final Cut}"));
+    assert!(res1.relative_path.contains("BluRay-1080p"));
+    assert_eq!(res1.extra_files_imported.len(), 1);
+    assert!(res1.extra_files_imported[0].ends_with(".en.srt"));
+    assert!(dl_1080.exists()); // hardlink/copy kept source intact
+
+    let after1 = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert_eq!(after1.summary.file_count, 1);
+    assert_eq!(after1.summary.best_resolution.as_deref(), Some("1080p"));
+    assert!(!after1.summary.cutoff_met);
+
+    // 2. Upgrade to 2160p Remux -> moves old 1080p file to recycle bin
+    let dl_2160 = downloads_dir.join("Blade.Runner.1982.Final.Cut.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv");
+    std::fs::write(&dl_2160, b"2160p-remux-stream").unwrap();
+
+    let res2 = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: dl_2160.clone(),
+            version_target_id: vt.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: Some(DownloadProtocol::Usenet),
+            indexer_name: Some("NZBgeek".to_string()),
+            download_client_name: Some("SABnzbd".to_string()),
+        })
+        .await
+        .unwrap();
+
+    assert!(res2.is_upgrade);
+    assert_eq!(res2.transfer_outcome, TransferOutcome::Copied);
+    assert!(res2.destination_path.exists());
+    assert_eq!(res2.replaced_files, vec![res1.relative_path.clone()]);
+    assert_eq!(res2.recycled_paths.len(), 1);
+    assert!(res2.recycled_paths[0].exists());
+    assert!(!res1.destination_path.exists());
+
+    let after2 = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert_eq!(after2.summary.file_count, 1);
+    assert_eq!(after2.summary.best_resolution.as_deref(), Some("2160p"));
+    assert!(after2.summary.cutoff_met);
+
+    // Check activity_history & outbox_events
+    let conn = rt.db.read().conn();
+    let history = activity_history::Entity::find()
+        .order_by_asc(activity_history::Column::Id)
+        .all(conn)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].event_type, "imported");
+    assert_eq!(history[1].event_type, "upgraded");
+
+    let outbox = outbox_events::Entity::find()
+        .order_by_asc(outbox_events::Column::Id)
+        .all(conn)
+        .await
+        .unwrap();
+    assert!(
+        outbox
+            .iter()
+            .any(|o| o.topic == OUTBOX_TOPIC_MEDIA_SERVER_REFRESH)
+    );
+    assert!(
+        outbox
+            .iter()
+            .any(|o| o.topic == OUTBOX_TOPIC_NOTIFICATION_DISPATCH)
+    );
+}
+
+#[tokio::test]
+async fn importer_series_multi_episode_and_organize_preview_apply() {
+    let (dir, rt) = test_runtime().await;
+    let (_, tv_prof) = create_movie_and_tv_profiles(&rt).await;
+
+    let tv_root = dir.path().join("tv");
+    let downloads_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Andor".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: Some("Disney+".to_string()),
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "83867".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2022-09-21".to_string()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Kassa".to_string()),
+                        overview: None,
+                        air_date: Some("2022-09-21".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(42),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("That Would Be Me".to_string()),
+                        overview: None,
+                        air_date: Some("2022-09-21".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(38),
+                    },
+                ],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+
+    let show_detail = rt.catalog.get_item(show.id).await.unwrap();
+    let ep_ids: Vec<_> = show_detail.seasons[0]
+        .episodes
+        .iter()
+        .map(|e| e.id)
+        .collect();
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Andor (2022)".to_string(),
+            quality_profile_id: Some(tv_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let dl_path = downloads_dir.join("Andor.S01E01-E02.1080p.DSNP.WEB-DL.DDP5.1.H.264-FLUX.mkv");
+    std::fs::write(&dl_path, b"andor-multi-ep").unwrap();
+
+    let imported = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: dl_path,
+            version_target_id: vt.summary.id,
+            episode_ids: ep_ids.clone(),
+            mode: ImportMode::Move,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(imported.transfer_outcome, TransferOutcome::Moved);
+    assert!(imported.relative_path.starts_with("Season 01/"));
+    assert!(imported.relative_path.contains("S01E01-E02"));
+    assert_eq!(imported.media_file.episode_ids.len(), 2);
+
+    // Switch naming config to clean Plex style -> preview_organize -> apply_organize
+    let mut plex_cfg = MediaManagementConfig::preset_plex();
+    plex_cfg.use_ffprobe = false;
+    rt.importer
+        .update_media_management_config(plex_cfg)
+        .await
+        .unwrap();
+
+    let preview = rt.importer.preview_organize(vt.summary.id).await.unwrap();
+    assert_eq!(preview.len(), 1);
+    assert!(preview[0].changed);
+    assert!(
+        !preview[0].proposed_relative_path.contains("FLUX"),
+        "expected Plex format without release group, got {}",
+        preview[0].proposed_relative_path
+    );
+
+    let applied = rt.importer.apply_organize(vt.summary.id).await.unwrap();
+    assert_eq!(applied.renamed_count, 1);
+
+    let vt_after = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert_eq!(
+        vt_after.files[0].relative_path,
+        preview[0].proposed_relative_path
+    );
+    assert!(
+        tv_root
+            .join("Andor (2022)")
+            .join(&vt_after.files[0].relative_path)
+            .exists()
+    );
+    assert!(!imported.destination_path.exists());
+
+    let conn = rt.db.read().conn();
+    let relocated = activity_history::Entity::find()
+        .filter(activity_history::Column::EventType.eq("relocated"))
+        .all(conn)
+        .await
+        .unwrap();
+    assert_eq!(relocated.len(), 1);
+}
+
+#[tokio::test]
+async fn importer_enforces_read_only_mode_hygiene_and_path_confinement() {
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+
+    let movies_root = dir.path().join("movies");
+    let downloads_dir = dir.path().join("downloads");
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Path confinement & symlink escape tests
+    let trav = resolve_target_dir(&movies_root, "../outside");
+    assert!(matches!(trav, Err(CoreError::Validation { .. })));
+    let abs_escape = ensure_within_root(&movies_root, &outside_dir.join("secret.mkv"));
+    assert!(matches!(abs_escape, Err(CoreError::Validation { .. })));
+
+    #[cfg(unix)]
+    {
+        let link_path = movies_root.join("escape_link");
+        std::os::unix::fs::symlink(&outside_dir, &link_path).unwrap();
+        let sym_res = ensure_within_root(&movies_root, &link_path.join("movie.mkv"));
+        assert!(matches!(sym_res, Err(CoreError::Validation { .. })));
+    }
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Alien".to_string(),
+            year: Some(1979),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(117),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "348".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Alien (1979)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let good_dl = downloads_dir.join("Alien.1979.1080p.BluRay.mkv");
+    std::fs::write(&good_dl, b"alien").unwrap();
+
+    // Read-Only Safe Mode blocks import, apply_organize, and cleanup_recycle_bin
+    let mut ro_cfg = rt.importer.get_media_management_config().await.unwrap();
+    ro_cfg.read_only_mode = true;
+    rt.importer
+        .update_media_management_config(ro_cfg)
+        .await
+        .unwrap();
+
+    let err_import = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: good_dl.clone(),
+            version_target_id: vt.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await;
+    assert!(matches!(err_import, Err(CoreError::Forbidden(_))));
+    assert!(matches!(
+        rt.importer.apply_organize(vt.summary.id).await,
+        Err(CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        rt.importer.cleanup_recycle_bin().await,
+        Err(CoreError::Forbidden(_))
+    ));
+
+    // Disable read-only mode and test malware extension block (.exe)
+    let mut rw_cfg = rt.importer.get_media_management_config().await.unwrap();
+    rw_cfg.read_only_mode = false;
+    rt.importer
+        .update_media_management_config(rw_cfg)
+        .await
+        .unwrap();
+
+    let exe_dl = downloads_dir.join("Alien.1979.1080p.BluRay.exe");
+    std::fs::write(&exe_dl, b"MZ-not-a-movie").unwrap();
+
+    let err_hygiene = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: exe_dl,
+            version_target_id: vt.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Alien.1979.1080p.BluRay.exe".to_string()),
+            protocol: Some(DownloadProtocol::Torrent),
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await;
+    assert!(matches!(err_hygiene, Err(CoreError::Validation { .. })));
+
+    let conn = rt.db.read().conn();
+    let failed_rows = activity_history::Entity::find()
+        .filter(activity_history::Column::EventType.eq("import_failed"))
+        .all(conn)
+        .await
+        .unwrap();
+    assert_eq!(failed_rows.len(), 1);
+}
+
+#[tokio::test]
+async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+
+    let movies_root = dir.path().join("movies");
+    let recycle_bin = dir.path().join("recycle_bin");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&recycle_bin).unwrap();
+
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.recycle_bin_path = Some(recycle_bin.to_string_lossy().to_string());
+    cfg.recycle_bin_cleanup_days = 7;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let heat = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Heat".to_string(),
+            year: Some(1995),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(170),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "949".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let heat_dir = movies_root.join("Heat (1995)");
+    std::fs::create_dir_all(&heat_dir).unwrap();
+    std::fs::write(heat_dir.join("Heat.1995.2160p.UHD.BluRay.REMUX.mkv"), b"heat").unwrap();
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: heat.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Heat (1995)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Seed expired and fresh files in recycle bin
+    let old_bin_sub = recycle_bin.join("OldMovie");
+    std::fs::create_dir_all(&old_bin_sub).unwrap();
+    let expired_file = old_bin_sub.join("expired.mkv");
+    {
+        let f = std::fs::File::create(&expired_file).unwrap();
+        use std::io::Write;
+        (&f).write_all(b"old-bytes-12345").unwrap();
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        f.set_modified(ten_days_ago).unwrap();
+    }
+    let fresh_file = recycle_bin.join("fresh.mkv");
+    std::fs::write(&fresh_file, b"keep-me").unwrap();
+
+    let scan_job = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_LIBRARY_SCAN.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(format!("scan:{}", mov_lib.id)),
+            priority: 1,
+            payload: json!({ "library_id": mov_lib.id }),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    let cleanup_job = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_RECYCLE_BIN_CLEANUP.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some("cleanup:recycle_bin".to_string()),
+            priority: 1,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    let dispatched = rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    assert_eq!(dispatched, 2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = rt.jobs.get(scan_job.job_id).await.unwrap();
+        let c = rt.jobs.get(cleanup_job.job_id).await.unwrap();
+        if !matches!(s.state, JobState::Queued | JobState::Running)
+            && !matches!(c.state, JobState::Queued | JobState::Running)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for jobs to finish: scan={:?}, cleanup={:?}",
+            s.state,
+            c.state
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(rt.shutdown_gracefully(Duration::from_secs(5)).await);
+
+    let finished_scan = rt.jobs.get(scan_job.job_id).await.unwrap();
+    assert_eq!(finished_scan.state, JobState::Succeeded);
+    let vt_after = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert_eq!(vt_after.summary.file_count, 1);
+
+    let finished_cleanup = rt.jobs.get(cleanup_job.job_id).await.unwrap();
+    assert_eq!(finished_cleanup.state, JobState::Succeeded);
+    assert!(!expired_file.exists());
+    assert!(!old_bin_sub.exists()); // empty subdir pruned
+    assert!(fresh_file.exists());
+}

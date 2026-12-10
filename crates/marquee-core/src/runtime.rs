@@ -16,10 +16,14 @@ use crate::catalog::CatalogService;
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
 use crate::events::EventBus;
+use crate::importer::{ImportService, JOB_RECYCLE_BIN_CLEANUP, RecycleBinCleanupJobHandler};
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
 use crate::outbox::OutboxDispatcher;
 use crate::quality::{JOB_RECOMPUTE_PROFILE_CUTOFFS, QualityService};
+use crate::scanner::{
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, LibraryScanJobHandler, ScannerService,
+};
 use crate::tags::TagService;
 use crate::targets::TargetService;
 
@@ -58,6 +62,8 @@ pub struct AppRuntime {
     pub quality: QualityService,
     pub catalog: CatalogService,
     pub targets: TargetService,
+    pub scanner: ScannerService,
+    pub importer: ImportService,
     pub jobs: JobEngine,
     pub outbox: OutboxDispatcher,
     pub events: EventBus,
@@ -80,11 +86,30 @@ impl AppRuntime {
         let catalog = CatalogService::new(db.clone(), events.clone());
         let targets = TargetService::new(db.clone(), quality.clone(), events.clone());
         let outbox = OutboxDispatcher::new(db.clone());
+        let ffprobe_semaphore = Arc::new(Semaphore::new(2));
+        let scanner = ScannerService::new(
+            db.clone(),
+            config_store.clone(),
+            quality.clone(),
+            targets.clone(),
+            events.clone(),
+            ffprobe_semaphore.clone(),
+        );
+        let importer = ImportService::new(
+            db.clone(),
+            config_store.clone(),
+            quality.clone(),
+            events.clone(),
+            ffprobe_semaphore.clone(),
+        );
 
         jobs.register_handler_sync(
             JOB_RECOMPUTE_PROFILE_CUTOFFS,
             Arc::new(RecomputeProfileCutoffsHandler),
         );
+        jobs.register_handler_sync(JOB_LIBRARY_SCAN, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_LIBRARY_RESCAN, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
 
         Self {
             db,
@@ -96,12 +121,14 @@ impl AppRuntime {
             quality,
             catalog,
             targets,
+            scanner,
+            importer,
             jobs,
             outbox,
             events,
             shutdown: CancellationToken::new(),
             tasks,
-            ffprobe_semaphore: Arc::new(Semaphore::new(2)),
+            ffprobe_semaphore,
             started_at: Utc::now(),
         }
     }

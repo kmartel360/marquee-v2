@@ -4,11 +4,14 @@ pub mod config_store;
 pub mod crypto;
 pub mod error;
 pub mod events;
+pub mod importer;
 pub mod jobs;
 pub mod libraries;
+pub mod media_fs;
 pub mod outbox;
 pub mod quality;
 pub mod runtime;
+pub mod scanner;
 pub mod tags;
 pub mod targets;
 
@@ -27,6 +30,10 @@ pub use config_store::ConfigStore;
 pub use crypto::{SecretKey, SecretKeySource};
 pub use error::CoreError;
 pub use events::{DomainEvent, EventBus};
+pub use importer::{
+    ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_RECYCLE_BIN_CLEANUP,
+    OrganizeApplyReport, OrganizePreviewItem,
+};
 pub use jobs::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobEngine, JobHandler, JobScheduleView,
     JobView,
@@ -34,6 +41,10 @@ pub use jobs::{
 pub use libraries::{
     CreateLibraryInput, LibraryService, LibraryTagRef, LibraryView, RootFolderView,
     UpdateLibraryInput,
+};
+pub use media_fs::{
+    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, RecycleBinCleanupSummary, TransferMode, TransferOutcome,
 };
 pub use outbox::{
     LoggingOutboxHandler, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput, OutboxHandler,
@@ -46,6 +57,10 @@ pub use quality::{
     UpdateQualityDefinitionInput,
 };
 pub use runtime::AppRuntime;
+pub use scanner::{
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, LibraryScanReport, ScanOptions, ScannerService,
+    TargetScanReport, UnmatchedFile,
+};
 pub use tags::{TagService, TagSummary};
 pub use targets::{
     AddImportExclusionInput, BulkUpdateTargetsInput, CreateVersionTargetInput, ImportExclusionView,
