@@ -1,13 +1,18 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, sea_query::{Expr, Func},
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
+    sea_query::{Expr, Func},
 };
 use serde::Serialize;
 
 use marquee_db::{
     DbPools,
-    entities::{library_default_tags, tags},
+    entities::{
+        delay_profile_tags, library_default_tags, release_profile_tags, tags, version_target_tags,
+    },
 };
 use marquee_domain::TagId;
 
@@ -18,6 +23,9 @@ pub struct TagSummary {
     pub id: TagId,
     pub name: String,
     pub libraries: u64,
+    pub version_targets: u64,
+    pub delay_profiles: u64,
+    pub release_profiles: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -49,34 +57,69 @@ impl TagService {
     }
 
     pub async fn list(&self) -> Result<Vec<TagSummary>, CoreError> {
+        let conn = self.db.read().conn();
         let rows = tags::Entity::find()
             .order_by_asc(tags::Column::Name)
-            .all(self.db.read().conn())
+            .all(conn)
             .await?;
 
-        let grouped_counts: Vec<(i64, i64)> = library_default_tags::Entity::find()
-            .select_only()
-            .column(library_default_tags::Column::TagId)
-            .expr_as(Func::count(Expr::col(library_default_tags::Column::LibraryId)), "cnt")
-            .group_by(library_default_tags::Column::TagId)
-            .into_tuple()
-            .all(self.db.read().conn())
-            .await?;
-
-        let lib_counts: std::collections::HashMap<i64, u64> = grouped_counts
-            .into_iter()
-            .map(|(tid, cnt)| (tid, cnt.max(0) as u64))
-            .collect();
+        let lib_counts = group_counts(
+            library_default_tags::Entity::find()
+                .select_only()
+                .column(library_default_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(library_default_tags::Column::LibraryId)), "cnt")
+                .group_by(library_default_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let vt_counts = group_counts(
+            version_target_tags::Entity::find()
+                .select_only()
+                .column(version_target_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(version_target_tags::Column::VersionTargetId)), "cnt")
+                .group_by(version_target_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let dp_counts = group_counts(
+            delay_profile_tags::Entity::find()
+                .select_only()
+                .column(delay_profile_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(delay_profile_tags::Column::DelayProfileId)), "cnt")
+                .group_by(delay_profile_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let rp_counts = group_counts(
+            release_profile_tags::Entity::find()
+                .select_only()
+                .column(release_profile_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(release_profile_tags::Column::ReleaseProfileId)), "cnt")
+                .group_by(release_profile_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
 
         Ok(rows
             .into_iter()
             .map(|r| {
                 let libraries = lib_counts.get(&r.id).copied().unwrap_or(0);
+                let version_targets = vt_counts.get(&r.id).copied().unwrap_or(0);
+                let delay_profiles = dp_counts.get(&r.id).copied().unwrap_or(0);
+                let release_profiles = rp_counts.get(&r.id).copied().unwrap_or(0);
+                let total_usages = libraries + version_targets + delay_profiles + release_profiles;
                 TagSummary {
                     id: TagId::new(r.id),
                     name: r.name,
                     libraries,
-                    total_usages: libraries,
+                    version_targets,
+                    delay_profiles,
+                    release_profiles,
+                    total_usages,
                     created_at: r.created_at.with_timezone(&Utc),
                 }
             })
@@ -114,6 +157,9 @@ impl TagService {
             id: TagId::new(inserted.id),
             name: inserted.name,
             libraries: 0,
+            version_targets: 0,
+            delay_profiles: 0,
+            release_profiles: 0,
             total_usages: 0,
             created_at: inserted.created_at.with_timezone(&Utc),
         })
@@ -148,18 +194,8 @@ impl TagService {
             })
             .await?;
 
-        let libraries = library_default_tags::Entity::find()
-            .filter(library_default_tags::Column::TagId.eq(id.as_i64()))
-            .count(self.db.read().conn())
-            .await?;
-
-        Ok(TagSummary {
-            id,
-            name: updated.name,
-            libraries,
-            total_usages: libraries,
-            created_at: updated.created_at.with_timezone(&Utc),
-        })
+        let summary = single_tag_usage(self.db.read().conn(), id, updated).await?;
+        Ok(summary)
     }
 
     pub async fn delete(&self, id: TagId) -> Result<(), CoreError> {
@@ -175,4 +211,46 @@ impl TagService {
             })
             .await
     }
+}
+
+fn group_counts(rows: Vec<(i64, i64)>) -> HashMap<i64, u64> {
+    rows.into_iter()
+        .map(|(tid, cnt)| (tid, cnt.max(0) as u64))
+        .collect()
+}
+
+async fn single_tag_usage(
+    conn: &DatabaseConnection,
+    id: TagId,
+    tag_row: tags::Model,
+) -> Result<TagSummary, CoreError> {
+    use sea_orm::PaginatorTrait;
+    let raw_id = id.as_i64();
+    let libraries = library_default_tags::Entity::find()
+        .filter(library_default_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let version_targets = version_target_tags::Entity::find()
+        .filter(version_target_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let delay_profiles = delay_profile_tags::Entity::find()
+        .filter(delay_profile_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let release_profiles = release_profile_tags::Entity::find()
+        .filter(release_profile_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let total_usages = libraries + version_targets + delay_profiles + release_profiles;
+    Ok(TagSummary {
+        id,
+        name: tag_row.name,
+        libraries,
+        version_targets,
+        delay_profiles,
+        release_profiles,
+        total_usages,
+        created_at: tag_row.created_at.with_timezone(&Utc),
+    })
 }

@@ -6,6 +6,7 @@ pub mod events;
 pub mod jobs;
 pub mod libraries;
 pub mod outbox;
+pub mod quality;
 pub mod runtime;
 pub mod tags;
 
@@ -26,6 +27,13 @@ pub use libraries::{
 };
 pub use outbox::{
     LoggingOutboxHandler, OutboxBatchSummary, OutboxDispatcher, OutboxEventInput, OutboxHandler,
+};
+pub use quality::{
+    CustomFormatView, DelayProfileView, JOB_RECOMPUTE_PROFILE_CUTOFFS, PreferredProtocol,
+    ProfileSyncSourceView, QualityDefinitionView, QualityProfileView, QualityService,
+    ReleaseProfileView, SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
+    SaveQualityProfileInput, SaveReleaseProfileInput, SyncApplySummary,
+    UpdateQualityDefinitionInput,
 };
 pub use runtime::AppRuntime;
 pub use tags::{TagService, TagSummary};
