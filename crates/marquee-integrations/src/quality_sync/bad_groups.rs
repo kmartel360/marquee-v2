@@ -1,13 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
 use crate::http::{
-    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_text, redact_url_secrets,
-    reject_cloud_metadata_url,
+    HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, deserialize_null_default, read_limited_text,
+    redact_url_secrets, reject_cloud_metadata_url,
 };
+use crate::resilience::HttpResilience;
 
 pub const TRASH_LQ_URL: &str =
     "https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json/radarr/cf/lq.json";
@@ -33,7 +35,7 @@ pub struct BadGroupsFetchResult {
 
 #[derive(Deserialize)]
 struct TrashBadGroupsFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     specifications: Vec<TrashBadGroupSpec>,
 }
 
@@ -43,11 +45,13 @@ struct TrashBadGroupSpec {
     name: String,
     #[serde(default)]
     implementation: String,
+    #[serde(default)]
+    negate: bool,
 }
 
 #[derive(Deserialize)]
 struct DictionarryYamlFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     conditions: Vec<DictionarryCondition>,
 }
 
@@ -57,86 +61,111 @@ struct DictionarryCondition {
     cond_type: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    negate: bool,
+}
+
+fn is_valid_group_name(clean: &str) -> bool {
+    !clean.is_empty()
+        && clean.len() <= 40
+        && !clean
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn insert_case_insensitive(map: &mut BTreeMap<String, String>, raw: &str) {
+    let clean = raw.trim();
+    if is_valid_group_name(clean) {
+        map.entry(clean.to_ascii_lowercase())
+            .or_insert_with(|| clean.to_string());
+    }
+}
+
+fn parse_trash_json_with_warnings(body: &str) -> (Vec<String>, Option<String>) {
+    let parsed = match serde_json::from_str::<TrashBadGroupsFile>(body) {
+        Ok(v) => v,
+        Err(err) => return (Vec::new(), Some(format!("Invalid TRaSH bad-groups JSON: {err}"))),
+    };
+    let mut out = BTreeMap::new();
+    for spec in parsed.specifications {
+        if spec.negate
+            || !spec
+                .implementation
+                .eq_ignore_ascii_case("ReleaseGroupSpecification")
+        {
+            continue;
+        }
+        insert_case_insensitive(&mut out, &spec.name);
+    }
+    (out.into_values().collect(), None)
+}
+
+fn parse_dictionarry_yaml_with_warnings(body: &str) -> (Vec<String>, Option<String>) {
+    let parsed = match serde_saphyr::from_str::<DictionarryYamlFile>(body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                Vec::new(),
+                Some(format!("Invalid Dictionarry bad-groups YAML: {err}")),
+            );
+        }
+    };
+    let mut out = BTreeMap::new();
+    for cond in parsed.conditions {
+        if cond.negate || !cond.cond_type.eq_ignore_ascii_case("release_group") {
+            continue;
+        }
+        insert_case_insensitive(&mut out, &cond.name);
+    }
+    (out.into_values().collect(), None)
 }
 
 /// Extract clean release group names from TRaSH Guides JSON (`specifications[].name`).
 pub fn extract_groups_from_trash_json(body: &str) -> Vec<String> {
-    let Ok(parsed) = serde_json::from_str::<TrashBadGroupsFile>(body) else {
-        return Vec::new();
-    };
-    let mut out = BTreeSet::new();
-    for spec in parsed.specifications {
-        if !spec
-            .implementation
-            .eq_ignore_ascii_case("ReleaseGroupSpecification")
-        {
-            continue;
-        }
-        let clean = spec.name.trim();
-        if !clean.is_empty() && clean.len() <= 40 && !clean.contains(' ') {
-            out.insert(clean.to_string());
-        }
-    }
-    out.into_iter().collect()
+    parse_trash_json_with_warnings(body).0
 }
 
 /// Extract clean release group names from Dictionarry / Profilarr YAML via `serde-saphyr`.
 pub fn extract_groups_from_dictionarry_yaml(body: &str) -> Vec<String> {
-    let Ok(parsed) = serde_saphyr::from_str::<DictionarryYamlFile>(body) else {
-        return Vec::new();
-    };
-    let mut out = BTreeSet::new();
-    for cond in parsed.conditions {
-        if !cond.cond_type.eq_ignore_ascii_case("release_group") {
-            continue;
-        }
-        let clean = cond.name.trim();
-        if !clean.is_empty() && clean.len() <= 40 && !clean.contains(' ') {
-            out.insert(clean.to_string());
-        }
-    }
-    out.into_iter().collect()
+    parse_dictionarry_yaml_with_warnings(body).0
 }
 
 /// Parse custom URL body as either a JSON string array or newline/comma-separated plain text.
 pub fn extract_groups_from_custom_body(body: &str) -> Vec<String> {
     if let Ok(arr) = serde_json::from_str::<Vec<String>>(body) {
-        let mut out = BTreeSet::new();
+        let mut out = BTreeMap::new();
         for item in arr {
-            let clean = item.trim();
-            if !clean.is_empty() && clean.len() <= 40 && !clean.contains(' ') {
-                out.insert(clean.to_string());
-            }
+            insert_case_insensitive(&mut out, &item);
         }
-        return out.into_iter().collect();
+        return out.into_values().collect();
     }
-    let mut out = BTreeSet::new();
+    let mut out = BTreeMap::new();
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         for part in trimmed.split(',') {
-            let clean = part.trim();
-            if !clean.is_empty() && clean.len() <= 40 && !clean.contains(' ') {
-                out.insert(clean.to_string());
-            }
+            insert_case_insensitive(&mut out, part);
         }
     }
-    out.into_iter().collect()
+    out.into_values().collect()
 }
 
-async fn fetch_feed_text(http: &HttpClientFactory, raw_url: &str) -> Result<String> {
+async fn fetch_feed_text(
+    http: &HttpClientFactory,
+    resilience: &HttpResilience,
+    raw_url: &str,
+) -> Result<String> {
     let trimmed = raw_url.trim();
     reject_cloud_metadata_url(trimmed)?;
-    let client = http.build(false, None)?;
+    let client = http.get_or_build_no_redirects(false, None).await?;
     let safe_url = redact_url_secrets(trimmed);
-    let res = client
-        .get(trimmed)
-        .timeout(BAD_GROUPS_TIMEOUT)
-        .send()
+    let res = resilience
+        .send_with_retry("bad_groups", || {
+            client.get(trimmed).timeout(BAD_GROUPS_TIMEOUT)
+        })
         .await
-        .map_err(|e| e.without_url())
         .with_context(|| format!("Request failed for {safe_url}"))?;
     if !res.status().is_success() {
         bail!("Feed {safe_url} returned HTTP {}", res.status());
@@ -144,6 +173,13 @@ async fn fetch_feed_text(http: &HttpClientFactory, raw_url: &str) -> Result<Stri
     read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
         .await
         .with_context(|| format!("Failed reading feed body from {safe_url}"))
+}
+
+#[derive(Clone, Copy)]
+enum FeedFormat {
+    Trash,
+    Dictionarry,
+    Custom,
 }
 
 /// Fetch fresh community bad release groups from `"trash"`, `"dictionarry"`, `"both"`, or `"custom"`.
@@ -163,53 +199,70 @@ pub async fn fetch_bad_groups_feed(
         );
     }
 
-    let mut collected = BTreeSet::new();
-    let mut warnings = Vec::new();
-
+    let mut targets: Vec<(&str, FeedFormat)> = Vec::new();
+    let default_trash = [TRASH_LQ_URL, TRASH_BAD_DUAL_URL];
     if normalized == "trash" || normalized == "both" {
-        let default_trash = [TRASH_LQ_URL, TRASH_BAD_DUAL_URL];
         let urls = overrides.trash_urls.unwrap_or(&default_trash);
         for &url in urls {
-            match fetch_feed_text(http, url).await {
-                Ok(text) => {
-                    for group in extract_groups_from_trash_json(&text) {
-                        collected.insert(group);
-                    }
-                }
-                Err(err) => warnings.push(err.to_string()),
-            }
+            targets.push((url, FeedFormat::Trash));
         }
     }
-
     if normalized == "dictionarry" || normalized == "both" {
         let url = overrides
             .dictionarry_url
             .unwrap_or(DICTIONARRY_BANNED_GROUPS_URL);
-        match fetch_feed_text(http, url).await {
-            Ok(text) => {
-                for group in extract_groups_from_dictionarry_yaml(&text) {
-                    collected.insert(group);
-                }
-            }
-            Err(err) => warnings.push(err.to_string()),
-        }
+        targets.push((url, FeedFormat::Dictionarry));
     }
-
     if normalized == "custom" {
         let url = custom_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("Custom bad-groups feed URL is required when source is 'custom'")?;
         reject_cloud_metadata_url(url)?;
-        let text = fetch_feed_text(http, url).await?;
-        for group in extract_groups_from_custom_body(&text) {
-            collected.insert(group);
+        targets.push((url, FeedFormat::Custom));
+    }
+
+    let resilience = HttpResilience::new();
+    let results = join_all(targets.into_iter().map(|(url, fmt)| {
+        let resilience = &resilience;
+        async move { (fmt, fetch_feed_text(http, resilience, url).await) }
+    }))
+    .await;
+
+    let mut collected = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut succeeded_fetches = 0usize;
+
+    for (fmt, res) in results {
+        match res {
+            Ok(text) => {
+                succeeded_fetches += 1;
+                let (groups, parse_warn) = match fmt {
+                    FeedFormat::Trash => parse_trash_json_with_warnings(&text),
+                    FeedFormat::Dictionarry => parse_dictionarry_yaml_with_warnings(&text),
+                    FeedFormat::Custom => (extract_groups_from_custom_body(&text), None),
+                };
+                if let Some(w) = parse_warn {
+                    warnings.push(w);
+                }
+                for group in groups {
+                    insert_case_insensitive(&mut collected, &group);
+                }
+            }
+            Err(err) => warnings.push(err.to_string()),
         }
+    }
+
+    if succeeded_fetches == 0 {
+        bail!(
+            "All bad-groups feed requests failed ({})",
+            warnings.join("; ")
+        );
     }
 
     Ok(BadGroupsFetchResult {
         source: normalized,
-        groups: collected.into_iter().collect(),
+        groups: collected.into_values().collect(),
         warnings,
     })
 }

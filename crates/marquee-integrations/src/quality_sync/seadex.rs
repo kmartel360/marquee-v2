@@ -9,9 +9,9 @@ use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::SeaDexMatch;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, deserialize_null_default, read_limited_json,
+    validate_base_url,
 };
-use crate::metadata::deserialize_null_default;
 use crate::resilience::HttpResilience;
 
 pub const DEFAULT_SEADEX_BASE_URL: &str = "https://releases.moe";
@@ -98,13 +98,7 @@ impl std::fmt::Debug for SeaDexClient {
 
 impl SeaDexClient {
     pub fn new(http: HttpClientFactory, base_url: impl AsRef<str>) -> Result<Self> {
-        let raw_base = base_url.as_ref().trim().trim_end_matches('/');
-        let clean_base = if raw_base.is_empty() {
-            DEFAULT_SEADEX_BASE_URL.to_string()
-        } else {
-            raw_base.to_string()
-        };
-        reject_cloud_metadata_url(&clean_base)?;
+        let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_SEADEX_BASE_URL)?;
 
         let cache = Cache::builder()
             .max_capacity(SEADEX_CACHE_CAPACITY)
@@ -130,32 +124,35 @@ impl SeaDexClient {
 
     /// Fetch SeaDex curated release recommendations for an AniList ID.
     ///
-    /// Cache behavior: `404`, empty results, and `200` hits are cached for 6 hours;
-    /// transient failures (`429`, `5xx`, transport/parse errors) are NOT cached.
+    /// Cache behavior: uses `Cache::try_get_with` so concurrent misses coalesce and
+    /// transient failures (`429`, `5xx`, transport/parse errors) are NEVER cached.
     pub async fn fetch_entry(&self, anilist_id: i32) -> Result<Option<SeaDexEntry>> {
         if anilist_id <= 0 {
             return Ok(None);
         }
-        if let Some(cached) = self.cache.get(&anilist_id).await {
-            return Ok(cached);
-        }
 
+        self.cache
+            .try_get_with(anilist_id, async { self.fetch_entry_live(anilist_id).await })
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))
+    }
+
+    async fn fetch_entry_live(&self, anilist_id: i32) -> Result<Option<SeaDexEntry>> {
         let client = self.http.build(false, None)?;
         let url = format!("{}/api/collections/entries/records", self.base_url);
-        let res = client
-            .get(&url)
-            .timeout(SEADEX_TIMEOUT)
-            .query(&[
-                ("filter", format!("(alID={anilist_id})")),
-                ("expand", "trs".to_string()),
-            ])
-            .send()
+        let filter = format!("(alID={anilist_id})");
+        let res = self
+            .resilience
+            .send_with_retry("seadex", || {
+                client
+                    .get(&url)
+                    .timeout(SEADEX_TIMEOUT)
+                    .query(&[("filter", filter.as_str()), ("expand", "trs")])
+            })
             .await
-            .map_err(|e| e.without_url())
             .context("SeaDex API request failed")?;
 
         if res.status() == StatusCode::NOT_FOUND {
-            self.cache.insert(anilist_id, None).await;
             return Ok(None);
         }
         if !res.status().is_success() {
@@ -165,8 +162,7 @@ impl SeaDexClient {
         let parsed: PocketBaseListResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
             .await
             .context("Invalid SeaDex JSON")?;
-        let Some(first) = parsed.items.into_iter().next() else {
-            self.cache.insert(anilist_id, None).await;
+        let Some(first) = parsed.items.into_iter().find(|item| item.al_id == anilist_id) else {
             return Ok(None);
         };
 
@@ -201,16 +197,14 @@ impl SeaDexClient {
             })
             .unwrap_or_default();
 
-        let entry = SeaDexEntry {
+        Ok(Some(SeaDexEntry {
             anilist_id: first.al_id,
             notes: first
                 .notes
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             releases,
-        };
-        self.cache.insert(anilist_id, Some(entry.clone())).await;
-        Ok(Some(entry))
+        }))
     }
 }
 
@@ -222,11 +216,12 @@ pub fn match_release_to_seadex(
 ) -> Option<SeaDexMatch> {
     if let Some(hash) = info_hash.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = hash.to_ascii_lowercase();
-        if let Some(hit) = entry
+        let best_hash = entry
             .releases
             .iter()
-            .find(|r| r.info_hash.as_deref() == Some(lower.as_str()))
-        {
+            .filter(|r| r.info_hash.as_deref() == Some(lower.as_str()))
+            .max_by_key(|r| (r.is_best, r.dual_audio));
+        if let Some(hit) = best_hash {
             return Some(SeaDexMatch {
                 is_best: hit.is_best,
                 dual_audio: hit.dual_audio,

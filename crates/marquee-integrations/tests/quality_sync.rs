@@ -1,12 +1,15 @@
+use std::time::Duration;
+
 use marquee_domain::parser::parse_release_name;
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::quality_sync::{
     BadGroupsFeedOverrides, ParsedRawPayload, QualitySyncClient, SeaDexClient,
-    fetch_bad_groups_feed, map_arr_numeric_field, map_trash_implementation,
-    match_release_to_seadex, slug_from_url,
+    extract_groups_from_dictionarry_yaml, extract_groups_from_trash_json, fetch_bad_groups_feed,
+    map_arr_numeric_field, map_trash_implementation, match_release_to_seadex, slug_from_url,
 };
+use marquee_integrations::resilience::HttpResilience;
 use secrecy::SecretString;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -26,6 +29,7 @@ async fn seadex_caches_hits_and_404_but_never_caches_500_errors() {
 
     Mock::given(method("GET"))
         .and(path("/api/collections/entries/records"))
+        .and(query_param("filter", "(alID=154587)"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "items": [{
                 "alID": 154587,
@@ -54,13 +58,36 @@ async fn seadex_caches_hits_and_404_but_never_caches_500_errors() {
         .mount(&server)
         .await;
 
-    let seadex = SeaDexClient::new(HttpClientFactory::new_default(), server.uri()).unwrap();
+    // Mismatched alID response (returns alID=154587 for query alID=999999)
+    Mock::given(method("GET"))
+        .and(path("/api/collections/entries/records"))
+        .and(query_param("filter", "(alID=999999)"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{
+                "alID": 154587,
+                "expand": { "trs": [] }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let seadex = SeaDexClient::new(HttpClientFactory::new_default(), server.uri())
+        .unwrap()
+        .with_resilience(HttpResilience::with_retry_delays(
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            0,
+        ));
     assert!(seadex.fetch_entry(154587).await.is_err());
 
     let entry = seadex.fetch_entry(154587).await.unwrap().unwrap();
     // Third call hits in-memory Moka cache (mock expects(1) succeeds!)
     let cached = seadex.fetch_entry(154587).await.unwrap().unwrap();
     assert_eq!(entry, cached);
+
+    // Querying an unrelated alID whose response returns mismatched alID=154587 yields None
+    assert!(seadex.fetch_entry(999999).await.unwrap().is_none());
 
     let parsed = parse_release_name("[Judas] Frieren - 01 [1080p].mkv");
     let infohash_hit = match_release_to_seadex(
@@ -362,6 +389,219 @@ async fn bad_groups_feed_supports_trash_dictionarry_both_custom_and_ssrf_block()
             &http,
             "custom",
             Some("http://169.254.169.254/groups.txt"),
+            BadGroupsFeedOverrides::default(),
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn phase_2h2c_regression_quality_sync_hardening() {
+    let server = MockServer::start().await;
+    let fast_resilience = HttpResilience::with_retry_delays(
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+        0,
+    );
+    let sync = QualitySyncClient::new(HttpClientFactory::new_default())
+        .with_resilience(fast_resilience)
+        .with_github_token(Some(SecretString::from("ghp_secret_token")));
+
+    // 1. Custom manifest rejects raw.githubusercontent.com (http and https) & .. traversal
+    Mock::given(method("GET"))
+        .and(path("/leak-raw/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "custom_formats": ["https://raw.githubusercontent.com/org/private/main/cf.json"],
+            "profiles": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        sync.fetch_sync_bundle("trash", &format!("{}/leak-raw", server.uri()), "main", "movies", &[], None)
+            .await
+            .is_err()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/leak-http-raw/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "custom_formats": ["http://raw.githubusercontent.com/org/repo/main/cf.json"],
+            "profiles": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        sync.fetch_sync_bundle("trash", &format!("{}/leak-http-raw", server.uri()), "main", "movies", &[], None)
+            .await
+            .is_err()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/traversal/repo/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "custom_formats": ["../../admin/secret.json"],
+            "profiles": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        sync.fetch_sync_bundle("trash", &format!("{}/traversal/repo", server.uri()), "main", "movies", &[], None)
+            .await
+            .is_err()
+    );
+
+    // 2. HTTP 302 redirect on custom mirror rejected (no-redirect client)
+    Mock::given(method("GET"))
+        .and(path("/redir/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "custom_formats": ["cf/a.json"],
+            "profiles": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/redir/cf/a.json"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "http://127.0.0.1:9999/internal"))
+        .mount(&server)
+        .await;
+    assert!(
+        sync.fetch_sync_bundle("trash", &format!("{}/redir", server.uri()), "main", "movies", &[], None)
+            .await
+            .is_err()
+    );
+
+    // 3. Partial fetch failure clears ETag (no ETag poisoning)
+    Mock::given(method("GET"))
+        .and(path("/partial/manifest.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"etag-bad\"")
+                .set_body_json(serde_json::json!({
+                    "custom_formats": ["cf/ok.json", "cf/fail.json"],
+                    "profiles": []
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/partial/cf/ok.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "trash_id": "cf-ok",
+            "name": "OK",
+            "specifications": [{
+                "name": "MinSizeOnly",
+                "implementation": "SizeSpecification",
+                "fields": { "min": 5.0 }
+            }],
+            "trash_scores": { "sqp-1": 2500, "default": 100 }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/partial/cf/fail.json"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let partial = sync
+        .fetch_sync_bundle("trash", &format!("{}/partial", server.uri()), "main", "movies", &[], None)
+        .await
+        .unwrap();
+    assert!(partial.etag.is_none());
+    assert_eq!(partial.custom_formats.len(), 1);
+    assert_eq!(partial.custom_formats[0].conditions[0].pattern, "5..");
+
+    // 4. TRaSH trash_score_set + trash_scores fallback, quality alias merge + declared ordering
+    Mock::given(method("GET"))
+        .and(path("/upstream/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "custom_formats": ["cf/dts.json"],
+            "profiles": ["profiles/sqp.json"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/upstream/cf/dts.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "trash_id": "cf-dts",
+            "name": "DTS-X",
+            "specifications": [{
+                "name": "French",
+                "implementation": "LanguageSpecification",
+                "required": true,
+                "fields": { "value": 2 }
+            }],
+            "trash_scores": { "sqp-1": 2500, "default": 500 }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/upstream/profiles/sqp.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "trash_id": "prof-sqp",
+            "name": "SQP-1",
+            "cutoff": "WEBDL-1080p",
+            "trash_score_set": "sqp-1",
+            "items": [
+                { "name": "WEBDL-1080p", "allowed": true },
+                { "name": "Bluray-1080p", "allowed": true },
+                { "name": "DVD", "allowed": true },
+                { "name": "SDTV", "allowed": false }
+            ],
+            "formatItems": { "DTS-X": "cf-dts" }
+        })))
+        .mount(&server)
+        .await;
+
+    let upstream = sync
+        .fetch_sync_bundle(
+            "trash",
+            &format!("{}/upstream", server.uri()),
+            "main",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upstream.profiles[0].format_scores.get("trash:cf-dts"), Some(&2500));
+    assert_eq!(upstream.profiles[0].qualities[0].name, "WEBDL-1080p");
+    let sd = upstream.profiles[0]
+        .qualities
+        .iter()
+        .find(|q| q.name == "SD")
+        .unwrap();
+    assert!(sd.allowed);
+
+    // 5. parse_raw_payload rejects bare objects lacking profile fields
+    assert!(QualitySyncClient::parse_raw_payload("trash", "movies", r#"{"trash_id":"x","name":"x"}"#).is_err());
+    assert!(QualitySyncClient::parse_raw_payload("profilarr", "movies", "name: x\n").is_err());
+
+    // 6. Bad groups skips negate=true, deduplicates case-insensitively, and errors when all feeds fail
+    let tg = extract_groups_from_trash_json(
+        r#"{"specifications":[
+            {"name":"YTS","implementation":"ReleaseGroupSpecification","negate":false},
+            {"name":"yts","implementation":"ReleaseGroupSpecification","negate":false},
+            {"name":"ExceptionGroup","implementation":"ReleaseGroupSpecification","negate":true}
+        ]}"#,
+    );
+    assert_eq!(tg, vec!["YTS"]);
+    let dg = extract_groups_from_dictionarry_yaml(
+        "conditions:\n  - type: release_group\n    name: MeGusta\n    negate: false\n  - type: release_group\n    name: GoodGrp\n    negate: true\n",
+    );
+    assert_eq!(dg, vec!["MeGusta"]);
+
+    Mock::given(method("GET"))
+        .and(path("/outage.json"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    assert!(
+        fetch_bad_groups_feed(
+            &HttpClientFactory::new_default(),
+            "custom",
+            Some(&format!("{}/outage.json", server.uri())),
             BadGroupsFeedOverrides::default(),
         )
         .await
