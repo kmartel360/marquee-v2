@@ -410,6 +410,7 @@ async fn update_general(
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
     let updated = state.runtime.settings.update_general(body.into()).await?;
+    crate::logging::apply_log_level(&updated.log_level);
     Ok(Json(updated.into()))
 }
 

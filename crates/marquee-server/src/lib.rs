@@ -1,4 +1,5 @@
 pub mod error;
+pub mod logging;
 pub mod middleware;
 pub mod proxy;
 pub mod router;

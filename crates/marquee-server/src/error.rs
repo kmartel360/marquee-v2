@@ -91,12 +91,15 @@ impl IntoResponse for ApiError {
             Self::TooManyRequests(msg) => {
                 (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg, None)
             }
-            Self::ServiceUnavailable(msg) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                msg,
-                None,
-            ),
+            Self::ServiceUnavailable(msg) => {
+                tracing::warn!(error = %msg, "service unavailable");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    msg,
+                    None,
+                )
+            }
             Self::Internal(err) => {
                 tracing::error!(error = ?err, "internal server error");
                 (

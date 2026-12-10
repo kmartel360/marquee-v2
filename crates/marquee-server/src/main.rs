@@ -36,13 +36,6 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => run_server().await,
@@ -65,6 +58,9 @@ async fn run_server() -> Result<()> {
     let config_dir = std::env::var("CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./config"));
+    let log_dir = config_dir.join("logs");
+    let _log_guard = marquee_server::logging::init_file_logging(&log_dir, "info")?;
+
     let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         let db_path = config_dir.join("marquee.sqlite");
         format!("sqlite://{}?mode=rwc", db_path.display())
@@ -85,6 +81,13 @@ async fn run_server() -> Result<()> {
         config_dir.clone(),
     ));
 
+    // Apply persisted log_level from General Settings unless RUST_LOG explicitly overrides it.
+    if std::env::var_os("RUST_LOG").is_none()
+        && let Ok(general) = runtime.settings.get_general().await
+    {
+        marquee_server::logging::apply_log_level(&general.log_level);
+    }
+
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("Failed to bind to {bind_addr}"))?;
@@ -100,6 +103,7 @@ async fn run_server() -> Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         addr = %bind_addr,
+        log_dir = %log_dir.display(),
         "marquee v2 listening"
     );
 
