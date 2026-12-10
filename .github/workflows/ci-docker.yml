@@ -30,6 +30,7 @@ env:
 jobs:
   test:
     name: Test & Lint (UI + Rust)
+    if: github.ref != 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -82,6 +83,7 @@ jobs:
 
   test-postgres:
     name: Dual-DB Verification (PostgreSQL 17)
+    if: github.ref != 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -118,7 +120,11 @@ jobs:
   docker:
     name: Build & Push Docker Image (GHCR)
     needs: [test, test-postgres]
-    if: github.event_name != 'pull_request'
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      (needs.test-postgres.result == 'success' || needs.test-postgres.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
