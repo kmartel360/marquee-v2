@@ -15,7 +15,7 @@ use marquee_core::{
     AnimeMappingQuery, AnimeMappingView, BulkUpdateTargetsInput, CollectionDetail,
     CollectionPartView, CollectionSummary, CreateVersionTargetInput, EnqueueJobRequest,
     EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, JOB_LIBRARY_RESCAN,
-    MediaAliasView, MediaCatalogFilter, MediaFileView, MediaItemDetail, MediaItemSummary,
+    LookupResultView, MediaAliasView, MediaCatalogFilter, MediaFileView, MediaItemDetail, MediaItemSummary,
     MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView, TargetEpisodeView,
     TargetListFilter, UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput,
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
@@ -1007,6 +1007,92 @@ async fn list_genres(
     Ok(Json(genres.into_iter().map(Into::into).collect()))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct MediaLookupParams {
+    /// Free-text title search
+    pub term: Option<String>,
+    /// `movie` (default), `series`, or `anime`
+    pub media_type: Option<MediaType>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MediaLookupResult {
+    pub media_type: MediaType,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    /// Present when the title already exists in the local catalog
+    pub local_media_item_id: Option<MediaItemId>,
+}
+
+impl From<LookupResultView> for MediaLookupResult {
+    fn from(v: LookupResultView) -> Self {
+        Self {
+            media_type: v.media_type,
+            title: v.title,
+            year: v.year,
+            overview: v.overview,
+            poster_url: v.poster_url,
+            tmdb_id: v.tmdb_id,
+            tvdb_id: v.tvdb_id,
+            imdb_id: v.imdb_id,
+            local_media_item_id: v.local_media_item_id,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/media/lookup",
+    tag = "Media",
+    params(MediaLookupParams),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Local catalog + TMDB lookup results", body = [MediaLookupResult])
+    )
+)]
+async fn lookup_media(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<MediaLookupParams>,
+) -> Result<Json<Vec<MediaLookupResult>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let term = q.term.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let results = match q.media_type.unwrap_or(MediaType::Movie) {
+        MediaType::Movie => {
+            state
+                .runtime
+                .read_models
+                .lookup_movies(term, q.tmdb_id, q.imdb_id.as_deref())
+                .await?
+        }
+        other => {
+            let mut rows = state
+                .runtime
+                .read_models
+                .lookup_series(term, q.tvdb_id, q.tmdb_id)
+                .await?;
+            if other == MediaType::Anime {
+                for row in &mut rows {
+                    if row.local_media_item_id.is_none() {
+                        row.media_type = MediaType::Anime;
+                    }
+                }
+            }
+            rows
+        }
+    };
+    Ok(Json(results.into_iter().map(Into::into).collect()))
+}
+
 #[utoipa::path(
     get,
     path = "/media/anime-mappings",
@@ -1627,6 +1713,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(upsert_movie))
         .routes(routes!(upsert_series))
         .routes(routes!(list_genres))
+        .routes(routes!(lookup_media))
         .routes(routes!(lookup_anime_mappings))
         .routes(routes!(get_media_item))
         .routes(routes!(sync_media_episodes))

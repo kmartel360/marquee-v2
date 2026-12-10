@@ -220,6 +220,44 @@ async fn error_request_id_middleware(
     Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
+fn v1_openapi_router(auth_rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(api_health))
+        .merge(routes::dashboard::router())
+        .merge(routes::auth::router(auth_rate_limiter))
+        .merge(routes::iam::router())
+        .merge(routes::security::router())
+        .merge(routes::tags::router())
+        .merge(routes::libraries::router())
+        .merge(routes::media::router())
+        .merge(routes::quality::router())
+        .merge(routes::acquisition::router())
+        .merge(routes::media_management::router())
+        .merge(routes::integrations::router())
+        .merge(routes::settings::router())
+        .merge(routes::jobs::router())
+        .merge(routes::system::router())
+}
+
+fn v1_sse_openapi_router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new().routes(routes!(routes::events::sse_events))
+}
+
+/// Builds the complete OpenAPI 3.1 document for `/api/v1/*` (paths prefixed with `/api/v1`).
+///
+/// Used by `GET /api/v1/openapi.json` and the `marquee openapi` CLI export that feeds
+/// `ui/src/api/schema.d.ts` generation.
+pub fn openapi_document() -> utoipa::openapi::OpenApi {
+    let limiter = Arc::new(AuthRateLimiter::new(20, 10));
+    let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .nest(
+            "/api/v1",
+            v1_openapi_router(limiter).merge(v1_sse_openapi_router()),
+        )
+        .split_for_parts();
+    openapi
+}
+
 pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
     let proxy_arc = Arc::new(proxy);
     let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
@@ -231,34 +269,12 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         auth_rate_limiter: auth_rate_limiter.clone(),
     });
 
-    let build_v1_timed = || {
-        OpenApiRouter::new()
-            .routes(routes!(api_health))
-            .merge(routes::dashboard::router())
-            .merge(routes::auth::router(auth_rate_limiter.clone()))
-            .merge(routes::iam::router())
-            .merge(routes::security::router())
-            .merge(routes::tags::router())
-            .merge(routes::libraries::router())
-            .merge(routes::media::router())
-            .merge(routes::quality::router())
-            .merge(routes::acquisition::router())
-            .merge(routes::media_management::router())
-            .merge(routes::integrations::router())
-            .merge(routes::settings::router())
-            .merge(routes::jobs::router())
-            .merge(routes::system::router())
-    };
-    let build_v1_sse = || OpenApiRouter::new().routes(routes!(routes::events::sse_events));
-
     // Generate the OpenAPI document nested under `/api/v1` so spec paths include `/api/v1/...`.
-    let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest("/api/v1", build_v1_timed().merge(build_v1_sse()))
-        .split_for_parts();
+    let openapi = openapi_document();
     let openapi_bytes = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_else(|_| b"{}".to_vec()));
 
-    let (v1_timed_router, _) = build_v1_timed().split_for_parts();
-    let (v1_sse_router, _) = build_v1_sse().split_for_parts();
+    let (v1_timed_router, _) = v1_openapi_router(auth_rate_limiter.clone()).split_for_parts();
+    let (v1_sse_router, _) = v1_sse_openapi_router().split_for_parts();
 
     let api_v1_timed = v1_timed_router
         .route(
@@ -327,6 +343,12 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
                 .with_state(runtime)
                 .layer(arr_timeout),
         );
+
+    let spa_proxy = proxy_arc.clone();
+    let core_app = core_app.fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+        let proxy = spa_proxy.clone();
+        async move { crate::spa::spa_fallback(proxy, method, uri).await }
+    });
 
     let base_scoped = if proxy_arc.base_path.is_empty() {
         core_app

@@ -1,0 +1,72 @@
+/**
+ * Instance settings: general, auth, automation, metadata providers.
+ */
+import { api, type Schema } from '@/lib/http';
+
+export type GeneralSettingsDto = Schema<'GeneralSettingsDto'>;
+export type AuthSettingsResponse = Schema<'AuthSettingsResponse'>;
+export type UpdateAuthSettingsBody = Schema<'UpdateAuthSettingsBody'>;
+export type OidcPublicConfigDto = Schema<'OidcPublicConfigDto'>;
+export type PlexAuthConfigDto = Schema<'PlexAuthConfigDto'>;
+export type JellyfinAuthConfigDto = Schema<'JellyfinAuthConfigDto'>;
+export type ForwardAuthConfigDto = Schema<'ForwardAuthConfigDto'>;
+export type AutomationSettingsDto = Schema<'AutomationSettingsDto'>;
+export type MetadataSettingsResponse = Schema<'MetadataSettingsResponse'>;
+export type UpdateMetadataSettingsBody = Schema<'UpdateMetadataSettingsBody'>;
+export type TestTmdbBody = Schema<'TestTmdbBody'>;
+export type TmdbTestOutcome = Schema<'TmdbTestOutcome'>;
+export type TestTvdbBody = Schema<'TestTvdbBody'>;
+export type TvdbTestOutcome = Schema<'TvdbTestOutcome'>;
+export type TvMazeTestResponse = Schema<'TvMazeTestResponse'>;
+export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
+
+export function getGeneralSettings(): Promise<GeneralSettingsDto> {
+  return api.get('/api/v1/settings/general');
+}
+
+export function putGeneralSettings(body: GeneralSettingsDto): Promise<GeneralSettingsDto> {
+  return api.put('/api/v1/settings/general', { body });
+}
+
+export function getAuthSettings(): Promise<AuthSettingsResponse> {
+  return api.get('/api/v1/settings/auth');
+}
+
+export function putAuthSettings(body: UpdateAuthSettingsBody): Promise<AuthSettingsResponse> {
+  return api.put('/api/v1/settings/auth', { body });
+}
+
+export function getAutomationSettings(): Promise<AutomationSettingsDto> {
+  return api.get('/api/v1/settings/automation');
+}
+
+export function putAutomationSettings(body: AutomationSettingsDto): Promise<AutomationSettingsDto> {
+  return api.put('/api/v1/settings/automation', { body });
+}
+
+export function getMetadataSettings(): Promise<MetadataSettingsResponse> {
+  return api.get('/api/v1/settings/metadata');
+}
+
+export function putMetadataSettings(body: UpdateMetadataSettingsBody): Promise<MetadataSettingsResponse> {
+  return api.put('/api/v1/settings/metadata', { body });
+}
+
+/** Tests TMDB credentials; omit `body` to test the saved key. */
+export function testTmdb(body?: TestTmdbBody | null): Promise<TmdbTestOutcome> {
+  return api.post('/api/v1/settings/metadata/tmdb/test', { body: body ?? null });
+}
+
+/** Tests TVDB credentials; omit `body` to test the saved key. */
+export function testTvdb(body?: TestTvdbBody | null): Promise<TvdbTestOutcome> {
+  return api.post('/api/v1/settings/metadata/tvdb/test', { body: body ?? null });
+}
+
+export function testTvMaze(): Promise<TvMazeTestResponse> {
+  return api.post('/api/v1/settings/metadata/tvmaze/test');
+}
+
+/** Enqueues a refresh of the anime ID mapping database. 202 → `{ job_id }`. */
+export function syncAnimeMappings(): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/settings/metadata/anime/sync-mappings');
+}

@@ -1,0 +1,163 @@
+/**
+ * Quality definitions, profiles, custom formats, release/delay profiles, sync sources.
+ */
+import { api, type Schema } from '@/lib/http';
+
+export type QualityDefinitionResponse = Schema<'QualityDefinitionResponse'>;
+export type UpdateQualityDefinitionBody = Schema<'UpdateQualityDefinitionBody'>;
+export type ApplySizePresetBody = Schema<'ApplySizePresetBody'>;
+export type QualityProfileResponse = Schema<'QualityProfileResponse'>;
+export type SaveQualityProfileBody = Schema<'SaveQualityProfileBody'>;
+export type QualityTierConfig = Schema<'QualityTierConfig'>;
+export type SimpleProfileConfig = Schema<'SimpleProfileConfig'>;
+export type ProfileMode = Schema<'ProfileMode'>;
+export type CustomFormatResponse = Schema<'CustomFormatResponse'>;
+export type SaveCustomFormatBody = Schema<'SaveCustomFormatBody'>;
+export type FormatCondition = Schema<'FormatCondition'>;
+export type ReleaseProfileResponse = Schema<'ReleaseProfileResponse'>;
+export type SaveReleaseProfileBody = Schema<'SaveReleaseProfileBody'>;
+export type DelayProfileResponse = Schema<'DelayProfileResponse'>;
+export type SaveDelayProfileBody = Schema<'SaveDelayProfileBody'>;
+export type ProfileSyncSourceResponse = Schema<'ProfileSyncSourceResponse'>;
+export type SaveProfileSyncSourceBody = Schema<'SaveProfileSyncSourceBody'>;
+export type EvaluateReleaseBody = Schema<'EvaluateReleaseBody'>;
+export type ReleaseEvaluation = Schema<'ReleaseEvaluation'>;
+export type ParsedRelease = Schema<'ParsedRelease'>;
+export type MatchedFormat = Schema<'MatchedFormat'>;
+export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
+
+// ── Definitions ──────────────────────────────────────────────────────────
+
+export function listQualityDefinitions(): Promise<QualityDefinitionResponse[]> {
+  return api.get('/api/v1/quality/definitions');
+}
+
+export function updateQualityDefinition(
+  id: string,
+  body: UpdateQualityDefinitionBody,
+): Promise<QualityDefinitionResponse> {
+  return api.patch('/api/v1/quality/definitions/{id}', { path: { id }, body });
+}
+
+/** Applies a size preset to all definitions and returns the updated set. */
+export function applyQualitySizePreset(body: ApplySizePresetBody): Promise<QualityDefinitionResponse[]> {
+  return api.post('/api/v1/quality/definitions/preset', { body });
+}
+
+// ── Profiles ─────────────────────────────────────────────────────────────
+
+export function listQualityProfiles(): Promise<QualityProfileResponse[]> {
+  return api.get('/api/v1/quality/profiles');
+}
+
+export function getQualityProfile(id: string): Promise<QualityProfileResponse> {
+  return api.get('/api/v1/quality/profiles/{id}', { path: { id } });
+}
+
+export function createQualityProfile(body: SaveQualityProfileBody): Promise<QualityProfileResponse> {
+  return api.post('/api/v1/quality/profiles', { body });
+}
+
+export function updateQualityProfile(id: string, body: SaveQualityProfileBody): Promise<QualityProfileResponse> {
+  return api.patch('/api/v1/quality/profiles/{id}', { path: { id }, body });
+}
+
+export async function deleteQualityProfile(id: string): Promise<void> {
+  await api.delete('/api/v1/quality/profiles/{id}', { path: { id } });
+}
+
+// ── Custom formats ───────────────────────────────────────────────────────
+
+export function listCustomFormats(): Promise<CustomFormatResponse[]> {
+  return api.get('/api/v1/quality/formats');
+}
+
+export function getCustomFormat(id: string): Promise<CustomFormatResponse> {
+  return api.get('/api/v1/quality/formats/{id}', { path: { id } });
+}
+
+export function createCustomFormat(body: SaveCustomFormatBody): Promise<CustomFormatResponse> {
+  return api.post('/api/v1/quality/formats', { body });
+}
+
+export function updateCustomFormat(id: string, body: SaveCustomFormatBody): Promise<CustomFormatResponse> {
+  return api.patch('/api/v1/quality/formats/{id}', { path: { id }, body });
+}
+
+export async function deleteCustomFormat(id: string): Promise<void> {
+  await api.delete('/api/v1/quality/formats/{id}', { path: { id } });
+}
+
+// ── Release profiles ─────────────────────────────────────────────────────
+
+export function listReleaseProfiles(): Promise<ReleaseProfileResponse[]> {
+  return api.get('/api/v1/quality/release-profiles');
+}
+
+export function getReleaseProfile(id: string): Promise<ReleaseProfileResponse> {
+  return api.get('/api/v1/quality/release-profiles/{id}', { path: { id } });
+}
+
+export function createReleaseProfile(body: SaveReleaseProfileBody): Promise<ReleaseProfileResponse> {
+  return api.post('/api/v1/quality/release-profiles', { body });
+}
+
+export function updateReleaseProfile(id: string, body: SaveReleaseProfileBody): Promise<ReleaseProfileResponse> {
+  return api.patch('/api/v1/quality/release-profiles/{id}', { path: { id }, body });
+}
+
+export async function deleteReleaseProfile(id: string): Promise<void> {
+  await api.delete('/api/v1/quality/release-profiles/{id}', { path: { id } });
+}
+
+// ── Delay profiles ───────────────────────────────────────────────────────
+
+export function listDelayProfiles(): Promise<DelayProfileResponse[]> {
+  return api.get('/api/v1/quality/delay-profiles');
+}
+
+export function getDelayProfile(id: string): Promise<DelayProfileResponse> {
+  return api.get('/api/v1/quality/delay-profiles/{id}', { path: { id } });
+}
+
+export function createDelayProfile(body: SaveDelayProfileBody): Promise<DelayProfileResponse> {
+  return api.post('/api/v1/quality/delay-profiles', { body });
+}
+
+export function updateDelayProfile(id: string, body: SaveDelayProfileBody): Promise<DelayProfileResponse> {
+  return api.patch('/api/v1/quality/delay-profiles/{id}', { path: { id }, body });
+}
+
+export async function deleteDelayProfile(id: string): Promise<void> {
+  await api.delete('/api/v1/quality/delay-profiles/{id}', { path: { id } });
+}
+
+// ── Profile sync sources (TRaSH / remote) ────────────────────────────────
+
+export function listSyncSources(): Promise<ProfileSyncSourceResponse[]> {
+  return api.get('/api/v1/quality/sync-sources');
+}
+
+export function createSyncSource(body: SaveProfileSyncSourceBody): Promise<ProfileSyncSourceResponse> {
+  return api.post('/api/v1/quality/sync-sources', { body });
+}
+
+export function updateSyncSource(id: string, body: SaveProfileSyncSourceBody): Promise<ProfileSyncSourceResponse> {
+  return api.patch('/api/v1/quality/sync-sources/{id}', { path: { id }, body });
+}
+
+export async function deleteSyncSource(id: string): Promise<void> {
+  await api.delete('/api/v1/quality/sync-sources/{id}', { path: { id } });
+}
+
+/** Enqueues a sync from the given source. 202 → `{ job_id }`. */
+export function runSyncSource(id: string): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/quality/sync-sources/{id}/run', { path: { id } });
+}
+
+// ── Evaluate ─────────────────────────────────────────────────────────────
+
+/** Dry-runs the parser + scorer for a release title against a profile. */
+export function evaluateRelease(body: EvaluateReleaseBody): Promise<ReleaseEvaluation> {
+  return api.post('/api/v1/quality/evaluate', { body });
+}

@@ -26,6 +26,12 @@ struct Cli {
 enum Commands {
     /// Start the Marquee HTTP server (default)
     Serve,
+    /// Print the `/api/v1` OpenAPI 3.1 document (used for `ui/src/api/schema.d.ts` codegen)
+    Openapi {
+        /// Write to this file instead of stdout
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -40,7 +46,19 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => run_server().await,
+        Commands::Openapi { output } => export_openapi(output),
     }
+}
+
+fn export_openapi(output: Option<PathBuf>) -> Result<()> {
+    let doc = marquee_server::openapi_document();
+    let json = serde_json::to_string_pretty(&doc).context("Failed to serialize OpenAPI document")?;
+    match output {
+        Some(path) => std::fs::write(&path, json)
+            .with_context(|| format!("Failed to write {}", path.display()))?,
+        None => println!("{json}"),
+    }
+    Ok(())
 }
 
 async fn run_server() -> Result<()> {

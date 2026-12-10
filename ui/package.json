@@ -1,0 +1,41 @@
+{
+  "name": "marquee-ui",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "i18n:check": "node ./scripts/i18n-check.mjs",
+    "api:export": "cargo run --locked -q -p marquee-server --bin marquee -- openapi -o openapi.json",
+    "api:gen": "openapi-typescript ./openapi.json -o src/api/schema.d.ts",
+    "api:gen:live": "openapi-typescript http://127.0.0.1:9898/api/v1/openapi.json -o src/api/schema.d.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "latest",
+    "@fontsource-variable/geist-mono": "latest",
+    "@vueuse/core": "latest",
+    "lucide-vue-next": "latest",
+    "pinia": "latest",
+    "reka-ui": "latest",
+    "vue": "latest",
+    "vue-i18n": "latest",
+    "vue-router": "latest"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "latest",
+    "@types/node": "latest",
+    "@vitejs/plugin-vue": "latest",
+    "@vue/test-utils": "latest",
+    "jsdom": "latest",
+    "openapi-typescript": "latest",
+    "tailwindcss": "latest",
+    "typescript": "~6.0.0",
+    "vite": "latest",
+    "vitest": "latest",
+    "vue-tsc": "latest"
+  }
+}

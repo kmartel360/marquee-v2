@@ -1,0 +1,108 @@
+import { computed, ref } from 'vue';
+import { defineStore } from 'pinia';
+import type { SseEventMap } from '@/api/events';
+import { useShellStore } from './shell';
+
+export type TrackedJobState = 'running' | 'completed' | 'failed';
+
+export interface TrackedJob {
+  jobId: string;
+  kind: string;
+  libraryId: string | null;
+  current: number;
+  total: number;
+  message: string | null;
+  state: TrackedJobState;
+  error: string | null;
+  updatedAt: number;
+}
+
+/** Job kinds that represent library scans (see marquee-core JOB_LIBRARY_* constants). */
+export function isScanJobKind(kind: string): boolean {
+  return kind.includes('scan') || kind.includes('rescan');
+}
+
+/**
+ * Live job telemetry fed by SSE `job.*` events. Used for inline scan progress
+ * strips (Library command bar, Dashboard) and for tracking `202 Accepted`
+ * async jobs (organize/apply, scans, backups) to completion.
+ */
+export const useJobsStore = defineStore('jobs', () => {
+  const jobs = ref<Record<string, TrackedJob>>({});
+  let wired = false;
+
+  function upsert(jobId: string, patch: Partial<TrackedJob> & { kind: string }): void {
+    const prev = jobs.value[jobId];
+    jobs.value = {
+      ...jobs.value,
+      [jobId]: {
+        jobId,
+        libraryId: prev?.libraryId ?? null,
+        current: prev?.current ?? 0,
+        total: prev?.total ?? 0,
+        message: prev?.message ?? null,
+        state: prev?.state ?? 'running',
+        error: prev?.error ?? null,
+        ...patch,
+        updatedAt: Date.now(),
+      },
+    };
+  }
+
+  function prune(): void {
+    const cutoff = Date.now() - 5 * 60_000;
+    const next: Record<string, TrackedJob> = {};
+    for (const [id, job] of Object.entries(jobs.value)) {
+      if (job.state === 'running' || job.updatedAt >= cutoff) next[id] = job;
+    }
+    jobs.value = next;
+  }
+
+  /** Registers SSE listeners once (idempotent). */
+  function wire(): void {
+    if (wired) return;
+    wired = true;
+    const shell = useShellStore();
+    shell.onEvent('job.started', (e: SseEventMap['job.started']) => {
+      upsert(e.job_id, { kind: e.kind, libraryId: e.library_id, state: 'running' });
+    });
+    shell.onEvent('job.progress', (e: SseEventMap['job.progress']) => {
+      upsert(e.job_id, {
+        kind: e.kind,
+        current: e.current,
+        total: e.total,
+        message: e.message,
+        state: 'running',
+      });
+    });
+    shell.onEvent('job.completed', (e: SseEventMap['job.completed']) => {
+      upsert(e.job_id, { kind: e.kind, state: 'completed' });
+      prune();
+    });
+    shell.onEvent('job.failed', (e: SseEventMap['job.failed']) => {
+      upsert(e.job_id, { kind: e.kind, state: 'failed', error: e.error });
+      prune();
+    });
+  }
+
+  /** Seed a job returned by a `202 Accepted` response so UIs can show it immediately. */
+  function track(jobId: string, kind: string, libraryId: string | null = null): void {
+    if (!jobs.value[jobId]) upsert(jobId, { kind, libraryId, state: 'running' });
+  }
+
+  function get(jobId: string | null | undefined): TrackedJob | null {
+    if (!jobId) return null;
+    return jobs.value[jobId] ?? null;
+  }
+
+  const activeScans = computed(() =>
+    Object.values(jobs.value).filter((j) => j.state === 'running' && isScanJobKind(j.kind)),
+  );
+
+  function activeScanForLibrary(libraryId: string | null | undefined): TrackedJob | null {
+    if (!libraryId) return null;
+    return activeScans.value.find((j) => j.libraryId === String(libraryId)) ?? null;
+  }
+
+  return { jobs, wire, track, get, activeScans, activeScanForLibrary };
+});
