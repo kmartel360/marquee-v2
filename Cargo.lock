@@ -2119,6 +2119,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "walkdir",
  "zeroize",
 ]
 
