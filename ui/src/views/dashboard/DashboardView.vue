@@ -64,7 +64,7 @@ const diskSpaces = ref<DiskSpaceResponse[]>([]);
 const schedules = ref<JobScheduleResponse[]>([]);
 
 const recentFilter = ref<'all' | 'movie' | 'tv'>('all');
-const discoverShelf = ref<'movies' | 'tv'>('movies');
+const discoverShelf = ref<'trending' | 'tv'>('trending');
 
 // Setup checklist state (system.settings gated)
 const checklist = ref<Array<{ key: string; label: string; to: string; done: boolean }>>([]);
@@ -105,7 +105,7 @@ async function loadDashboardData(): Promise<void> {
     getWantedMissing({ page: 1, page_size: 10 }),
     getWantedCutoff({ page: 1, page_size: 10 }),
     browseLibrary({ page: 1, page_size: 18, sort: 'added_desc' }),
-    getDiscoverShelves({ kind: discoverShelf.value }),
+    getDiscoverShelves({ shelf: discoverShelf.value }),
     canManageSystem.value ? getDiskSpace() : Promise.resolve([] as DiskSpaceResponse[]),
     canManageSystem.value ? listSchedules() : Promise.resolve([] as JobScheduleResponse[]),
   ] as const;
@@ -174,10 +174,10 @@ async function loadChecklist(): Promise<void> {
   ];
 }
 
-async function switchDiscoverKind(kind: 'movies' | 'tv'): Promise<void> {
-  discoverShelf.value = kind;
+async function switchDiscoverKind(shelf: 'trending' | 'tv'): Promise<void> {
+  discoverShelf.value = shelf;
   try {
-    discoverItems.value = await getDiscoverShelves({ kind });
+    discoverItems.value = await getDiscoverShelves({ shelf });
   } catch {
     discoverItems.value = [];
   }
@@ -469,8 +469,8 @@ useSseEvent('queue.updated', () => {
             <button
               type="button"
               class="px-2 py-1 text-xs font-mono border rounded-ui cursor-pointer"
-              :class="discoverShelf === 'movies' ? 'border-border-strong bg-obi text-fg font-semibold' : 'border-border bg-bg text-muted'"
-              @click="switchDiscoverKind('movies')"
+              :class="discoverShelf === 'trending' ? 'border-border-strong bg-obi text-fg font-semibold' : 'border-border bg-bg text-muted'"
+              @click="switchDiscoverKind('trending')"
             >
               Movies
             </button>
