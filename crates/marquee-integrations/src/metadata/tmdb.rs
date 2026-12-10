@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use marquee_domain::MediaType;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, validate_base_url,
 };
 use crate::metadata::{
-    MetadataProvider, MetadataSearchResult, deserialize_null_default, send_with_429_retry,
+    MetadataProvider, MetadataSearchResult, deserialize_null_default, send_with_resilience,
 };
 use crate::resilience::HttpResilience;
 
@@ -324,9 +324,9 @@ struct TmdbMovieDetailRaw {
     imdb_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     genres: Vec<TmdbGenre>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     external_ids: TmdbExternalIds,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     release_dates: TmdbReleaseDatesWrapper,
     belongs_to_collection: Option<TmdbCollectionRaw>,
 }
@@ -366,9 +366,9 @@ struct TmdbTvDetailRaw {
     episode_run_time: Vec<i32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     genres: Vec<TmdbGenre>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     external_ids: TmdbExternalIds,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     content_ratings: TmdbContentRatingsWrapper,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     seasons: Vec<TmdbSeasonRaw>,
@@ -408,11 +408,11 @@ struct TmdbEpisodeGroupRaw {
     name: String,
     #[serde(default)]
     description: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     group_type: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     episode_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     group_count: i32,
 }
 
@@ -422,7 +422,7 @@ struct TmdbEpisodeGroupDetailRaw {
     name: String,
     #[serde(default)]
     description: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     group_type: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     groups: Vec<TmdbEpisodeGroupBucketRaw>,
@@ -430,7 +430,7 @@ struct TmdbEpisodeGroupDetailRaw {
 
 #[derive(Deserialize)]
 struct TmdbEpisodeGroupBucketRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     order: i32,
     name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -439,9 +439,9 @@ struct TmdbEpisodeGroupBucketRaw {
 
 #[derive(Deserialize)]
 struct TmdbEpisodeGroupItemRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     order: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     episode_number: i32,
     #[serde(default)]
     name: Option<String>,
@@ -471,7 +471,7 @@ struct TmdbDiscoverRaw {
     poster_path: Option<String>,
     backdrop_path: Option<String>,
     vote_average: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     popularity: f64,
 }
 
@@ -506,13 +506,7 @@ impl TmdbClient {
         if api_key.expose_secret().trim().is_empty() {
             bail!("TMDB API key is required");
         }
-        let raw_base = base_url.as_ref().trim().trim_end_matches('/');
-        let clean_base = if raw_base.is_empty() {
-            DEFAULT_TMDB_BASE_URL.to_string()
-        } else {
-            raw_base.to_string()
-        };
-        reject_cloud_metadata_url(&clean_base)?;
+        let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_TMDB_BASE_URL)?;
 
         Ok(Self {
             http,
@@ -536,9 +530,19 @@ impl TmdbClient {
         &self.preferences
     }
 
-    fn is_v4_bearer(&self) -> bool {
+    fn normalized_token(&self) -> &str {
         let trimmed = self.api_key.expose_secret().trim();
-        trimmed.len() > 60 && trimmed.contains('.')
+        let bytes = trimmed.as_bytes();
+        if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
+            trimmed[7..].trim()
+        } else {
+            trimmed
+        }
+    }
+
+    fn is_v4_bearer(&self) -> bool {
+        let token = self.normalized_token();
+        token.len() > 60 && token.contains('.')
     }
 
     fn token_type_label(&self) -> &'static str {
@@ -550,12 +554,12 @@ impl TmdbClient {
     }
 
     fn build_get(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
-        let trimmed = self.api_key.expose_secret().trim();
+        let token = self.normalized_token();
         let req = client.get(url).timeout(TMDB_TIMEOUT);
         if self.is_v4_bearer() {
-            req.bearer_auth(trimmed)
+            req.bearer_auth(token)
         } else {
-            req.query(&[("api_key", trimmed)])
+            req.query(&[("api_key", token)])
         }
     }
 
@@ -567,7 +571,7 @@ impl TmdbClient {
     ) -> Result<T> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
-        let res = send_with_429_retry("tmdb", || {
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
             let mut req = self.build_get(&client, &url);
             if !query.is_empty() {
                 req = req.query(query);
@@ -589,7 +593,7 @@ impl TmdbClient {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/configuration", self.base_url);
         let started = Instant::now();
-        let res = send_with_429_retry("tmdb", || self.build_get(&client, &url))
+        let res = send_with_resilience(&self.resilience, "tmdb", || self.build_get(&client, &url))
             .await
             .context("Failed to connect to TMDB")?;
         if !res.status().is_success() {
@@ -692,8 +696,10 @@ impl TmdbClient {
                     _ => return None,
                 };
                 let title = match media_type {
-                    "movies" => item.title.or(item.name)?,
-                    _ => item.name.or(item.title)?,
+                    "movies" => non_empty_trimmed(item.title)
+                        .or_else(|| non_empty_trimmed(item.name))?,
+                    _ => non_empty_trimmed(item.name)
+                        .or_else(|| non_empty_trimmed(item.title))?,
                 };
                 let date = match media_type {
                     "movies" => item.release_date.as_deref(),
@@ -760,7 +766,7 @@ impl TmdbClient {
                     .release_date
                     .as_deref()
                     .and_then(|d| d.get(0..10))
-                    .filter(|d| d.len() == 10)
+                    .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
                 else {
                     continue;
                 };
@@ -795,7 +801,7 @@ impl TmdbClient {
                 .release_date
                 .as_deref()
                 .and_then(|d| d.get(0..10))
-                .filter(|d| d.len() == 10)
+                .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
                 .map(str::to_string);
         }
 
@@ -956,7 +962,7 @@ impl TmdbClient {
     pub async fn find_tv_by_tvdb_id(&self, tvdb_id: i32) -> Result<Option<TmdbSearchResult>> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/find/{tvdb_id}", self.base_url);
-        let res = send_with_429_retry("tmdb", || {
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
             self.build_get(&client, &url).query(&[
                 ("external_source", "tvdb_id"),
                 ("language", self.preferences.language.as_str()),
@@ -977,7 +983,9 @@ impl TmdbClient {
             .context("Invalid TMDB find JSON")?;
 
         Ok(raw.tv_results.into_iter().next().map(|r| {
-            let title = r.name.or(r.title).unwrap_or_default();
+            let title = non_empty_trimmed(r.name)
+                .or_else(|| non_empty_trimmed(r.title))
+                .unwrap_or_default();
             let year = parse_year(r.first_air_date.as_deref().or(r.release_date.as_deref()));
             TmdbSearchResult {
                 tmdb_id: r.id,
@@ -1164,7 +1172,7 @@ impl TmdbClient {
             MediaType::Series | MediaType::Anime => ("tv", "tv"),
         };
         let url = format!("{}/{kind}/{tmdb_id}/recommendations", self.base_url);
-        let res = send_with_429_retry("tmdb", || {
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
             self.build_get(&client, &url).query(&[
                 ("language", self.preferences.language.as_str()),
                 ("page", "1"),
@@ -1260,15 +1268,9 @@ fn map_discover_raw(raw: TmdbDiscoverRaw, default_media_type: &str) -> Option<Tm
         Some("person") => return None,
         _ => default_media_type,
     };
-    let title = raw
-        .title
-        .or(raw.name)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let release_date = raw
-        .release_date
-        .or(raw.first_air_date)
-        .filter(|s| !s.trim().is_empty());
+    let title = non_empty_trimmed(raw.title).or_else(|| non_empty_trimmed(raw.name))?;
+    let release_date =
+        non_empty_trimmed(raw.release_date).or_else(|| non_empty_trimmed(raw.first_air_date));
     let year = parse_year(release_date.as_deref());
     Some(TmdbDiscoverEntry {
         tmdb_id: raw.id,
@@ -1300,7 +1302,13 @@ fn non_empty_trimmed(val: Option<String>) -> Option<String> {
 fn image_url(base: &str, path: Option<String>) -> Option<String> {
     path.map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
-        .map(|p| format!("{base}{p}"))
+        .map(|p| {
+            if p.starts_with('/') {
+                format!("{base}{p}")
+            } else {
+                format!("{base}/{p}")
+            }
+        })
 }
 
 fn parse_year(date: Option<&str>) -> Option<i32> {

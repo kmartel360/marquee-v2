@@ -10,9 +10,9 @@ use marquee_domain::parser::make_sort_title;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
-    reject_cloud_metadata_url,
+    reject_cloud_metadata_url, validate_base_url,
 };
-use crate::metadata::send_with_429_retry;
+use crate::metadata::send_with_resilience;
 use crate::resilience::HttpResilience;
 
 pub const DEFAULT_TVMAZE_BASE_URL: &str = "https://api.tvmaze.com";
@@ -76,13 +76,7 @@ impl std::fmt::Debug for TvMazeClient {
 
 impl TvMazeClient {
     pub fn new(http: HttpClientFactory, base_url: impl AsRef<str>) -> Result<Self> {
-        let raw_base = base_url.as_ref().trim().trim_end_matches('/');
-        let clean_base = if raw_base.is_empty() {
-            DEFAULT_TVMAZE_BASE_URL.to_string()
-        } else {
-            raw_base.to_string()
-        };
-        reject_cloud_metadata_url(&clean_base)?;
+        let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_TVMAZE_BASE_URL)?;
 
         Ok(Self {
             http,
@@ -115,7 +109,7 @@ impl TvMazeClient {
             reject_cloud_metadata_url(current_url.as_str())?;
             let url_str = current_url.to_string();
             let send_query = attach_query;
-            let res = send_with_429_retry("tvmaze", || {
+            let res = send_with_resilience(&self.resilience, "tvmaze", || {
                 let mut req = client.get(&url_str).timeout(TVMAZE_TIMEOUT);
                 if send_query && !initial_query.is_empty() {
                     req = req.query(initial_query);
@@ -124,7 +118,14 @@ impl TvMazeClient {
             })
             .await?;
 
-            if res.status().is_redirection() {
+            if matches!(
+                res.status(),
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
                 if hop == MAX_REDIRECT_HOPS {
                     bail!("TVMaze exceeded maximum safe redirect hops ({MAX_REDIRECT_HOPS})");
                 }
@@ -152,13 +153,21 @@ impl TvMazeClient {
         &self,
         url: &str,
         query: &[(&str, &str)],
+        allow_bad_request_fallback: bool,
     ) -> Result<Option<TvMazeShowResponse>> {
         let res = self.get_following_safe_redirects(url, query).await?;
-        if res.status() == StatusCode::NOT_FOUND {
+        let status = res.status();
+        if status == StatusCode::NOT_FOUND
+            || (allow_bad_request_fallback
+                && matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                ))
+        {
             return Ok(None);
         }
-        if !res.status().is_success() {
-            bail!("TVMaze returned HTTP {}", res.status());
+        if !status.is_success() {
+            bail!("TVMaze returned HTTP {status}");
         }
         let parsed: TvMazeShowResponse = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
             .await
@@ -192,7 +201,7 @@ impl TvMazeClient {
         // 1. Lookup by IMDb ID
         if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
             let url = format!("{}/lookup/shows", self.base_url);
-            show = self.get_show_optional(&url, &[("imdb", imdb)]).await?;
+            show = self.get_show_optional(&url, &[("imdb", imdb)], true).await?;
         }
 
         // 2. Lookup by TVDB ID
@@ -202,27 +211,22 @@ impl TvMazeClient {
             let url = format!("{}/lookup/shows", self.base_url);
             let tvdb_str = tvdb.to_string();
             show = self
-                .get_show_optional(&url, &[("thetvdb", tvdb_str.as_str())])
+                .get_show_optional(&url, &[("thetvdb", tvdb_str.as_str())], true)
                 .await?;
         }
 
-        // 3. Fallback: singlesearch by title (strict title similarity guard; require non-empty normalized title)
+        // 3. Fallback: singlesearch by title (strict word-boundary title similarity guard)
         if show.is_none() && !title.trim().is_empty() {
             let url = format!("{}/singlesearch/shows", self.base_url);
             let q = title.trim();
-            if let Some(parsed) = self.get_show_optional(&url, &[("q", q)]).await? {
+            if let Some(parsed) = self.get_show_optional(&url, &[("q", q)], false).await? {
                 let expected = make_sort_title(q);
                 let actual = parsed
                     .name
                     .as_deref()
                     .map(make_sort_title)
                     .unwrap_or_default();
-                if !actual.is_empty()
-                    && !expected.is_empty()
-                    && (actual == expected
-                        || actual.starts_with(&expected)
-                        || expected.starts_with(&actual))
-                {
+                if titles_match_safely(&expected, &actual) {
                     show = Some(parsed);
                 } else {
                     tracing::debug!(
@@ -295,4 +299,27 @@ impl TvMazeClient {
 
         Ok(Some((meta, eps_out)))
     }
+}
+
+fn starts_with_word_boundary(haystack: &str, prefix: &str) -> bool {
+    let Some(rest) = haystack.strip_prefix(prefix) else {
+        return false;
+    };
+    match rest.chars().next() {
+        None => true,
+        Some(ch) => ch.is_whitespace() || ch.is_ascii_punctuation(),
+    }
+}
+
+fn titles_match_safely(expected: &str, actual: &str) -> bool {
+    if expected.is_empty() || actual.is_empty() {
+        return false;
+    }
+    if expected == actual {
+        return true;
+    }
+    if expected.len().min(actual.len()) < 4 {
+        return false;
+    }
+    starts_with_word_boundary(actual, expected) || starts_with_word_boundary(expected, actual)
 }

@@ -526,3 +526,231 @@ async fn anime_anilist_fribb_thexem_and_multi_cour_correlation() {
     assert!(correlated[1].air_timestamp.is_some());
     assert_eq!(correlated[1].absolute_number, Some(31));
 }
+
+#[tokio::test]
+async fn phase_2h2b_regression_metadata_hardening() {
+    use futures::future::join_all;
+    use std::time::Duration;
+    use marquee_integrations::resilience::HttpResilience;
+
+    let server = MockServer::start().await;
+
+    // 1. TheXEM origin=anidb without row.tvdb preserves AniDB coordinates
+    Mock::given(method("GET"))
+        .and(path("/xem/map/all"))
+        .and(query_param("id", "7777"))
+        .and(query_param("origin", "anidb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "result": "success",
+            "data": [{
+                "anidb": { "season": 1, "episode": 4, "absolute": 4 },
+                "scene": { "season": 0, "episode": 4, "absolute": 4 }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Fribb stringified fields, zero ID rejection, split-cour lookup_by_anidb
+    Mock::given(method("GET"))
+        .and(path("/fribb2.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "anilist_id": 1001,
+                "anidb_id": 5000,
+                "thetvdb_id": "99887",
+                "themoviedb_id": { "tv": 111 },
+                "season": { "tmdb": "1", "tvdb": 1 }
+            },
+            {
+                "anilist_id": 1002,
+                "anidb_id": 5000,
+                "themoviedb_id": "222",
+                "season": { "tmdb": "2", "tvdb": "2" }
+            },
+            {
+                "anilist_id": 0,
+                "anidb_id": 0
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let anime = AnimeClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/graphql", server.uri()),
+        format!("{}/fribb2.json", server.uri()),
+        format!("{}/xem", server.uri()),
+    )
+    .unwrap();
+
+    let xem_adb = anime.fetch_xem_by_anidb(7777).await.unwrap();
+    assert_eq!(xem_adb.len(), 1);
+    assert_eq!(xem_adb[0].tvdb_season, None);
+    assert_eq!(xem_adb[0].anidb_episode, Some(4));
+    assert_eq!(xem_adb[0].scene_episode, Some(4));
+
+    let FribbSyncResult::Updated { indexed, index, .. } = anime.sync_fribb_index(None).await.unwrap() else {
+        panic!("expected FribbSyncResult::Updated");
+    };
+    assert_eq!(indexed, 2);
+    assert_eq!(index.lookup_by_anidb(5000).len(), 2);
+    assert_eq!(index.lookup_by_anilist(1001).unwrap().tvdb_id, Some(99887));
+    assert!(index.lookup_by_anilist(0).is_none());
+
+    // 3. correlate_anime_episodes: ignore existing_absolute = Some(0), don't match special or double-stamp
+    let corr = correlate_anime_episodes(
+        &[
+            ShowEpisodeKey {
+                season_number: 0,
+                episode_number: 1,
+                existing_absolute: Some(1),
+                has_air_timestamp: false,
+            },
+            ShowEpisodeKey {
+                season_number: 1,
+                episode_number: 1,
+                existing_absolute: Some(0),
+                has_air_timestamp: false,
+            },
+            ShowEpisodeKey {
+                season_number: 2,
+                episode_number: 1,
+                existing_absolute: Some(1),
+                has_air_timestamp: false,
+            },
+        ],
+        &[],
+        &[AnimeCourAiring {
+            anilist_id: 999,
+            season_tmdb: None,
+            season_tvdb: None,
+            next_airing: Some(AniListNextAiring {
+                episode: 1,
+                airing_at: 1735689600,
+            }),
+        }],
+    );
+    assert!(corr[0].air_timestamp.is_none());
+    assert_eq!(corr[1].absolute_number, Some(1));
+    assert!(corr[1].air_timestamp.is_some());
+    assert!(corr[2].air_timestamp.is_none());
+
+    // 4. TvdbClient: single-flight 401 refresh without cascading invalidation, absoluteNumber=0 filtered, dup page stop
+    Mock::given(method("POST"))
+        .and(path("/tvdb/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "token": "old_jwt" }
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tvdb/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "token": "fresh_jwt" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvdb/series/555/episodes/default"))
+        .and(header("authorization", "Bearer old_jwt"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvdb/series/555/episodes/default"))
+        .and(header("authorization", "Bearer fresh_jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "episodes": [
+                    { "id": 10, "seasonNumber": 1, "number": 1, "absoluteNumber": 0 }
+                ]
+            },
+            "links": { "next": "page=1" }
+        })))
+        .mount(&server)
+        .await;
+
+    let tvdb = TvdbClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/tvdb", server.uri()),
+        SecretString::from("tvdb-key"),
+        None,
+    )
+    .unwrap()
+    .with_resilience(HttpResilience::with_retry_delays(
+        Duration::from_millis(5),
+        Duration::from_millis(20),
+        1,
+    ));
+    let _ = tvdb.series_episodes(555, "default").await;
+    let both = join_all([
+        tvdb.series_episodes(555, "default"),
+        tvdb.series_episodes(555, "default"),
+    ])
+    .await;
+    assert_eq!(both[0].as_ref().unwrap()[0].absolute_number, None);
+    assert_eq!(both[1].as_ref().unwrap().len(), 1);
+
+    // 5. TvMazeClient: short title "You" must NOT match "Young Sheldon", and 400 IMDb lookup falls through
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .and(query_param("imdb", "bad-id"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/singlesearch/shows"))
+        .and(query_param("q", "You"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 9001,
+            "name": "Young Sheldon"
+        })))
+        .mount(&server)
+        .await;
+    let tvmaze = TvMazeClient::new(HttpClientFactory::new_default(), format!("{}/tvmaze", server.uri())).unwrap();
+    let ym = tvmaze.fetch_show_and_episodes(Some("bad-id"), None, "You").await.unwrap();
+    assert!(ym.is_none());
+
+    // 6. TmdbClient: strips "Bearer " prefix, accepts explicit JSON nulls on nested structs, rejects invalid date
+    let raw_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ2NCJ9.signature_padding_to_exceed_sixty_characters_cleanly";
+    Mock::given(method("GET"))
+        .and(path("/tmdb/configuration"))
+        .and(header("authorization", format!("Bearer {raw_jwt}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(header("authorization", format!("Bearer {raw_jwt}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 603,
+            "title": "The Matrix",
+            "release_date": "1999-03-31",
+            "genres": null,
+            "external_ids": null,
+            "release_dates": {
+                "results": [{
+                    "iso_3166_1": "US",
+                    "release_dates": [
+                        { "release_date": "0000-00-00T00:00:00Z", "type": 3 },
+                        { "release_date": "1999-03-31T00:00:00Z", "type": 3 }
+                    ]
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let tmdb = TmdbClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/tmdb", server.uri()),
+        SecretString::from(format!("Bearer {raw_jwt}")),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+    assert_eq!(tmdb.test_connection().await.unwrap().token_type, "v4_bearer");
+    let details = tmdb.movie_details(603).await.unwrap();
+    assert_eq!(details.in_cinemas_date.as_deref(), Some("1999-03-31"));
+}

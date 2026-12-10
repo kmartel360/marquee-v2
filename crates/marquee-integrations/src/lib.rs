@@ -39,7 +39,7 @@ pub use metadata::{
     TmdbEpisodeSummary, TmdbMovieDetails, TmdbMultiSearchResult, TmdbPreferences, TmdbSearchResult,
     TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails, TvMazeClient, TvMazeEpisodeAir,
     TvMazeShowMeta, TvdbClient, TvdbEpisode, TvdbSeriesExtended, TvdbTestOutcome,
-    XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes,
+    XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes, episode_group_type_label,
     normalize_episode_ordering,
 };
 pub use notifications::{

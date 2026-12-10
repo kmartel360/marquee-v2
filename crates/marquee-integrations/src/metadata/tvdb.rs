@@ -1,15 +1,18 @@
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, cache_secret_digest,
-    read_limited_json, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
+    validate_base_url,
 };
-use crate::metadata::deserialize_null_default;
+use crate::metadata::{deserialize_null_default, send_with_resilience};
 use crate::resilience::HttpResilience;
 
 pub const DEFAULT_TVDB_BASE_URL: &str = "https://api4.thetvdb.com/v4";
@@ -17,6 +20,7 @@ pub const DEFAULT_TVDB_BASE_URL: &str = "https://api4.thetvdb.com/v4";
 const TVDB_TIMEOUT: Duration = Duration::from_secs(15);
 const TVDB_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_EPISODE_PAGES: usize = 50;
+const MAX_SERIES_EPISODES: usize = 25_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TvdbTestOutcome {
@@ -144,8 +148,16 @@ struct TvdbAliasRaw {
 }
 
 #[derive(Deserialize)]
+struct TvdbSeasonTypeRaw {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct TvdbSeasonRaw {
     number: Option<i32>,
+    #[serde(rename = "type", default)]
+    season_type: Option<TvdbSeasonTypeRaw>,
 }
 
 #[derive(Deserialize)]
@@ -187,8 +199,8 @@ struct TvdbEpisodeRaw {
     image: Option<String>,
 }
 
-/// Hardened TVDB v4 client with instance-cached JWT tokens (`HttpClientFactory::cached_session_*`)
-/// and automatic single 401 refresh retry.
+/// Hardened TVDB v4 client with instance-cached JWT tokens (`HttpClientFactory::cached_session_*`),
+/// single-flight login lock, compare-and-invalidate 401 refresh, and `HttpResilience` retries.
 #[derive(Clone)]
 pub struct TvdbClient {
     http: HttpClientFactory,
@@ -196,6 +208,8 @@ pub struct TvdbClient {
     base_url: String,
     api_key: SecretString,
     pin: Option<SecretString>,
+    session_cache_key: String,
+    login_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for TvdbClient {
@@ -219,13 +233,15 @@ impl TvdbClient {
             bail!("TVDB API key is required");
         }
         let clean_pin = pin.filter(|p| !p.expose_secret().trim().is_empty());
-        let raw_base = base_url.as_ref().trim().trim_end_matches('/');
-        let clean_base = if raw_base.is_empty() {
-            DEFAULT_TVDB_BASE_URL.to_string()
-        } else {
-            raw_base.to_string()
-        };
-        reject_cloud_metadata_url(&clean_base)?;
+        let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_TVDB_BASE_URL)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(api_key.expose_secret().trim().as_bytes());
+        hasher.update(b"\0");
+        if let Some(p) = &clean_pin {
+            hasher.update(p.expose_secret().trim().as_bytes());
+        }
+        let session_cache_key = format!("tvdb:{clean_base}:{}", hex::encode(hasher.finalize()));
 
         Ok(Self {
             http,
@@ -233,6 +249,8 @@ impl TvdbClient {
             base_url: clean_base,
             api_key,
             pin: clean_pin,
+            session_cache_key,
+            login_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -245,19 +263,7 @@ impl TvdbClient {
         &self.base_url
     }
 
-    fn session_cache_key(&self) -> String {
-        let secret_material = format!(
-            "{}\0{}",
-            self.api_key.expose_secret().trim(),
-            self.pin
-                .as_ref()
-                .map(|p| p.expose_secret().trim())
-                .unwrap_or("")
-        );
-        format!("tvdb:{}:{}", self.base_url, cache_secret_digest(&secret_material))
-    }
-
-    async fn login(&self) -> Result<(String, u64)> {
+    async fn login_locked(&self) -> Result<(String, u64)> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/login", self.base_url);
         let key = self.api_key.expose_secret().trim();
@@ -270,14 +276,11 @@ impl TvdbClient {
         };
 
         let started = Instant::now();
-        let res = client
-            .post(&url)
-            .timeout(TVDB_LOGIN_TIMEOUT)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.without_url())
-            .context("TVDB v4 login request failed")?;
+        let res = send_with_resilience(&self.resilience, "tvdb", || {
+            client.post(&url).timeout(TVDB_LOGIN_TIMEOUT).json(&body)
+        })
+        .await
+        .context("TVDB v4 login request failed")?;
         let latency_ms = started.elapsed().as_millis() as u64;
 
         if !res.status().is_success() {
@@ -295,17 +298,21 @@ impl TvdbClient {
             .context("TVDB v4 login succeeded without returning a JWT token")?;
 
         self.http
-            .cached_session_put(self.session_cache_key(), token.clone())
+            .cached_session_put(self.session_cache_key.clone(), token.clone())
             .await;
 
         Ok((token, latency_ms))
     }
 
     async fn token(&self) -> Result<String> {
-        if let Some(cached) = self.http.cached_session_get(&self.session_cache_key()).await {
+        if let Some(cached) = self.http.cached_session_get(&self.session_cache_key).await {
             return Ok(cached);
         }
-        Ok(self.login().await?.0)
+        let _guard = self.login_lock.lock().await;
+        if let Some(cached) = self.http.cached_session_get(&self.session_cache_key).await {
+            return Ok(cached);
+        }
+        Ok(self.login_locked().await?.0)
     }
 
     async fn authorized_get<T: DeserializeOwned>(
@@ -318,22 +325,20 @@ impl TvdbClient {
 
         for attempt in 0..2 {
             let token = self.token().await?;
-            let mut req = client
-                .get(&url)
-                .bearer_auth(&token)
-                .timeout(TVDB_TIMEOUT);
-            if !query.is_empty() {
-                req = req.query(query);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| e.without_url())
-                .context("TVDB v4 API request failed")?;
+            let res = send_with_resilience(&self.resilience, "tvdb", || {
+                let mut req = client.get(&url).bearer_auth(&token).timeout(TVDB_TIMEOUT);
+                if !query.is_empty() {
+                    req = req.query(query);
+                }
+                req
+            })
+            .await
+            .context("TVDB v4 API request failed")?;
 
             if res.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                let _guard = self.login_lock.lock().await;
                 self.http
-                    .cached_session_invalidate(&self.session_cache_key())
+                    .cached_session_invalidate_if_matches(&self.session_cache_key, &token)
                     .await;
                 continue;
             }
@@ -355,10 +360,11 @@ impl TvdbClient {
 
     /// Verify TVDB v4 credentials via `POST /login` (supports both project key and subscriber PIN).
     pub async fn test_connection(&self) -> Result<TvdbTestOutcome> {
+        let _guard = self.login_lock.lock().await;
         self.http
-            .cached_session_invalidate(&self.session_cache_key())
+            .cached_session_invalidate(&self.session_cache_key)
             .await;
-        let (_token, latency_ms) = self.login().await?;
+        let (_token, latency_ms) = self.login_locked().await?;
         Ok(TvdbTestOutcome {
             ok: true,
             mode: if self.pin.is_some() {
@@ -393,7 +399,10 @@ impl TvdbClient {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if imdb_id.is_none() && (source == "imdb" || val.starts_with("tt")) {
+            let is_tt_imdb = val.len() > 2
+                && val.starts_with("tt")
+                && val[2..].bytes().all(|b| b.is_ascii_digit());
+            if imdb_id.is_none() && (source == "imdb" || is_tt_imdb) {
                 imdb_id = Some(val.to_string());
             } else if tmdb_id.is_none()
                 && (source == "themoviedb.com" || source == "tmdb")
@@ -424,7 +433,22 @@ impl TvdbClient {
             }
         }
 
-        let mut season_numbers: Vec<i32> = raw.seasons.into_iter().filter_map(|s| s.number).collect();
+        let official_seasons: Vec<i32> = raw
+            .seasons
+            .iter()
+            .filter(|s| {
+                s.season_type
+                    .as_ref()
+                    .and_then(|t| t.kind.as_deref())
+                    .is_some_and(|k| k.eq_ignore_ascii_case("official"))
+            })
+            .filter_map(|s| s.number)
+            .collect();
+        let mut season_numbers: Vec<i32> = if official_seasons.is_empty() {
+            raw.seasons.into_iter().filter_map(|s| s.number).collect()
+        } else {
+            official_seasons
+        };
         season_numbers.sort_unstable();
         season_numbers.dedup();
 
@@ -476,6 +500,7 @@ impl TvdbClient {
 
         let path = format!("/series/{tvdb_id}/episodes/{clean_type}");
         let mut episodes = Vec::new();
+        let mut seen_ids = HashSet::new();
         for page in 0..MAX_EPISODE_PAGES {
             let query = [("page", page.to_string())];
             let Some(resp): Option<TvdbEpisodesResponse> =
@@ -487,29 +512,39 @@ impl TvdbClient {
             if raw_eps.is_empty() {
                 break;
             }
+            let mut added_this_page = 0usize;
             for ep in raw_eps {
                 let (Some(season_number), Some(episode_number)) = (ep.season_number, ep.number)
                 else {
                     continue;
                 };
+                if season_number < 0 || episode_number < 0 || !seen_ids.insert(ep.id) {
+                    continue;
+                }
                 episodes.push(TvdbEpisode {
                     id: ep.id,
                     season_number,
                     episode_number,
-                    absolute_number: ep.absolute_number,
+                    absolute_number: ep.absolute_number.filter(|&n| n > 0),
                     title: ep.name.filter(|s| !s.trim().is_empty()),
                     overview: ep.overview.filter(|s| !s.trim().is_empty()),
                     air_date: ep.aired.filter(|s| !s.trim().is_empty()),
                     runtime_mins: ep.runtime.filter(|&r| r > 0),
                     image_url: ep.image.filter(|s| !s.trim().is_empty()),
                 });
+                added_this_page += 1;
+                if episodes.len() >= MAX_SERIES_EPISODES {
+                    break;
+                }
             }
-            if resp
-                .links
-                .and_then(|l| l.next)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .is_none()
+            if added_this_page == 0
+                || episodes.len() >= MAX_SERIES_EPISODES
+                || resp
+                    .links
+                    .and_then(|l| l.next)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .is_none()
             {
                 break;
             }

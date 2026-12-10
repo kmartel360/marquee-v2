@@ -11,9 +11,9 @@ use marquee_domain::EpisodeOrdering;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_bytes, read_limited_json,
-    reject_cloud_metadata_url,
+    reject_cloud_metadata_url, validate_base_url,
 };
-use crate::metadata::{deserialize_null_default, send_with_429_retry};
+use crate::metadata::{deserialize_null_default, send_with_resilience};
 use crate::resilience::HttpResilience;
 
 pub const DEFAULT_ANILIST_URL: &str = "https://graphql.anilist.co";
@@ -85,7 +85,7 @@ pub struct FribbIndex {
     by_tmdb: HashMap<i32, Vec<usize>>,
     by_tvdb: HashMap<i32, Vec<usize>>,
     by_anilist: HashMap<i32, usize>,
-    by_anidb: HashMap<i32, usize>,
+    by_anidb: HashMap<i32, Vec<usize>>,
     by_mal: HashMap<i32, usize>,
 }
 
@@ -94,7 +94,7 @@ impl FribbIndex {
         let mut by_tmdb: HashMap<i32, Vec<usize>> = HashMap::new();
         let mut by_tvdb: HashMap<i32, Vec<usize>> = HashMap::new();
         let mut by_anilist = HashMap::new();
-        let mut by_anidb = HashMap::new();
+        let mut by_anidb: HashMap<i32, Vec<usize>> = HashMap::new();
         let mut by_mal = HashMap::new();
 
         for (idx, entry) in entries.iter().enumerate() {
@@ -108,7 +108,7 @@ impl FribbIndex {
                 by_anilist.entry(al).or_insert(idx);
             }
             if let Some(adb) = entry.anidb_id {
-                by_anidb.entry(adb).or_insert(idx);
+                by_anidb.entry(adb).or_default().push(idx);
             }
             if let Some(mal) = entry.mal_id {
                 by_mal.entry(mal).or_insert(idx);
@@ -158,10 +158,11 @@ impl FribbIndex {
             .and_then(|&i| self.entries.get(i))
     }
 
-    pub fn lookup_by_anidb(&self, anidb_id: i32) -> Option<&FribbEntry> {
+    pub fn lookup_by_anidb(&self, anidb_id: i32) -> Vec<&FribbEntry> {
         self.by_anidb
             .get(&anidb_id)
-            .and_then(|&i| self.entries.get(i))
+            .map(|idxs| idxs.iter().filter_map(|&i| self.entries.get(i)).collect())
+            .unwrap_or_default()
     }
 
     pub fn lookup_by_mal(&self, mal_id: i32) -> Option<&FribbEntry> {
@@ -183,8 +184,8 @@ pub enum FribbSyncResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct XemEpisodeMapping {
-    pub tvdb_season: i32,
-    pub tvdb_episode: i32,
+    pub tvdb_season: Option<i32>,
+    pub tvdb_episode: Option<i32>,
     pub tvdb_absolute: Option<i32>,
     pub scene_season: Option<i32>,
     pub scene_episode: Option<i32>,
@@ -265,40 +266,58 @@ pub fn correlate_anime_episodes(
 ) -> Vec<CorrelatedEpisodeUpdate> {
     let xem_by_tvdb: HashMap<(i32, i32), &XemEpisodeMapping> = xem_mappings
         .iter()
-        .map(|m| ((m.tvdb_season, m.tvdb_episode), m))
+        .filter_map(|m| Some(((m.tvdb_season?, m.tvdb_episode?), m)))
         .collect();
 
     let mut running_abs = 0i32;
+    let mut matched_cours: HashSet<usize> = HashSet::new();
     let mut updates = Vec::with_capacity(episodes.len());
 
     for ep in episodes {
         if ep.season_number > 0 {
             running_abs += 1;
         }
-        let target_abs = ep
-            .existing_absolute
+        let existing_abs = ep.existing_absolute.filter(|&n| n > 0);
+        let xem = xem_by_tvdb
+            .get(&(ep.season_number, ep.episode_number))
+            .copied();
+        let xem_abs = xem.and_then(|x| x.tvdb_absolute).filter(|&n| n > 0);
+        let absolute_number = xem_abs
+            .or(existing_abs)
             .or((ep.season_number > 0).then_some(running_abs));
-        let xem = xem_by_tvdb.get(&(ep.season_number, ep.episode_number)).copied();
-        let absolute_number = xem.and_then(|x| x.tvdb_absolute).or(target_abs);
+
+        if ep.season_number > 0
+            && let Some(abs) = absolute_number
+        {
+            running_abs = running_abs.max(abs);
+        }
 
         let mut air_timestamp = None;
         if !ep.has_air_timestamp {
-            for cour in cours {
+            for (cour_idx, cour) in cours.iter().enumerate() {
+                if matched_cours.contains(&cour_idx) {
+                    continue;
+                }
                 let Some(na) = &cour.next_airing else {
                     continue;
                 };
                 let target_season = cour.season_tmdb.or(cour.season_tvdb);
                 let matched = match target_season {
                     Some(s) => ep.season_number == s && ep.episode_number == na.episode,
-                    None => {
-                        absolute_number == Some(na.episode)
-                            || (ep.season_number == 1 && ep.episode_number == na.episode)
+                    None if ep.season_number > 0 => {
+                        if let Some(abs) = absolute_number {
+                            abs == na.episode
+                        } else {
+                            ep.season_number == 1 && ep.episode_number == na.episode
+                        }
                     }
+                    None => false,
                 };
                 if matched
                     && let Some(dt) = Utc.timestamp_opt(na.airing_at, 0).single()
                 {
                     air_timestamp = Some(dt);
+                    matched_cours.insert(cour_idx);
                     break;
                 }
             }
@@ -427,7 +446,7 @@ struct AniListPageData {
 #[derive(Deserialize)]
 struct AniListPageInner {
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    media: Vec<AniListMediaRaw>,
+    media: Vec<Option<AniListMediaRaw>>,
 }
 
 #[derive(Deserialize)]
@@ -440,7 +459,7 @@ struct AniListMediaRaw {
     episodes: Option<i32>,
     title: Option<AniListTitleRaw>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    synonyms: Vec<String>,
+    synonyms: Vec<Option<String>>,
     #[serde(rename = "nextAiringEpisode")]
     next_airing_episode: Option<AniListNextAiringRaw>,
     relations: Option<AniListRelationsRaw>,
@@ -463,7 +482,7 @@ struct AniListNextAiringRaw {
 #[derive(Deserialize)]
 struct AniListRelationsRaw {
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    edges: Vec<AniListRelationEdgeRaw>,
+    edges: Vec<Option<AniListRelationEdgeRaw>>,
 }
 
 #[derive(Deserialize)]
@@ -480,13 +499,18 @@ struct AniListRelationNodeRaw {
     title: Option<AniListTitleRaw>,
 }
 
+fn non_empty_trimmed_opt(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 impl From<AniListMediaRaw> for AniListMediaInfo {
     fn from(raw: AniListMediaRaw) -> Self {
         let (title_romaji, title_english, title_native) = match raw.title {
             Some(t) => (
-                t.romaji.filter(|s| !s.trim().is_empty()),
-                t.english.filter(|s| !s.trim().is_empty()),
-                t.native.filter(|s| !s.trim().is_empty()),
+                non_empty_trimmed_opt(t.romaji),
+                non_empty_trimmed_opt(t.english),
+                non_empty_trimmed_opt(t.native),
             ),
             None => (None, None, None),
         };
@@ -495,15 +519,15 @@ impl From<AniListMediaRaw> for AniListMediaInfo {
             .map(|r| {
                 r.edges
                     .into_iter()
+                    .flatten()
                     .filter_map(|e| {
                         let node = e.node?;
                         let title = node
                             .title
-                            .and_then(|t| t.english.or(t.romaji))
-                            .unwrap_or_default();
-                        if title.trim().is_empty() {
-                            return None;
-                        }
+                            .and_then(|t| {
+                                non_empty_trimmed_opt(t.english)
+                                    .or_else(|| non_empty_trimmed_opt(t.romaji))
+                            })?;
                         Some(AniListRelation {
                             relation_type: e.relation_type.unwrap_or_else(|| "OTHER".to_string()),
                             anilist_id: node.id,
@@ -524,6 +548,7 @@ impl From<AniListMediaRaw> for AniListMediaInfo {
             synonyms: raw
                 .synonyms
                 .into_iter()
+                .flatten()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
@@ -541,11 +566,43 @@ impl From<AniListMediaRaw> for AniListMediaInfo {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+enum FlexiblePositiveIntRaw {
+    Int(i64),
+    Str(String),
+}
+
+fn deserialize_flexible_positive_int<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<FlexiblePositiveIntRaw>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(FlexiblePositiveIntRaw::Int(n)) => Ok(i32::try_from(n).ok().filter(|&id| id > 0)),
+        Some(FlexiblePositiveIntRaw::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let n = trimmed
+                .parse::<i64>()
+                .map_err(|_| serde::de::Error::custom("expected integer or numeric string"))?;
+            Ok(i32::try_from(n).ok().filter(|&id| id > 0))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
 enum FribbTmdbId {
-    Int(i32),
+    Int(i64),
     Str(String),
     Obj {
+        #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
         tv: Option<i32>,
+        #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
         movie: Option<i32>,
     },
 }
@@ -553,31 +610,32 @@ enum FribbTmdbId {
 impl FribbTmdbId {
     fn as_id(&self) -> Option<i32> {
         match self {
-            Self::Int(v) if *v > 0 => Some(*v),
-            Self::Str(s) => s.trim().parse::<i32>().ok().filter(|&v| v > 0),
-            Self::Obj { tv, movie } => tv.or(*movie).filter(|&v| v > 0),
-            _ => None,
+            Self::Int(v) => i32::try_from(*v).ok().filter(|&id| id > 0),
+            Self::Str(s) => s.trim().parse::<i32>().ok().filter(|&id| id > 0),
+            Self::Obj { tv, movie } => (*tv).or(*movie),
         }
     }
 }
 
 #[derive(Deserialize)]
 struct FribbSeasonMap {
+    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
     tmdb: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
     tvdb: Option<i32>,
 }
 
 #[derive(Deserialize)]
 struct FribbEntryRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
     anilist_id: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
     anidb_id: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
     mal_id: Option<i32>,
     #[serde(default)]
     themoviedb_id: Option<FribbTmdbId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
     thetvdb_id: Option<i32>,
     #[serde(default)]
     imdb_id: Option<String>,
@@ -661,6 +719,7 @@ pub struct AnimeClient {
     fribb_url: String,
     xem_base_url: String,
     fribb_cache: Arc<RwLock<Option<Arc<FribbIndex>>>>,
+    fribb_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for AnimeClient {
@@ -682,11 +741,9 @@ impl AnimeClient {
     ) -> Result<Self> {
         let anilist_url = normalize_endpoint(anilist_url.as_ref(), DEFAULT_ANILIST_URL);
         let fribb_url = normalize_endpoint(fribb_url.as_ref(), DEFAULT_FRIBB_URL);
-        let xem_base_url = normalize_endpoint(xem_base_url.as_ref(), DEFAULT_XEM_BASE_URL);
-
         reject_cloud_metadata_url(&anilist_url)?;
         reject_cloud_metadata_url(&fribb_url)?;
-        reject_cloud_metadata_url(&xem_base_url)?;
+        let xem_base_url = validate_base_url(xem_base_url.as_ref(), DEFAULT_XEM_BASE_URL)?;
 
         Ok(Self {
             http,
@@ -695,6 +752,7 @@ impl AnimeClient {
             fribb_url,
             xem_base_url,
             fribb_cache: Arc::new(RwLock::new(None)),
+            fribb_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -706,7 +764,7 @@ impl AnimeClient {
     pub fn cached_fribb_index(&self) -> Option<Arc<FribbIndex>> {
         self.fribb_cache
             .read()
-            .expect("fribb index lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -716,7 +774,7 @@ impl AnimeClient {
             "query": ANILIST_BY_ID_QUERY,
             "variables": { "id": anilist_id },
         });
-        let res = send_with_429_retry("anilist", || {
+        let res = send_with_resilience(&self.resilience, "anilist", || {
             client
                 .post(&self.anilist_url)
                 .timeout(ANILIST_TIMEOUT)
@@ -748,12 +806,12 @@ impl AnimeClient {
             if is_not_found {
                 return Ok(None);
             }
-            let msgs: Vec<&str> = parsed
-                .errors
-                .iter()
-                .filter_map(|e| e.message.as_deref())
-                .collect();
-            bail!("AniList GraphQL error: {}", msgs.join("; "));
+            let formatted = format_anilist_errors(&parsed.errors);
+            if let Some(media) = parsed.data.and_then(|d| d.media) {
+                tracing::warn!(errors = %formatted, "AniList returned partial GraphQL errors alongside Media data");
+                return Ok(Some(AniListMediaInfo::from(media)));
+            }
+            bail!("AniList GraphQL error: {formatted}");
         }
         Ok(parsed
             .data
@@ -771,7 +829,7 @@ impl AnimeClient {
             "query": ANILIST_SEARCH_QUERY,
             "variables": { "search": trimmed },
         });
-        let res = send_with_429_retry("anilist", || {
+        let res = send_with_resilience(&self.resilience, "anilist", || {
             client
                 .post(&self.anilist_url)
                 .timeout(ANILIST_TIMEOUT)
@@ -788,33 +846,44 @@ impl AnimeClient {
             .await
             .context("Invalid AniList search JSON")?;
         if !parsed.errors.is_empty() {
-            let msgs: Vec<&str> = parsed
-                .errors
-                .iter()
-                .filter_map(|e| e.message.as_deref())
-                .collect();
-            bail!("AniList GraphQL search error: {}", msgs.join("; "));
+            let formatted = format_anilist_errors(&parsed.errors);
+            if let Some(page) = parsed.data.and_then(|d| d.page) {
+                tracing::warn!(errors = %formatted, "AniList search returned partial GraphQL errors alongside Page data");
+                return Ok(page
+                    .media
+                    .into_iter()
+                    .flatten()
+                    .map(AniListMediaInfo::from)
+                    .collect());
+            }
+            bail!("AniList GraphQL search error: {formatted}");
         }
 
         Ok(parsed
             .data
             .and_then(|d| d.page)
-            .map(|p| p.media.into_iter().map(AniListMediaInfo::from).collect())
+            .map(|p| {
+                p.media
+                    .into_iter()
+                    .flatten()
+                    .map(AniListMediaInfo::from)
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
     pub async fn sync_fribb_index(&self, if_none_match: Option<&str>) -> Result<FribbSyncResult> {
+        let _guard = self.fribb_sync_lock.lock().await;
         let client = self.http.build(false, None)?;
-        let mut req = client.get(&self.fribb_url).timeout(FRIBB_TIMEOUT);
-        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-
-        let res = req
-            .send()
-            .await
-            .map_err(|e| e.without_url())
-            .context("Failed to fetch Fribb anime-lists")?;
+        let res = send_with_resilience(&self.resilience, "fribb", || {
+            let mut req = client.get(&self.fribb_url).timeout(FRIBB_TIMEOUT);
+            if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            req
+        })
+        .await
+        .context("Failed to fetch Fribb anime-lists")?;
 
         if res.status() == StatusCode::NOT_MODIFIED {
             return Ok(FribbSyncResult::SkippedNotModified);
@@ -833,15 +902,146 @@ impl AnimeClient {
         let bytes = read_limited_bytes(res, FRIBB_MAX_BYTES)
             .await
             .context("Failed reading Fribb anime-lists body")?;
-        let raw_values: Vec<serde_json::Value> =
-            serde_json::from_slice(&bytes).context("Invalid Fribb anime-lists top-level JSON")?;
-        let total_parsed = raw_values.len();
 
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        let (total_parsed, skipped_malformed, index) = serde::de::Deserializer::deserialize_seq(
+            &mut de,
+            FribbStreamVisitor {
+                etag: new_etag.clone(),
+            },
+        )
+        .context("Invalid Fribb anime-lists top-level JSON")?;
+        de.end().context("Trailing data in Fribb anime-lists JSON")?;
+        drop(bytes);
+
+        let indexed = index.len();
+        {
+            let mut guard = self
+                .fribb_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Arc::clone(&index));
+        }
+
+        Ok(FribbSyncResult::Updated {
+            etag: new_etag,
+            total_parsed,
+            skipped_malformed,
+            indexed,
+            index,
+        })
+    }
+
+    pub async fn fetch_xem_mappings(&self, origin: &str, id: i32) -> Result<Vec<XemEpisodeMapping>> {
+        let clean_origin = origin.trim().to_ascii_lowercase();
+        if !matches!(clean_origin.as_str(), "tvdb" | "anidb") {
+            bail!("Unsupported TheXEM origin '{origin}'; expected 'tvdb' or 'anidb'");
+        }
+
+        let client = self.http.build(false, None)?;
+        let url = format!("{}/map/all", self.xem_base_url);
+        let id_str = id.to_string();
+        let res = send_with_resilience(&self.resilience, "thexem", || {
+            client
+                .get(&url)
+                .timeout(XEM_TIMEOUT)
+                .query(&[("id", id_str.as_str()), ("origin", clean_origin.as_str())])
+        })
+        .await
+        .context("TheXEM request failed")?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !res.status().is_success() {
+            bail!("TheXEM returned HTTP {}", res.status());
+        }
+
+        let parsed: XemResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .context("Invalid TheXEM JSON")?;
+        if parsed.result.as_deref() != Some("success") {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        for row in parsed.data {
+            let tvdb_pair = row
+                .tvdb
+                .as_ref()
+                .and_then(|t| Some((t.season?, t.episode?)));
+            let has_anidb = row.anidb.as_ref().is_some_and(|a| {
+                (a.season.is_some() && a.episode.is_some()) || a.absolute.is_some()
+            });
+            if tvdb_pair.is_none() && !(clean_origin == "anidb" && has_anidb) {
+                continue;
+            }
+            let scene = row.scene;
+            let anidb = row.anidb;
+            out.push(XemEpisodeMapping {
+                tvdb_season: tvdb_pair.map(|(s, _)| s),
+                tvdb_episode: tvdb_pair.map(|(_, e)| e),
+                tvdb_absolute: row.tvdb.and_then(|t| t.absolute),
+                scene_season: scene.as_ref().and_then(|x| x.season),
+                scene_episode: scene.as_ref().and_then(|x| x.episode),
+                scene_absolute: scene.as_ref().and_then(|x| x.absolute),
+                anidb_season: anidb.as_ref().and_then(|x| x.season),
+                anidb_episode: anidb.as_ref().and_then(|x| x.episode),
+                anidb_absolute: anidb.as_ref().and_then(|x| x.absolute),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn fetch_xem_by_tvdb(&self, tvdb_id: i32) -> Result<Vec<XemEpisodeMapping>> {
+        self.fetch_xem_mappings("tvdb", tvdb_id).await
+    }
+
+    pub async fn fetch_xem_by_anidb(&self, anidb_id: i32) -> Result<Vec<XemEpisodeMapping>> {
+        self.fetch_xem_mappings("anidb", anidb_id).await
+    }
+}
+
+fn format_anilist_errors(errors: &[AniListErrorItem]) -> String {
+    let parts: Vec<String> = errors
+        .iter()
+        .filter_map(|e| match (e.status, e.message.as_deref()) {
+            (Some(st), Some(msg)) => Some(format!("[{st}] {msg}")),
+            (None, Some(msg)) => Some(msg.to_string()),
+            (Some(st), None) => Some(format!("HTTP {st}")),
+            (None, None) => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        "unknown GraphQL error".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+struct FribbStreamVisitor {
+    etag: Option<String>,
+}
+
+impl<'de> serde::de::Visitor<'de> for FribbStreamVisitor {
+    type Value = (usize, usize, Arc<FribbIndex>);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array of Fribb anime mapping entries")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut total_parsed = 0usize;
         let mut skipped_malformed = 0usize;
-        let mut seen_ids = HashSet::with_capacity(total_parsed);
-        let mut entries = Vec::with_capacity(total_parsed);
+        let mut seen_ids = HashSet::new();
+        let mut entries = Vec::new();
 
-        for (idx, val) in raw_values.into_iter().enumerate() {
+        while let Some(val) = seq.next_element::<serde_json::Value>()? {
+            let idx = total_parsed;
+            total_parsed += 1;
             let Ok(e) = serde_json::from_value::<FribbEntryRaw>(val) else {
                 skipped_malformed += 1;
                 continue;
@@ -878,90 +1078,15 @@ impl AnimeClient {
                 mal_id: e.mal_id,
                 tmdb_id,
                 tvdb_id: e.thetvdb_id,
-                imdb_id: e.imdb_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                imdb_id: non_empty_trimmed_opt(e.imdb_id),
                 media_type: normalize_fribb_type(e.entry_type.as_deref()),
                 season_tmdb,
                 season_tvdb,
             });
         }
 
-        let indexed = entries.len();
-        let index = Arc::new(FribbIndex::from_entries(new_etag.clone(), entries));
-        {
-            let mut guard = self.fribb_cache.write().expect("fribb index lock poisoned");
-            *guard = Some(Arc::clone(&index));
-        }
-
-        Ok(FribbSyncResult::Updated {
-            etag: new_etag,
-            total_parsed,
-            skipped_malformed,
-            indexed,
-            index,
-        })
-    }
-
-    pub async fn fetch_xem_mappings(&self, origin: &str, id: i32) -> Result<Vec<XemEpisodeMapping>> {
-        let clean_origin = origin.trim().to_ascii_lowercase();
-        if !matches!(clean_origin.as_str(), "tvdb" | "anidb") {
-            bail!("Unsupported TheXEM origin '{origin}'; expected 'tvdb' or 'anidb'");
-        }
-
-        let client = self.http.build(false, None)?;
-        let url = format!("{}/map/all", self.xem_base_url);
-        let id_str = id.to_string();
-        let res = send_with_429_retry("thexem", || {
-            client
-                .get(&url)
-                .timeout(XEM_TIMEOUT)
-                .query(&[("id", id_str.as_str()), ("origin", clean_origin.as_str())])
-        })
-        .await
-        .context("TheXEM request failed")?;
-
-        if res.status() == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
-        if !res.status().is_success() {
-            bail!("TheXEM returned HTTP {}", res.status());
-        }
-
-        let parsed: XemResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .context("Invalid TheXEM JSON")?;
-        if parsed.result.as_deref() != Some("success") {
-            return Ok(Vec::new());
-        }
-
-        let mut out = Vec::new();
-        for row in parsed.data {
-            let Some(tvdb) = row.tvdb else { continue };
-            let (Some(s), Some(e)) = (tvdb.season, tvdb.episode) else {
-                continue;
-            };
-            let scene = row.scene;
-            let anidb = row.anidb;
-            out.push(XemEpisodeMapping {
-                tvdb_season: s,
-                tvdb_episode: e,
-                tvdb_absolute: tvdb.absolute,
-                scene_season: scene.as_ref().and_then(|x| x.season),
-                scene_episode: scene.as_ref().and_then(|x| x.episode),
-                scene_absolute: scene.as_ref().and_then(|x| x.absolute),
-                anidb_season: anidb.as_ref().and_then(|x| x.season),
-                anidb_episode: anidb.as_ref().and_then(|x| x.episode),
-                anidb_absolute: anidb.as_ref().and_then(|x| x.absolute),
-            });
-        }
-        Ok(out)
-    }
-
-    pub async fn fetch_xem_by_tvdb(&self, tvdb_id: i32) -> Result<Vec<XemEpisodeMapping>> {
-        self.fetch_xem_mappings("tvdb", tvdb_id).await
-    }
-
-    pub async fn fetch_xem_by_anidb(&self, anidb_id: i32) -> Result<Vec<XemEpisodeMapping>> {
-        self.fetch_xem_mappings("anidb", anidb_id).await
+        let index = Arc::new(FribbIndex::from_entries(self.etag, entries));
+        Ok((total_parsed, skipped_malformed, index))
     }
 }
 
