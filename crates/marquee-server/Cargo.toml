@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 marquee-domain.workspace = true
 marquee-db.workspace = true
+marquee-integrations.workspace = true
 marquee-core.workspace = true
 marquee-arr-v3.workspace = true
 
@@ -44,3 +45,4 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 tempfile.workspace = true
+wiremock.workspace = true

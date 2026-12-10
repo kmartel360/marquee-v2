@@ -1,0 +1,465 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{
+    AddImportExclusionInput, EnqueueJobRequest, ImportExclusionView, ImportFileRequest,
+    ImportFileResult, ImportMode, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyReport,
+    OrganizePreviewItem, TransferOutcome,
+};
+use marquee_db::{PageRequest, Paginated};
+use marquee_domain::hygiene::HygienePolicy;
+use marquee_domain::naming::{MediaManagementConfig, NamingPreviewSet, generate_previews};
+use marquee_domain::{
+    ActivityHistoryId, DownloadProtocol, EpisodeId, ImportExclusionId, MediaFileId, MediaType,
+    QueueClass, TrackedDownloadId, VersionTargetId,
+};
+
+use crate::error::ApiError;
+use crate::middleware::{AuthUser, ServerState};
+use crate::routes::jobs::AsyncJobAcceptedResponse;
+use crate::routes::media::MediaFileResponse;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OrganizePreviewItemResponse {
+    pub media_file_id: MediaFileId,
+    pub current_relative_path: String,
+    pub proposed_relative_path: String,
+    pub changed: bool,
+}
+
+impl From<OrganizePreviewItem> for OrganizePreviewItemResponse {
+    fn from(v: OrganizePreviewItem) -> Self {
+        Self {
+            media_file_id: v.media_file_id,
+            current_relative_path: v.current_relative_path,
+            proposed_relative_path: v.proposed_relative_path,
+            changed: v.changed,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OrganizeApplyReportResponse {
+    pub target_id: VersionTargetId,
+    pub renamed_count: usize,
+    pub skipped_count: usize,
+    pub items: Vec<OrganizePreviewItemResponse>,
+}
+
+impl From<OrganizeApplyReport> for OrganizeApplyReportResponse {
+    fn from(v: OrganizeApplyReport) -> Self {
+        Self {
+            target_id: v.target_id,
+            renamed_count: v.renamed_count,
+            skipped_count: v.skipped_count,
+            items: v.items.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportModeDto {
+    #[default]
+    Auto,
+    HardlinkOrCopy,
+    Copy,
+    Move,
+}
+
+impl From<ImportModeDto> for ImportMode {
+    fn from(m: ImportModeDto) -> Self {
+        match m {
+            ImportModeDto::Auto => Self::Auto,
+            ImportModeDto::HardlinkOrCopy => Self::HardlinkOrCopy,
+            ImportModeDto::Copy => Self::Copy,
+            ImportModeDto::Move => Self::Move,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ImportFileBody {
+    pub source_path: String,
+    pub version_target_id: VersionTargetId,
+    #[serde(default)]
+    pub episode_ids: Vec<EpisodeId>,
+    #[serde(default)]
+    pub mode: ImportModeDto,
+    #[serde(default = "default_true")]
+    pub replace_existing: bool,
+    pub tracked_download_id: Option<TrackedDownloadId>,
+    pub source_title: Option<String>,
+    pub protocol: Option<DownloadProtocol>,
+    pub indexer_name: Option<String>,
+    pub download_client_name: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportFileResultResponse {
+    pub media_file: MediaFileResponse,
+    pub destination_path: String,
+    pub relative_path: String,
+    pub transfer_outcome: String,
+    pub is_upgrade: bool,
+    pub replaced_files: Vec<String>,
+    pub recycled_paths: Vec<String>,
+    pub extra_files_imported: Vec<String>,
+    pub activity_history_id: ActivityHistoryId,
+}
+
+impl From<ImportFileResult> for ImportFileResultResponse {
+    fn from(v: ImportFileResult) -> Self {
+        let outcome = match v.transfer_outcome {
+            TransferOutcome::Hardlinked => "hardlinked",
+            TransferOutcome::Copied => "copied",
+            TransferOutcome::Moved => "moved",
+            TransferOutcome::AlreadyInPlace => "already_in_place",
+        };
+        Self {
+            media_file: v.media_file.into(),
+            destination_path: v.destination_path.to_string_lossy().to_string(),
+            relative_path: v.relative_path,
+            transfer_outcome: outcome.to_string(),
+            is_upgrade: v.is_upgrade,
+            replaced_files: v.replaced_files,
+            recycled_paths: v
+                .recycled_paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect(),
+            extra_files_imported: v.extra_files_imported,
+            activity_history_id: v.activity_history_id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportExclusionResponse {
+    pub id: ImportExclusionId,
+    pub media_type: MediaType,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<ImportExclusionView> for ImportExclusionResponse {
+    fn from(v: ImportExclusionView) -> Self {
+        Self {
+            id: v.id,
+            media_type: v.media_type,
+            tmdb_id: v.tmdb_id,
+            title: v.title,
+            year: v.year,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AddImportExclusionBody {
+    pub media_type: MediaType,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/media-management/config",
+    tag = "MediaManagement",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Media management and naming config", body = MediaManagementConfig))
+)]
+async fn get_config(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<MediaManagementConfig>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let cfg = state.runtime.importer.get_media_management_config().await?;
+    Ok(Json(cfg))
+}
+
+#[utoipa::path(
+    put,
+    path = "/media-management/config",
+    tag = "MediaManagement",
+    request_body = MediaManagementConfig,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Media management config updated", body = MediaManagementConfig))
+)]
+async fn update_config(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(cfg): Json<MediaManagementConfig>,
+) -> Result<Json<MediaManagementConfig>, ApiError> {
+    principal.require_permission("system.settings")?;
+    state
+        .runtime
+        .importer
+        .update_media_management_config(cfg.clone())
+        .await?;
+    Ok(Json(cfg))
+}
+
+#[utoipa::path(
+    get,
+    path = "/media-management/hygiene",
+    tag = "MediaManagement",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Download hygiene policy", body = HygienePolicy))
+)]
+async fn get_hygiene(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<HygienePolicy>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let pol = state.runtime.importer.get_hygiene_policy().await?;
+    Ok(Json(pol))
+}
+
+#[utoipa::path(
+    put,
+    path = "/media-management/hygiene",
+    tag = "MediaManagement",
+    request_body = HygienePolicy,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Download hygiene policy updated", body = HygienePolicy))
+)]
+async fn update_hygiene(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(pol): Json<HygienePolicy>,
+) -> Result<Json<HygienePolicy>, ApiError> {
+    principal.require_permission("system.settings")?;
+    state
+        .runtime
+        .importer
+        .update_hygiene_policy(pol.clone())
+        .await?;
+    Ok(Json(pol))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media-management/naming/preview",
+    tag = "MediaManagement",
+    request_body = MediaManagementConfig,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Sample rendered movie, series, and anime file paths", body = NamingPreviewSet))
+)]
+async fn naming_preview(
+    AuthUser(principal): AuthUser,
+    Json(cfg): Json<MediaManagementConfig>,
+) -> Result<Json<NamingPreviewSet>, ApiError> {
+    principal.require_permission("system.settings")?;
+    Ok(Json(generate_previews(&cfg)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/media-management/organize/preview/{target_id}",
+    tag = "MediaManagement",
+    params(("target_id" = VersionTargetId, Path, description = "Version target ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Proposed file renames for target", body = [OrganizePreviewItemResponse]))
+)]
+async fn organize_preview(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(target_id): Path<i64>,
+) -> Result<Json<Vec<OrganizePreviewItemResponse>>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let items = state
+        .runtime
+        .importer
+        .preview_organize(VersionTargetId::new(target_id))
+        .await?;
+    Ok(Json(items.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media-management/organize/apply/{target_id}",
+    tag = "MediaManagement",
+    params(("target_id" = VersionTargetId, Path, description = "Version target ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Organize renames applied", body = OrganizeApplyReportResponse))
+)]
+async fn organize_apply(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(target_id): Path<i64>,
+) -> Result<Json<OrganizeApplyReportResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let report = state
+        .runtime
+        .importer
+        .apply_organize(VersionTargetId::new(target_id))
+        .await?;
+    Ok(Json(report.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media-management/import",
+    tag = "MediaManagement",
+    request_body = ImportFileBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "File imported into target", body = ImportFileResultResponse))
+)]
+async fn import_file(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<ImportFileBody>,
+) -> Result<Json<ImportFileResultResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let res = state
+        .runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: PathBuf::from(body.source_path),
+            version_target_id: body.version_target_id,
+            episode_ids: body.episode_ids,
+            mode: body.mode.into(),
+            replace_existing: body.replace_existing,
+            tracked_download_id: body.tracked_download_id,
+            source_title: body.source_title,
+            protocol: body.protocol,
+            indexer_name: body.indexer_name,
+            download_client_name: body.download_client_name,
+        })
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media-management/recycle-bin/cleanup",
+    tag = "MediaManagement",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "Recycle bin cleanup job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn trigger_recycle_bin_cleanup(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_RECYCLE_BIN_CLEANUP.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some("recycle_bin_cleanup".to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/media-management/exclusions",
+    tag = "MediaManagement",
+    params(PageRequest),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Paginated import exclusions", body = Paginated<ImportExclusionResponse>))
+)]
+async fn list_exclusions(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(page): Query<PageRequest>,
+) -> Result<Json<Paginated<ImportExclusionResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let rows = state.runtime.targets.list_import_exclusions(page).await?;
+    Ok(Json(Paginated {
+        items: rows.items.into_iter().map(Into::into).collect(),
+        page: rows.page,
+        page_size: rows.page_size,
+        total: rows.total,
+        has_more: rows.has_more,
+        next_cursor: rows.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media-management/exclusions",
+    tag = "MediaManagement",
+    request_body = AddImportExclusionBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 201, description = "Import exclusion added", body = ImportExclusionResponse))
+)]
+async fn add_exclusion(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<AddImportExclusionBody>,
+) -> Result<(StatusCode, Json<ImportExclusionResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let saved = state
+        .runtime
+        .targets
+        .add_import_exclusion(AddImportExclusionInput {
+            media_type: body.media_type,
+            tmdb_id: body.tmdb_id,
+            title: body.title,
+            year: body.year,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(saved.into())))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/media-management/exclusions/{id}",
+    tag = "MediaManagement",
+    params(("id" = ImportExclusionId, Path, description = "Import exclusion ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "Import exclusion removed"))
+)]
+async fn delete_exclusion(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("library.manage")?;
+    state
+        .runtime
+        .targets
+        .remove_import_exclusion(ImportExclusionId::new(id))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(get_config, update_config))
+        .routes(routes!(get_hygiene, update_hygiene))
+        .routes(routes!(naming_preview))
+        .routes(routes!(organize_preview))
+        .routes(routes!(organize_apply))
+        .routes(routes!(import_file))
+        .routes(routes!(trigger_recycle_bin_cleanup))
+        .routes(routes!(list_exclusions, add_exclusion))
+        .routes(routes!(delete_exclusion))
+}

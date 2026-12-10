@@ -1,0 +1,519 @@
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use marquee_core::{AppRuntime, SecretKey};
+use marquee_db::DbPools;
+use marquee_integrations::HttpClientFactory;
+use marquee_server::{ProxyConfig, build_router};
+
+async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("phase4b.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let runtime = Arc::new(AppRuntime::with_options(
+        db,
+        key.clone(),
+        key.source,
+        HttpClientFactory::new_default(),
+        dir.path().to_path_buf(),
+    ));
+    let app = build_router(runtime.clone(), ProxyConfig::default());
+    (dir, runtime, app)
+}
+
+async fn send(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, String, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req_body = if let Some(b) = body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(serde_json::to_vec(&b).unwrap())
+    } else {
+        Body::empty()
+    };
+
+    let res = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let set_cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let raw = String::from_utf8_lossy(&bytes).to_string();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, set_cookie, raw, json)
+}
+
+#[tokio::test]
+async fn openapi_spec_covers_all_v1_route_groups() {
+    let (_dir, _rt, app) = test_env().await;
+
+    let (status, _, _, spec) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let paths = spec["paths"].as_object().expect("paths object");
+
+    let expected_paths = [
+        "/api/v1/health",
+        "/api/v1/dashboard",
+        "/api/v1/events",
+        "/api/v1/auth/status",
+        "/api/v1/auth/providers",
+        "/api/v1/auth/me/preferences",
+        "/api/v1/auth/oidc/start",
+        "/api/v1/auth/oidc/callback",
+        "/api/v1/auth/plex/start",
+        "/api/v1/auth/plex/poll",
+        "/api/v1/auth/jellyfin/login",
+        "/api/v1/auth/forward",
+        "/api/v1/iam/users",
+        "/api/v1/iam/roles",
+        "/api/v1/security/api-keys",
+        "/api/v1/security/sessions",
+        "/api/v1/security/audit-logs",
+        "/api/v1/libraries",
+        "/api/v1/libraries/browse",
+        "/api/v1/libraries/virtual",
+        "/api/v1/media",
+        "/api/v1/media/movies",
+        "/api/v1/media/series",
+        "/api/v1/targets",
+        "/api/v1/targets/bulk-edit",
+        "/api/v1/episodes/monitoring",
+        "/api/v1/files/{id}",
+        "/api/v1/collections",
+        "/api/v1/wanted/missing",
+        "/api/v1/wanted/cutoff",
+        "/api/v1/calendar",
+        "/api/v1/calendar/feed.ics",
+        "/api/v1/discover/shelves",
+        "/api/v1/tags",
+        "/api/v1/quality/definitions",
+        "/api/v1/quality/profiles",
+        "/api/v1/quality/formats",
+        "/api/v1/quality/release-profiles",
+        "/api/v1/quality/delay-profiles",
+        "/api/v1/quality/sync-sources",
+        "/api/v1/quality/evaluate",
+        "/api/v1/indexers",
+        "/api/v1/indexers/search",
+        "/api/v1/indexers/rss-sync",
+        "/api/v1/downloads/clients",
+        "/api/v1/downloads/mappings",
+        "/api/v1/downloads/queue",
+        "/api/v1/downloads/grab",
+        "/api/v1/downloads/delayed",
+        "/api/v1/downloads/history",
+        "/api/v1/downloads/blocklist",
+        "/api/v1/media-management/config",
+        "/api/v1/media-management/hygiene",
+        "/api/v1/media-management/naming/preview",
+        "/api/v1/media-management/exclusions",
+        "/api/v1/media-servers",
+        "/api/v1/notifications",
+        "/api/v1/settings/general",
+        "/api/v1/settings/auth",
+        "/api/v1/settings/automation",
+        "/api/v1/settings/metadata",
+        "/api/v1/jobs",
+        "/api/v1/schedules",
+        "/api/v1/system/status",
+        "/api/v1/system/health",
+        "/api/v1/system/diskspace",
+        "/api/v1/system/diagnostics",
+        "/api/v1/system/fs/browse",
+        "/api/v1/system/backups",
+        "/api/v1/logs/files",
+        "/api/v1/logs/tail",
+    ];
+
+    for p in expected_paths {
+        assert!(
+            paths.contains_key(p),
+            "OpenAPI spec is missing expected path '{p}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_v1_rbac_csrf_secret_redaction_and_core_workflows() {
+    let (dir, _rt, app) = test_env().await;
+
+    // 1. Setup Admin
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 2. CSRF guard rejects cookie-authenticated mutation without X-Requested-With
+    let (status, _, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        &[("Cookie", admin_cookie.as_str())],
+        Some(json!({
+            "instance_name": "ShouldFail",
+            "public_url": "",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "info",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Untrusted proxy must be rejected on /auth/forward
+    let (status, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/forward",
+        &[
+            ("X-Requested-With", "Marquee"),
+            ("Remote-User", "spoofed_admin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. Create a Viewer user via IAM and verify RBAC enforcement
+    let (status, _, _, roles_json) =
+        send(&app, Method::GET, "/api/v1/iam/roles", &admin_hdrs, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let viewer_role_id = roles_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Viewer")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "viewer",
+            "password": "ViewerPassword123!",
+            "role_ids": [viewer_role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, viewer_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "viewer",
+            "password": "ViewerPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let viewer_cookie = viewer_cookie.expect("viewer session cookie");
+    let viewer_hdrs = [
+        ("Cookie", viewer_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Viewer CAN read dashboard, calendar, browse, system status
+    for allowed in [
+        "/api/v1/dashboard",
+        "/api/v1/calendar",
+        "/api/v1/libraries/browse",
+        "/api/v1/system/status",
+    ] {
+        let (st, _, _, _) = send(&app, Method::GET, allowed, &viewer_hdrs, None).await;
+        assert_eq!(st, StatusCode::OK, "Viewer should be allowed GET {allowed}");
+    }
+
+    // Viewer CANNOT read/modify settings, IAM, audit logs, indexers
+    for denied in [
+        "/api/v1/settings/general",
+        "/api/v1/iam/users",
+        "/api/v1/security/audit-logs",
+        "/api/v1/indexers",
+    ] {
+        let (st, _, _, _) = send(&app, Method::GET, denied, &viewer_hdrs, None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Viewer should be forbidden GET {denied}"
+        );
+    }
+
+    // 5. Secret redaction across settings, media-servers, notifications, indexers, download clients
+    let (status, _, raw_meta, meta_json) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/metadata",
+        &admin_hdrs,
+        Some(json!({
+            "language": "en-US",
+            "region": "US",
+            "include_adult": false,
+            "prefer_english_titles": true,
+            "default_episode_ordering": "tmdb_aired",
+            "anime_mapping_sync_enabled": true,
+            "tmdb_api_key": "SUPER_SECRET_TMDB_KEY_999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(meta_json["has_tmdb_api_key"], true);
+    assert!(!raw_meta.contains("SUPER_SECRET_TMDB_KEY_999"));
+
+    let (status, _, raw_ms, ms_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-servers",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Home Plex",
+            "server_type": "plex",
+            "base_url": "http://192.168.1.50:32400",
+            "api_token": "SUPER_SECRET_PLEX_TOKEN_999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(ms_json["has_api_token"], true);
+    assert!(!raw_ms.contains("SUPER_SECRET_PLEX_TOKEN_999"));
+
+    let (status, _, raw_notif, notif_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Ops Hook",
+            "channel_type": "webhook",
+            "config": { "url": "https://hooks.example.com/marquee" },
+            "secrets": { "signing_secret": "SUPER_SECRET_HMAC_999" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(notif_json["has_signing_secret"], true);
+    assert!(!raw_notif.contains("SUPER_SECRET_HMAC_999"));
+
+    let (status, _, raw_idx, idx_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/indexers",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Local Torznab",
+            "protocol": "torznab",
+            "base_url": "http://192.168.1.51:9696",
+            "api_key": "SUPER_SECRET_INDEXER_KEY_999",
+            "categories": [2000]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(idx_json["has_api_key"], true);
+    assert!(!raw_idx.contains("SUPER_SECRET_INDEXER_KEY_999"));
+
+    let (status, _, raw_dc, dc_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/clients",
+        &admin_hdrs,
+        Some(json!({
+            "name": "qBittorrent",
+            "client_type": "qbittorrent",
+            "base_url": "http://192.168.1.52:8080",
+            "username": "admin",
+            "secret": "SUPER_SECRET_QBIT_PASS_999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(dc_json["has_secret"], true);
+    assert!(!raw_dc.contains("SUPER_SECRET_QBIT_PASS_999"));
+
+    // 6. Catalog, Quality, Library, Target, Virtual Library, Calendar .ics, and 202 Backup Job
+    let movies_dir = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+
+    let (status, _, _, lib_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Movies",
+            "media_type": "movie",
+            "root_folders": [movies_dir.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lib_id = lib_json["id"].as_str().unwrap().to_string();
+    let rf_id = lib_json["root_folders"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, _, movie_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/movies",
+        &admin_hdrs,
+        Some(json!({
+            "title": "Dune",
+            "year": 2021,
+            "external_ids": [{ "provider": "tmdb_movie", "external_id": "438631" }],
+            "genres": ["Sci-Fi"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_str().unwrap().to_string();
+
+    let (status, _, _, target_json) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{movie_id}/targets"),
+        &admin_hdrs,
+        Some(json!({
+            "library_id": lib_id,
+            "root_folder_id": rf_id,
+            "folder_path": "Dune (2021)"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(target_json["summary"]["media_item_id"], movie_id);
+
+    let (status, _, _, browse_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/libraries/browse?include_facets=true&include_scrubber=true",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(browse_json["total"], 1);
+    assert!(browse_json["facets"].is_object());
+    assert!(browse_json["scrubber"].is_array());
+
+    let (status, _, ics_raw, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/calendar/feed.ics",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ics_raw.contains("BEGIN:VCALENDAR"));
+
+    // Naming preview & async 202 backup job envelope
+    let (status, _, _, cfg_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-management/config",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _, preview_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/naming/preview",
+        &admin_hdrs,
+        Some(cfg_json),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview_json["movie_file"].as_str().is_some());
+
+    let (status, _, _, job_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/system/backups",
+        &admin_hdrs,
+        Some(json!({ "label": "ci-check" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(job_json["kind"], "config_backup");
+    assert_eq!(job_json["state"], "queued");
+
+    // Sessions & Audit logs
+    let (status, _, _, sessions_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/security/sessions",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!sessions_json.as_array().unwrap().is_empty());
+
+    let (status, _, _, audit_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/security/audit-logs",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(audit_json["total"].as_u64().unwrap() >= 2);
+}

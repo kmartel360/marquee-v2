@@ -1,0 +1,496 @@
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{
+    BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest, FsBrowseResult,
+    FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView, LogTailView,
+    SystemDiagnosticsView, SystemStatusView,
+};
+use marquee_domain::QueueClass;
+
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{AuthUser, ServerState};
+use crate::routes::jobs::AsyncJobAcceptedResponse;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SystemStatusResponse {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub database_backend: String,
+    pub started_at: DateTime<Utc>,
+    pub uptime_seconds: i64,
+    pub ffprobe_available: bool,
+    pub secret_key_source: String,
+}
+
+impl From<SystemStatusView> for SystemStatusResponse {
+    fn from(v: SystemStatusView) -> Self {
+        Self {
+            version: v.version,
+            os: v.os,
+            arch: v.arch,
+            database_backend: v.database_backend,
+            started_at: v.started_at,
+            uptime_seconds: v.uptime_seconds,
+            ffprobe_available: v.ffprobe_available,
+            secret_key_source: v.secret_key_source,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthSeverityDto {
+    Ok,
+    Warning,
+    Error,
+}
+
+impl From<HealthSeverity> for HealthSeverityDto {
+    fn from(s: HealthSeverity) -> Self {
+        match s {
+            HealthSeverity::Ok => Self::Ok,
+            HealthSeverity::Warning => Self::Warning,
+            HealthSeverity::Error => Self::Error,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HealthCheckResponse {
+    pub source: String,
+    pub severity: HealthSeverityDto,
+    pub message: String,
+}
+
+impl From<HealthCheckItem> for HealthCheckResponse {
+    fn from(v: HealthCheckItem) -> Self {
+        Self {
+            source: v.source,
+            severity: v.severity.into(),
+            message: v.message,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiskSpaceResponse {
+    pub path: String,
+    pub label: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+}
+
+impl From<DiskSpaceView> for DiskSpaceResponse {
+    fn from(v: DiskSpaceView) -> Self {
+        Self {
+            path: v.path,
+            label: v.label,
+            total_bytes: v.total_bytes,
+            free_bytes: v.free_bytes,
+            used_bytes: v.used_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SystemDiagnosticsResponse {
+    pub database_backend: String,
+    pub libraries: u64,
+    pub media_items: u64,
+    pub version_targets: u64,
+    pub media_files: u64,
+    pub download_clients: u64,
+    pub indexers: u64,
+    pub tracked_downloads: u64,
+    pub active_sessions: u64,
+    pub jobs_queued: u64,
+    pub jobs_running: u64,
+    pub jobs_failed: u64,
+    pub outbox_pending: u64,
+    pub outbox_dead: u64,
+}
+
+impl From<SystemDiagnosticsView> for SystemDiagnosticsResponse {
+    fn from(v: SystemDiagnosticsView) -> Self {
+        Self {
+            database_backend: v.database_backend,
+            libraries: v.libraries,
+            media_items: v.media_items,
+            version_targets: v.version_targets,
+            media_files: v.media_files,
+            download_clients: v.download_clients,
+            indexers: v.indexers,
+            tracked_downloads: v.tracked_downloads,
+            active_sessions: v.active_sessions,
+            jobs_queued: v.jobs_queued,
+            jobs_running: v.jobs_running,
+            jobs_failed: v.jobs_failed,
+            outbox_pending: v.outbox_pending,
+            outbox_dead: v.outbox_dead,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct FsBrowseQuery {
+    pub path: Option<String>,
+    #[serde(default)]
+    pub include_files: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FsEntryResponse {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+impl From<FsEntryView> for FsEntryResponse {
+    fn from(v: FsEntryView) -> Self {
+        Self {
+            name: v.name,
+            path: v.path,
+            is_dir: v.is_dir,
+            size_bytes: v.size_bytes,
+            modified_at: v.modified_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FsBrowseResponse {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<FsEntryResponse>,
+}
+
+impl From<FsBrowseResult> for FsBrowseResponse {
+    fn from(v: FsBrowseResult) -> Self {
+        Self {
+            path: v.path,
+            parent: v.parent,
+            entries: v.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BackupEntryResponse {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<BackupEntryView> for BackupEntryResponse {
+    fn from(v: BackupEntryView) -> Self {
+        Self {
+            filename: v.filename,
+            size_bytes: v.size_bytes,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct CreateBackupBody {
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BackupRestoreResponse {
+    pub filename: String,
+    pub settings_restored: usize,
+}
+
+impl From<BackupRestoreSummary> for BackupRestoreResponse {
+    fn from(v: BackupRestoreSummary) -> Self {
+        Self {
+            filename: v.filename,
+            settings_restored: v.settings_restored,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LogFileResponse {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_at: DateTime<Utc>,
+}
+
+impl From<LogFileView> for LogFileResponse {
+    fn from(v: LogFileView) -> Self {
+        Self {
+            filename: v.filename,
+            size_bytes: v.size_bytes,
+            modified_at: v.modified_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct LogTailQuery {
+    pub filename: Option<String>,
+    pub lines: Option<usize>,
+    pub level: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LogTailResponse {
+    pub filename: Option<String>,
+    pub lines: Vec<String>,
+    pub total_matched: usize,
+}
+
+impl From<LogTailView> for LogTailResponse {
+    fn from(v: LogTailView) -> Self {
+        Self {
+            filename: v.filename,
+            lines: v.lines,
+            total_matched: v.total_matched,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/status",
+    tag = "System",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "System runtime status", body = SystemStatusResponse))
+)]
+async fn system_status(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<SystemStatusResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let st = state.runtime.system.status().await;
+    Ok(Json(st.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/health",
+    tag = "System",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "System health check items", body = [HealthCheckResponse]))
+)]
+async fn system_health(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<HealthCheckResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let checks = state.runtime.system.health().await?;
+    Ok(Json(checks.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/diskspace",
+    tag = "System",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Disk space for configured root folders and data dir", body = [DiskSpaceResponse]))
+)]
+async fn system_diskspace(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<DiskSpaceResponse>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let disks = state.runtime.system.diskspace().await?;
+    Ok(Json(disks.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/diagnostics",
+    tag = "System",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "System entity counts and runtime diagnostics", body = SystemDiagnosticsResponse))
+)]
+async fn system_diagnostics(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<SystemDiagnosticsResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let diag = state.runtime.system.diagnostics().await?;
+    Ok(Json(diag.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/fs/browse",
+    tag = "System",
+    params(FsBrowseQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Filesystem directory browser", body = FsBrowseResponse))
+)]
+async fn browse_fs(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<FsBrowseQuery>,
+) -> Result<Json<FsBrowseResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .system
+        .browse_fs(q.path.as_deref(), q.include_files)
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/backups",
+    tag = "System",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "List configuration backup snapshots", body = [BackupEntryResponse]))
+)]
+async fn list_backups(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<BackupEntryResponse>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let rows = state.runtime.system.list_backups().await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/system/backups",
+    tag = "System",
+    request_body = Option<CreateBackupBody>,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "Configuration backup job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn trigger_backup(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    body: Option<Json<CreateBackupBody>>,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let label = body.and_then(|Json(b)| b.label);
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_CONFIG_BACKUP.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some("config_backup".to_string()),
+            priority: 5,
+            payload: json!({ "label": label }),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/system/backups/{filename}/restore",
+    tag = "System",
+    params(("filename" = String, Path, description = "Backup snapshot filename")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Backup restored", body = BackupRestoreResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn restore_backup(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(filename): Path<String>,
+) -> Result<Json<BackupRestoreResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state.runtime.system.restore_backup(&filename).await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/system/backups/{filename}",
+    tag = "System",
+    params(("filename" = String, Path, description = "Backup snapshot filename")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "Backup deleted"))
+)]
+async fn delete_backup(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(filename): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("system.settings")?;
+    state.runtime.system.delete_backup(&filename).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/logs/files",
+    tag = "Logs",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "List application log files", body = [LogFileResponse]))
+)]
+async fn list_log_files(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<LogFileResponse>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let files = state.runtime.system.list_log_files().await?;
+    Ok(Json(files.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/logs/tail",
+    tag = "Logs",
+    params(LogTailQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Tail secret-redacted log lines", body = LogTailResponse))
+)]
+async fn tail_logs(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<LogTailQuery>,
+) -> Result<Json<LogTailResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .system
+        .tail_logs(
+            q.filename.as_deref(),
+            q.lines.unwrap_or(200),
+            q.level.as_deref(),
+        )
+        .await?;
+    Ok(Json(res.into()))
+}
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(system_status))
+        .routes(routes!(system_health))
+        .routes(routes!(system_diskspace))
+        .routes(routes!(system_diagnostics))
+        .routes(routes!(browse_fs))
+        .routes(routes!(list_backups, trigger_backup))
+        .routes(routes!(restore_backup))
+        .routes(routes!(delete_backup))
+        .routes(routes!(list_log_files))
+        .routes(routes!(tail_logs))
+}

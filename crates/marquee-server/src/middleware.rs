@@ -165,12 +165,25 @@ pub async fn csrf_guard_middleware(
     }
 
     let path = req.uri().path();
-    let is_cookie_only_auth_endpoint = path == "/auth/logout"
-        || path == "/api/v1/auth/logout"
-        || path == "/auth/login"
-        || path == "/api/v1/auth/login"
-        || path == "/auth/setup"
-        || path == "/api/v1/auth/setup";
+    let is_cookie_only_auth_endpoint = matches!(
+        path,
+        "/auth/logout"
+            | "/api/v1/auth/logout"
+            | "/auth/login"
+            | "/api/v1/auth/login"
+            | "/auth/setup"
+            | "/api/v1/auth/setup"
+            | "/auth/jellyfin/login"
+            | "/api/v1/auth/jellyfin/login"
+            | "/auth/plex/start"
+            | "/api/v1/auth/plex/start"
+            | "/auth/plex/poll"
+            | "/api/v1/auth/plex/poll"
+            | "/auth/oidc/start"
+            | "/api/v1/auth/oidc/start"
+            | "/auth/forward"
+            | "/api/v1/auth/forward"
+    );
 
     if !is_cookie_only_auth_endpoint {
         let has_non_empty_api_key = req

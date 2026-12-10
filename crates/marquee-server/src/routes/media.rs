@@ -1,0 +1,1616 @@
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{
+    AnimeMappingQuery, AnimeMappingView, BulkUpdateTargetsInput, CollectionDetail,
+    CollectionPartView, CollectionSummary, CreateVersionTargetInput, EnqueueJobRequest,
+    EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, JOB_LIBRARY_RESCAN,
+    MediaAliasView, MediaCatalogFilter, MediaFileView, MediaItemDetail, MediaItemSummary,
+    MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView, TargetEpisodeView,
+    TargetListFilter, UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput,
+    UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
+    UpsertSeasonInput, UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
+};
+use marquee_db::{PageRequest, Paginated};
+use marquee_domain::{
+    AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,
+    LibraryId, MediaFileId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset,
+    QualityProfileId, QueueClass, RootFolderId, SeasonId, SeriesType, SourceKind, TagId,
+    VersionTargetId,
+};
+
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{AuthUser, ServerState};
+use crate::routes::jobs::AsyncJobAcceptedResponse;
+
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ExternalIdDto {
+    pub provider: ExternalIdProvider,
+    pub external_id: String,
+}
+
+impl From<ExternalIdView> for ExternalIdDto {
+    fn from(v: ExternalIdView) -> Self {
+        Self {
+            provider: v.provider,
+            external_id: v.external_id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct MediaAliasDto {
+    pub alias: String,
+    pub language: Option<String>,
+    pub source: String,
+}
+
+impl From<MediaAliasView> for MediaAliasDto {
+    fn from(v: MediaAliasView) -> Self {
+        Self {
+            alias: v.alias,
+            language: v.language,
+            source: v.source,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GenreResponse {
+    pub id: GenreId,
+    pub name: String,
+}
+
+impl From<GenreView> for GenreResponse {
+    fn from(v: GenreView) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MovieDetailsResponse {
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+}
+
+impl From<MovieDetailsView> for MovieDetailsResponse {
+    fn from(v: MovieDetailsView) -> Self {
+        Self {
+            in_cinemas_date: v.in_cinemas_date,
+            digital_release_date: v.digital_release_date,
+            physical_release_date: v.physical_release_date,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SeriesDetailsResponse {
+    pub series_type: SeriesType,
+    pub broadcast_type: Option<String>,
+    pub network_name: Option<String>,
+    pub episode_ordering: EpisodeOrdering,
+    pub tmdb_episode_group_id: Option<String>,
+}
+
+impl From<SeriesDetailsView> for SeriesDetailsResponse {
+    fn from(v: SeriesDetailsView) -> Self {
+        Self {
+            series_type: v.series_type,
+            broadcast_type: v.broadcast_type,
+            network_name: v.network_name,
+            episode_ordering: v.episode_ordering,
+            tmdb_episode_group_id: v.tmdb_episode_group_id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EpisodeResponse {
+    pub id: EpisodeId,
+    pub season_id: SeasonId,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    pub scene_season_number: Option<i32>,
+    pub scene_episode_number: Option<i32>,
+    pub scene_absolute_number: Option<i32>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+}
+
+impl From<EpisodeView> for EpisodeResponse {
+    fn from(v: EpisodeView) -> Self {
+        Self {
+            id: v.id,
+            season_id: v.season_id,
+            season_number: v.season_number,
+            episode_number: v.episode_number,
+            absolute_number: v.absolute_number,
+            scene_season_number: v.scene_season_number,
+            scene_episode_number: v.scene_episode_number,
+            scene_absolute_number: v.scene_absolute_number,
+            title: v.title,
+            overview: v.overview,
+            air_date: v.air_date,
+            air_timestamp: v.air_timestamp,
+            runtime_mins: v.runtime_mins,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SeasonWithEpisodesResponse {
+    pub id: SeasonId,
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+    pub episodes: Vec<EpisodeResponse>,
+}
+
+impl From<SeasonWithEpisodesView> for SeasonWithEpisodesResponse {
+    fn from(v: SeasonWithEpisodesView) -> Self {
+        Self {
+            id: v.id,
+            season_number: v.season_number,
+            name: v.name,
+            overview: v.overview,
+            poster_url: v.poster_url,
+            air_date: v.air_date,
+            episodes: v.episodes.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MediaItemSummaryResponse {
+    pub id: MediaItemId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub sort_title: String,
+    pub year: Option<i32>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub collection_id: Option<CollectionId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<MediaItemSummary> for MediaItemSummaryResponse {
+    fn from(v: MediaItemSummary) -> Self {
+        Self {
+            id: v.id,
+            media_type: v.media_type,
+            title: v.title,
+            sort_title: v.sort_title,
+            year: v.year,
+            status: v.status,
+            poster_url: v.poster_url,
+            backdrop_url: v.backdrop_url,
+            collection_id: v.collection_id,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MediaItemDetailResponse {
+    pub id: MediaItemId,
+    pub media_type: MediaType,
+    pub title: String,
+    pub sort_title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    pub collection_id: Option<CollectionId>,
+    pub last_metadata_sync_at: Option<DateTime<Utc>>,
+    pub movie_details: Option<MovieDetailsResponse>,
+    pub series_details: Option<SeriesDetailsResponse>,
+    pub external_ids: Vec<ExternalIdDto>,
+    pub aliases: Vec<MediaAliasDto>,
+    pub genres: Vec<GenreResponse>,
+    pub seasons: Vec<SeasonWithEpisodesResponse>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<MediaItemDetail> for MediaItemDetailResponse {
+    fn from(v: MediaItemDetail) -> Self {
+        Self {
+            id: v.id,
+            media_type: v.media_type,
+            title: v.title,
+            sort_title: v.sort_title,
+            year: v.year,
+            overview: v.overview,
+            status: v.status,
+            poster_url: v.poster_url,
+            backdrop_url: v.backdrop_url,
+            runtime_mins: v.runtime_mins,
+            content_rating: v.content_rating,
+            original_language: v.original_language,
+            collection_id: v.collection_id,
+            last_metadata_sync_at: v.last_metadata_sync_at,
+            movie_details: v.movie_details.map(Into::into),
+            series_details: v.series_details.map(Into::into),
+            external_ids: v.external_ids.into_iter().map(Into::into).collect(),
+            aliases: v.aliases.into_iter().map(Into::into).collect(),
+            genres: v.genres.into_iter().map(Into::into).collect(),
+            seasons: v.seasons.into_iter().map(Into::into).collect(),
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertMovieBody {
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    pub collection_id: Option<CollectionId>,
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+    #[serde(default)]
+    pub external_ids: Vec<ExternalIdDto>,
+    #[serde(default)]
+    pub aliases: Vec<MediaAliasDto>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default = "default_true")]
+    pub synced_now: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertSeriesBody {
+    pub media_type: MediaType,
+    pub title: String,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub content_rating: Option<String>,
+    pub original_language: Option<String>,
+    #[serde(default = "default_series_type")]
+    pub series_type: SeriesType,
+    pub broadcast_type: Option<String>,
+    pub network_name: Option<String>,
+    #[serde(default = "default_episode_ordering")]
+    pub episode_ordering: EpisodeOrdering,
+    pub tmdb_episode_group_id: Option<String>,
+    #[serde(default)]
+    pub external_ids: Vec<ExternalIdDto>,
+    #[serde(default)]
+    pub aliases: Vec<MediaAliasDto>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default = "default_true")]
+    pub synced_now: bool,
+}
+
+fn default_series_type() -> SeriesType {
+    SeriesType::Standard
+}
+
+fn default_episode_ordering() -> EpisodeOrdering {
+    EpisodeOrdering::TmdbAired
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertEpisodeBody {
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    pub scene_season_number: Option<i32>,
+    pub scene_episode_number: Option<i32>,
+    pub scene_absolute_number: Option<i32>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertSeasonBody {
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+    #[serde(default)]
+    pub episodes: Vec<UpsertEpisodeBody>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SyncEpisodesBody {
+    pub seasons: Vec<UpsertSeasonBody>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EpisodeSyncResponse {
+    pub media_item_id: MediaItemId,
+    pub seasons_upserted: usize,
+    pub episodes_upserted: usize,
+    pub target_episodes_added: usize,
+    pub targets_recomputed: usize,
+}
+
+impl From<EpisodeSyncSummary> for EpisodeSyncResponse {
+    fn from(s: EpisodeSyncSummary) -> Self {
+        Self {
+            media_item_id: s.media_item_id,
+            seasons_upserted: s.seasons_upserted,
+            episodes_upserted: s.episodes_upserted,
+            target_episodes_added: s.target_episodes_added,
+            targets_recomputed: s.targets_recomputed,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VersionTargetSummaryResponse {
+    pub id: VersionTargetId,
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub root_folder_id: RootFolderId,
+    pub label: String,
+    pub folder_path: String,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub monitored: bool,
+    pub monitor_preset: MonitorPreset,
+    pub edition: Option<String>,
+    pub minimum_availability: MinimumAvailability,
+    pub use_season_folders: bool,
+    pub source_kind: SourceKind,
+    pub file_count: i32,
+    pub total_size_bytes: i64,
+    pub monitored_episode_count: i32,
+    pub available_episode_count: i32,
+    pub missing_monitored_count: i32,
+    pub best_resolution: Option<String>,
+    pub best_hdr: Option<String>,
+    pub cutoff_met: bool,
+    pub tag_ids: Vec<TagId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<VersionTargetSummary> for VersionTargetSummaryResponse {
+    fn from(v: VersionTargetSummary) -> Self {
+        Self {
+            id: v.id,
+            media_item_id: v.media_item_id,
+            library_id: v.library_id,
+            root_folder_id: v.root_folder_id,
+            label: v.label,
+            folder_path: v.folder_path,
+            quality_profile_id: v.quality_profile_id,
+            monitored: v.monitored,
+            monitor_preset: v.monitor_preset,
+            edition: v.edition,
+            minimum_availability: v.minimum_availability,
+            use_season_folders: v.use_season_folders,
+            source_kind: v.source_kind,
+            file_count: v.file_count,
+            total_size_bytes: v.total_size_bytes,
+            monitored_episode_count: v.monitored_episode_count,
+            available_episode_count: v.available_episode_count,
+            missing_monitored_count: v.missing_monitored_count,
+            best_resolution: v.best_resolution,
+            best_hdr: v.best_hdr,
+            cutoff_met: v.cutoff_met,
+            tag_ids: v.tag_ids,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TargetEpisodeResponse {
+    pub episode_id: EpisodeId,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub monitored: bool,
+    pub has_file: bool,
+    pub cutoff_met: bool,
+}
+
+impl From<TargetEpisodeView> for TargetEpisodeResponse {
+    fn from(v: TargetEpisodeView) -> Self {
+        Self {
+            episode_id: v.episode_id,
+            season_number: v.season_number,
+            episode_number: v.episode_number,
+            monitored: v.monitored,
+            has_file: v.has_file,
+            cutoff_met: v.cutoff_met,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MediaFileResponse {
+    pub id: MediaFileId,
+    pub version_target_id: VersionTargetId,
+    pub relative_path: String,
+    pub size_bytes: i64,
+    pub part_number: Option<i32>,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<String>,
+    pub audio_languages: Option<String>,
+    pub subtitle_languages: Option<String>,
+    pub release_group: Option<String>,
+    pub quality_source: Option<String>,
+    pub quality_tier: Option<String>,
+    pub custom_format_score: Option<i32>,
+    pub edition: Option<String>,
+    pub original_filename: Option<String>,
+    pub media_info_json: Option<String>,
+    pub episode_ids: Vec<EpisodeId>,
+    pub discovered_at: DateTime<Utc>,
+}
+
+impl From<MediaFileView> for MediaFileResponse {
+    fn from(v: MediaFileView) -> Self {
+        Self {
+            id: v.id,
+            version_target_id: v.version_target_id,
+            relative_path: v.relative_path,
+            size_bytes: v.size_bytes,
+            part_number: v.part_number,
+            resolution: v.resolution,
+            video_codec: v.video_codec,
+            hdr_format: v.hdr_format,
+            audio_codec: v.audio_codec,
+            audio_channels: v.audio_channels,
+            audio_languages: v.audio_languages,
+            subtitle_languages: v.subtitle_languages,
+            release_group: v.release_group,
+            quality_source: v.quality_source,
+            quality_tier: v.quality_tier,
+            custom_format_score: v.custom_format_score,
+            edition: v.edition,
+            original_filename: v.original_filename,
+            media_info_json: v.media_info_json,
+            episode_ids: v.episode_ids,
+            discovered_at: v.discovered_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VersionTargetDetailResponse {
+    pub summary: VersionTargetSummaryResponse,
+    pub files: Vec<MediaFileResponse>,
+    pub episodes: Vec<TargetEpisodeResponse>,
+}
+
+impl From<VersionTargetDetail> for VersionTargetDetailResponse {
+    fn from(v: VersionTargetDetail) -> Self {
+        Self {
+            summary: v.summary.into(),
+            files: v.files.into_iter().map(Into::into).collect(),
+            episodes: v.episodes.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateTargetBody {
+    pub library_id: LibraryId,
+    pub root_folder_id: RootFolderId,
+    #[serde(default = "default_target_label")]
+    pub label: String,
+    pub folder_path: String,
+    pub quality_profile_id: Option<QualityProfileId>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default = "default_monitor_preset")]
+    pub monitor_preset: MonitorPreset,
+    pub edition: Option<String>,
+    #[serde(default = "default_min_avail")]
+    pub minimum_availability: MinimumAvailability,
+    #[serde(default = "default_true")]
+    pub use_season_folders: bool,
+    #[serde(default = "default_source_kind")]
+    pub source_kind: SourceKind,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+    #[serde(default)]
+    pub inherit_library_defaults: bool,
+}
+
+fn default_target_label() -> String {
+    "Default".to_string()
+}
+fn default_monitor_preset() -> MonitorPreset {
+    MonitorPreset::All
+}
+fn default_min_avail() -> MinimumAvailability {
+    MinimumAvailability::Released
+}
+fn default_source_kind() -> SourceKind {
+    SourceKind::Manual
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateTargetBody {
+    pub label: Option<String>,
+    pub folder_path: Option<String>,
+    pub root_folder_id: Option<RootFolderId>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<QualityProfileId>)]
+    pub quality_profile_id: Option<Option<QualityProfileId>>,
+    pub monitored: Option<bool>,
+    pub monitor_preset: Option<MonitorPreset>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub edition: Option<Option<String>>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    pub use_season_folders: Option<bool>,
+    pub tag_ids: Option<Vec<TagId>>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApplyMonitorPresetBody {
+    pub preset: MonitorPreset,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetSeasonMonitoringBody {
+    pub monitored: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetEpisodesMonitoringBody {
+    pub version_target_id: VersionTargetId,
+    pub episode_ids: Vec<EpisodeId>,
+    pub monitored: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BulkEditTargetsBody {
+    pub target_ids: Vec<VersionTargetId>,
+    pub monitored: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<QualityProfileId>)]
+    pub quality_profile_id: Option<Option<QualityProfileId>>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    #[serde(default)]
+    pub add_tag_ids: Vec<TagId>,
+    #[serde(default)]
+    pub remove_tag_ids: Vec<TagId>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListMediaQuery {
+    pub media_type: Option<MediaType>,
+    pub search: Option<String>,
+    pub year: Option<i32>,
+    pub genre: Option<String>,
+    pub collection_id: Option<i64>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListTargetsQuery {
+    pub library_id: Option<i64>,
+    pub media_item_id: Option<i64>,
+    pub monitored: Option<bool>,
+    #[serde(default)]
+    pub wanted_missing: bool,
+    #[serde(default)]
+    pub wanted_cutoff: bool,
+    pub tag_id: Option<i64>,
+    pub quality_profile_id: Option<i64>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct AnimeMappingQueryParams {
+    pub anilist_id: Option<i32>,
+    pub anidb_id: Option<i32>,
+    pub mal_id: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AnimeMappingResponse {
+    pub id: AnimeMappingId,
+    pub anilist_id: Option<i32>,
+    pub anidb_id: Option<i32>,
+    pub mal_id: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub media_type: String,
+    pub season_tmdb: Option<i32>,
+    pub season_tvdb: Option<i32>,
+    pub source: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<AnimeMappingView> for AnimeMappingResponse {
+    fn from(v: AnimeMappingView) -> Self {
+        Self {
+            id: v.id,
+            anilist_id: v.anilist_id,
+            anidb_id: v.anidb_id,
+            mal_id: v.mal_id,
+            tmdb_id: v.tmdb_id,
+            tvdb_id: v.tvdb_id,
+            imdb_id: v.imdb_id,
+            media_type: v.media_type,
+            season_tmdb: v.season_tmdb,
+            season_tvdb: v.season_tvdb,
+            source: v.source,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollectionPartResponse {
+    pub tmdb_movie_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub release_date: Option<String>,
+    pub media_item_id: Option<MediaItemId>,
+}
+
+impl From<CollectionPartView> for CollectionPartResponse {
+    fn from(v: CollectionPartView) -> Self {
+        Self {
+            tmdb_movie_id: v.tmdb_movie_id,
+            title: v.title,
+            year: v.year,
+            poster_url: v.poster_url,
+            release_date: v.release_date,
+            media_item_id: v.media_item_id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollectionSummaryResponse {
+    pub id: CollectionId,
+    pub tmdb_id: i32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub monitored: bool,
+    pub library_id: Option<LibraryId>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub minimum_availability: MinimumAvailability,
+    pub search_on_add: bool,
+    pub part_count: usize,
+    pub available_count: usize,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<CollectionSummary> for CollectionSummaryResponse {
+    fn from(v: CollectionSummary) -> Self {
+        Self {
+            id: v.id,
+            tmdb_id: v.tmdb_id,
+            title: v.title,
+            overview: v.overview,
+            poster_url: v.poster_url,
+            backdrop_url: v.backdrop_url,
+            monitored: v.monitored,
+            library_id: v.library_id,
+            root_folder_id: v.root_folder_id,
+            quality_profile_id: v.quality_profile_id,
+            minimum_availability: v.minimum_availability,
+            search_on_add: v.search_on_add,
+            part_count: v.part_count,
+            available_count: v.available_count,
+            last_synced_at: v.last_synced_at,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollectionDetailResponse {
+    pub summary: CollectionSummaryResponse,
+    pub parts: Vec<CollectionPartResponse>,
+}
+
+impl From<CollectionDetail> for CollectionDetailResponse {
+    fn from(v: CollectionDetail) -> Self {
+        Self {
+            summary: v.summary.into(),
+            parts: v.parts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertCollectionPartBody {
+    pub tmdb_movie_id: i32,
+    pub title: String,
+    pub year: Option<i32>,
+    pub poster_url: Option<String>,
+    pub release_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertCollectionBody {
+    pub tmdb_id: i32,
+    pub title: String,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub parts: Vec<UpsertCollectionPartBody>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateCollectionBody {
+    pub monitored: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<LibraryId>)]
+    pub library_id: Option<Option<LibraryId>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<RootFolderId>)]
+    pub root_folder_id: Option<Option<RootFolderId>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<QualityProfileId>)]
+    pub quality_profile_id: Option<Option<QualityProfileId>>,
+    pub minimum_availability: Option<MinimumAvailability>,
+    pub search_on_add: Option<bool>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/media",
+    tag = "Media",
+    params(ListMediaQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated catalog media items", body = Paginated<MediaItemSummaryResponse>)
+    )
+)]
+async fn list_media(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<ListMediaQuery>,
+) -> Result<Json<Paginated<MediaItemSummaryResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let page = PageRequest {
+        page: q.page,
+        page_size: q.page_size,
+    };
+    let res = state
+        .runtime
+        .catalog
+        .list_items(
+            MediaCatalogFilter {
+                media_type: q.media_type,
+                search: q.search,
+                year: q.year,
+                genre: q.genre,
+                collection_id: q.collection_id.map(CollectionId::new),
+            },
+            page,
+        )
+        .await?;
+    Ok(Json(Paginated {
+        items: res.items.into_iter().map(Into::into).collect(),
+        page: res.page,
+        page_size: res.page_size,
+        total: res.total,
+        has_more: res.has_more,
+        next_cursor: res.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media/movies",
+    tag = "Media",
+    request_body = UpsertMovieBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Movie upserted", body = MediaItemDetailResponse)
+    )
+)]
+async fn upsert_movie(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpsertMovieBody>,
+) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let item = state
+        .runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: body.title,
+            year: body.year,
+            overview: body.overview,
+            status: body.status,
+            poster_url: body.poster_url,
+            backdrop_url: body.backdrop_url,
+            runtime_mins: body.runtime_mins,
+            content_rating: body.content_rating,
+            original_language: body.original_language,
+            collection_id: body.collection_id,
+            in_cinemas_date: body.in_cinemas_date,
+            digital_release_date: body.digital_release_date,
+            physical_release_date: body.physical_release_date,
+            external_ids: body
+                .external_ids
+                .into_iter()
+                .map(|e| (e.provider, e.external_id))
+                .collect(),
+            aliases: body
+                .aliases
+                .into_iter()
+                .map(|a| UpsertAliasInput {
+                    alias: a.alias,
+                    language: a.language,
+                    source: a.source,
+                })
+                .collect(),
+            genres: body.genres,
+            synced_now: body.synced_now,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(item.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media/series",
+    tag = "Media",
+    request_body = UpsertSeriesBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Series/Anime upserted", body = MediaItemDetailResponse)
+    )
+)]
+async fn upsert_series(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpsertSeriesBody>,
+) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let item = state
+        .runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: body.media_type,
+            title: body.title,
+            year: body.year,
+            overview: body.overview,
+            status: body.status,
+            poster_url: body.poster_url,
+            backdrop_url: body.backdrop_url,
+            runtime_mins: body.runtime_mins,
+            content_rating: body.content_rating,
+            original_language: body.original_language,
+            series_type: body.series_type,
+            broadcast_type: body.broadcast_type,
+            network_name: body.network_name,
+            episode_ordering: body.episode_ordering,
+            tmdb_episode_group_id: body.tmdb_episode_group_id,
+            external_ids: body
+                .external_ids
+                .into_iter()
+                .map(|e| (e.provider, e.external_id))
+                .collect(),
+            aliases: body
+                .aliases
+                .into_iter()
+                .map(|a| UpsertAliasInput {
+                    alias: a.alias,
+                    language: a.language,
+                    source: a.source,
+                })
+                .collect(),
+            genres: body.genres,
+            synced_now: body.synced_now,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(item.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/media/genres",
+    tag = "Media",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "List catalog genres", body = [GenreResponse])
+    )
+)]
+async fn list_genres(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<GenreResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let genres = state.runtime.catalog.list_genres().await?;
+    Ok(Json(genres.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/media/anime-mappings",
+    tag = "Media",
+    params(AnimeMappingQueryParams),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Lookup Fribb anime ID cross-mappings", body = [AnimeMappingResponse])
+    )
+)]
+async fn lookup_anime_mappings(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<AnimeMappingQueryParams>,
+) -> Result<Json<Vec<AnimeMappingResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let rows = state
+        .runtime
+        .catalog
+        .lookup_anime_mappings(AnimeMappingQuery {
+            anilist_id: q.anilist_id,
+            anidb_id: q.anidb_id,
+            mal_id: q.mal_id,
+            tmdb_id: q.tmdb_id,
+            tvdb_id: q.tvdb_id,
+            imdb_id: q.imdb_id,
+        })
+        .await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/media/{id}",
+    tag = "Media",
+    params(("id" = MediaItemId, Path, description = "Media item ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Media item details", body = MediaItemDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_media_item(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<MediaItemDetailResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let item = state
+        .runtime
+        .catalog
+        .get_item(MediaItemId::new(id))
+        .await?;
+    Ok(Json(item.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media/{id}/episodes/sync",
+    tag = "Media",
+    params(("id" = MediaItemId, Path, description = "Media item ID")),
+    request_body = SyncEpisodesBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Seasons and episodes synchronized", body = EpisodeSyncResponse)
+    )
+)]
+async fn sync_media_episodes(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<SyncEpisodesBody>,
+) -> Result<Json<EpisodeSyncResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let seasons = body
+        .seasons
+        .into_iter()
+        .map(|s| UpsertSeasonInput {
+            season_number: s.season_number,
+            name: s.name,
+            overview: s.overview,
+            poster_url: s.poster_url,
+            air_date: s.air_date,
+            episodes: s
+                .episodes
+                .into_iter()
+                .map(|e| UpsertEpisodeInput {
+                    episode_number: e.episode_number,
+                    absolute_number: e.absolute_number,
+                    scene_season_number: e.scene_season_number,
+                    scene_episode_number: e.scene_episode_number,
+                    scene_absolute_number: e.scene_absolute_number,
+                    title: e.title,
+                    overview: e.overview,
+                    air_date: e.air_date,
+                    air_timestamp: e.air_timestamp,
+                    runtime_mins: e.runtime_mins,
+                })
+                .collect(),
+        })
+        .collect();
+    let res = state
+        .runtime
+        .catalog
+        .sync_seasons_and_episodes(MediaItemId::new(id), seasons, Some(&state.runtime.quality))
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media/{id}/targets",
+    tag = "Targets",
+    params(("id" = MediaItemId, Path, description = "Media item ID")),
+    request_body = CreateTargetBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Version target created", body = VersionTargetDetailResponse)
+    )
+)]
+async fn create_target(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<CreateTargetBody>,
+) -> Result<(StatusCode, Json<VersionTargetDetailResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let target = state
+        .runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: MediaItemId::new(id),
+            library_id: body.library_id,
+            root_folder_id: body.root_folder_id,
+            label: body.label,
+            folder_path: body.folder_path,
+            quality_profile_id: body.quality_profile_id,
+            monitored: body.monitored,
+            monitor_preset: body.monitor_preset,
+            edition: body.edition,
+            minimum_availability: body.minimum_availability,
+            use_season_folders: body.use_season_folders,
+            source_kind: body.source_kind,
+            tag_ids: body.tag_ids,
+            inherit_library_defaults: body.inherit_library_defaults,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(target.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/media/{id}/rescan",
+    tag = "Media",
+    params(("id" = MediaItemId, Path, description = "Media item ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 202, description = "Rescan job queued", body = AsyncJobAcceptedResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn rescan_media_item(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let mid = MediaItemId::new(id);
+    let _ = state.runtime.catalog.get_item(mid).await?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_LIBRARY_RESCAN.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(format!("rescan:media:{id}")),
+            priority: 5,
+            payload: json!({ "media_item_id": mid }),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/targets",
+    tag = "Targets",
+    params(ListTargetsQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated version targets", body = Paginated<VersionTargetSummaryResponse>)
+    )
+)]
+async fn list_targets(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<ListTargetsQuery>,
+) -> Result<Json<Paginated<VersionTargetSummaryResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let page = PageRequest {
+        page: q.page,
+        page_size: q.page_size,
+    };
+    let res = state
+        .runtime
+        .targets
+        .list_targets(
+            TargetListFilter {
+                library_id: q.library_id.map(LibraryId::new),
+                media_item_id: q.media_item_id.map(MediaItemId::new),
+                monitored: q.monitored,
+                wanted_missing: q.wanted_missing,
+                wanted_cutoff: q.wanted_cutoff,
+                tag_id: q.tag_id.map(TagId::new),
+                quality_profile_id: q.quality_profile_id.map(QualityProfileId::new),
+            },
+            page,
+        )
+        .await?;
+    Ok(Json(Paginated {
+        items: res.items.into_iter().map(Into::into).collect(),
+        page: res.page,
+        page_size: res.page_size,
+        total: res.total,
+        has_more: res.has_more,
+        next_cursor: res.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/targets/{id}",
+    tag = "Targets",
+    params(("id" = VersionTargetId, Path, description = "Version target ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Version target detail", body = VersionTargetDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_target(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let target = state
+        .runtime
+        .targets
+        .get_target(VersionTargetId::new(id))
+        .await?;
+    Ok(Json(target.into()))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/targets/{id}",
+    tag = "Targets",
+    params(("id" = VersionTargetId, Path, description = "Version target ID")),
+    request_body = UpdateTargetBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Version target updated", body = VersionTargetDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn update_target(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateTargetBody>,
+) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .targets
+        .update_target(
+            VersionTargetId::new(id),
+            UpdateVersionTargetInput {
+                label: body.label,
+                folder_path: body.folder_path,
+                root_folder_id: body.root_folder_id,
+                quality_profile_id: body.quality_profile_id,
+                monitored: body.monitored,
+                monitor_preset: body.monitor_preset,
+                edition: body.edition,
+                minimum_availability: body.minimum_availability,
+                use_season_folders: body.use_season_folders,
+                tag_ids: body.tag_ids,
+            },
+        )
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct DeleteTargetQuery {
+    #[serde(default)]
+    pub add_import_exclusion: bool,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/targets/{id}",
+    tag = "Targets",
+    params(
+        ("id" = VersionTargetId, Path, description = "Version target ID"),
+        DeleteTargetQuery
+    ),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 204, description = "Version target deleted"),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn delete_target(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Query(q): Query<DeleteTargetQuery>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("library.delete")?;
+    state
+        .runtime
+        .targets
+        .delete_target(VersionTargetId::new(id), q.add_import_exclusion)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    patch,
+    path = "/targets/{id}/monitoring",
+    tag = "Targets",
+    params(("id" = VersionTargetId, Path, description = "Version target ID")),
+    request_body = ApplyMonitorPresetBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Monitor preset applied", body = VersionTargetDetailResponse)
+    )
+)]
+async fn apply_target_monitor_preset(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<ApplyMonitorPresetBody>,
+) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .targets
+        .apply_monitor_preset(VersionTargetId::new(id), body.preset)
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/targets/{id}/seasons/{season_number}/monitoring",
+    tag = "Targets",
+    params(
+        ("id" = VersionTargetId, Path, description = "Version target ID"),
+        ("season_number" = i32, Path, description = "Season number")
+    ),
+    request_body = SetSeasonMonitoringBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Season episodes monitoring updated", body = VersionTargetDetailResponse)
+    )
+)]
+async fn set_season_monitoring(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path((id, season_number)): Path<(i64, i32)>,
+    Json(body): Json<SetSeasonMonitoringBody>,
+) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .targets
+        .set_season_monitoring(VersionTargetId::new(id), season_number, body.monitored)
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/episodes/monitoring",
+    tag = "Targets",
+    request_body = SetEpisodesMonitoringBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Episode monitoring updated", body = VersionTargetDetailResponse)
+    )
+)]
+async fn set_episodes_monitoring(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<SetEpisodesMonitoringBody>,
+) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .targets
+        .set_episode_monitoring(body.version_target_id, &body.episode_ids, body.monitored)
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/targets/bulk-edit",
+    tag = "Targets",
+    request_body = BulkEditTargetsBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Targets updated in bulk", body = [VersionTargetSummaryResponse])
+    )
+)]
+async fn bulk_edit_targets(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<BulkEditTargetsBody>,
+) -> Result<Json<Vec<VersionTargetSummaryResponse>>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .targets
+        .bulk_update_targets(BulkUpdateTargetsInput {
+            target_ids: body.target_ids,
+            monitored: body.monitored,
+            quality_profile_id: body.quality_profile_id,
+            root_folder_id: body.root_folder_id,
+            minimum_availability: body.minimum_availability,
+            add_tag_ids: body.add_tag_ids,
+            remove_tag_ids: body.remove_tag_ids,
+        })
+        .await?;
+    Ok(Json(updated.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/files/{id}",
+    tag = "Files",
+    params(("id" = MediaFileId, Path, description = "Media file ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Media file unlinked and rollups updated", body = MediaFileResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn delete_media_file(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<MediaFileResponse>, ApiError> {
+    principal.require_permission("library.delete")?;
+    let removed = state
+        .runtime
+        .targets
+        .remove_media_file(MediaFileId::new(id))
+        .await?;
+    Ok(Json(removed.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/collections",
+    tag = "Collections",
+    params(PageRequest),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated movie collections", body = Paginated<CollectionSummaryResponse>)
+    )
+)]
+async fn list_collections(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(page): Query<PageRequest>,
+) -> Result<Json<Paginated<CollectionSummaryResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let cols = state.runtime.catalog.list_collections(page).await?;
+    Ok(Json(Paginated {
+        items: cols.items.into_iter().map(Into::into).collect(),
+        page: cols.page,
+        page_size: cols.page_size,
+        total: cols.total,
+        has_more: cols.has_more,
+        next_cursor: cols.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/collections",
+    tag = "Collections",
+    request_body = UpsertCollectionBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Collection upserted", body = CollectionDetailResponse)
+    )
+)]
+async fn upsert_collection(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpsertCollectionBody>,
+) -> Result<(StatusCode, Json<CollectionDetailResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let col = state
+        .runtime
+        .catalog
+        .upsert_collection(UpsertCollectionInput {
+            tmdb_id: body.tmdb_id,
+            title: body.title,
+            overview: body.overview,
+            poster_url: body.poster_url,
+            backdrop_url: body.backdrop_url,
+            parts: body
+                .parts
+                .into_iter()
+                .map(|p| UpsertCollectionPartInput {
+                    tmdb_movie_id: p.tmdb_movie_id,
+                    title: p.title,
+                    year: p.year,
+                    poster_url: p.poster_url,
+                    release_date: p.release_date,
+                })
+                .collect(),
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(col.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/collections/{id}",
+    tag = "Collections",
+    params(("id" = CollectionId, Path, description = "Collection ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Collection detail", body = CollectionDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_collection(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<CollectionDetailResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let col = state
+        .runtime
+        .catalog
+        .get_collection(CollectionId::new(id))
+        .await?;
+    Ok(Json(col.into()))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/collections/{id}",
+    tag = "Collections",
+    params(("id" = CollectionId, Path, description = "Collection ID")),
+    request_body = UpdateCollectionBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Collection updated", body = CollectionDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn update_collection(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateCollectionBody>,
+) -> Result<Json<CollectionDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let col = state
+        .runtime
+        .catalog
+        .update_collection(
+            CollectionId::new(id),
+            UpdateCollectionInput {
+                monitored: body.monitored,
+                library_id: body.library_id,
+                root_folder_id: body.root_folder_id,
+                quality_profile_id: body.quality_profile_id,
+                minimum_availability: body.minimum_availability,
+                search_on_add: body.search_on_add,
+            },
+        )
+        .await?;
+    Ok(Json(col.into()))
+}
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_media))
+        .routes(routes!(upsert_movie))
+        .routes(routes!(upsert_series))
+        .routes(routes!(list_genres))
+        .routes(routes!(lookup_anime_mappings))
+        .routes(routes!(get_media_item))
+        .routes(routes!(sync_media_episodes))
+        .routes(routes!(create_target))
+        .routes(routes!(rescan_media_item))
+        .routes(routes!(list_targets))
+        .routes(routes!(bulk_edit_targets))
+        .routes(routes!(get_target, update_target, delete_target))
+        .routes(routes!(apply_target_monitor_preset))
+        .routes(routes!(set_season_monitoring))
+        .routes(routes!(set_episodes_monitoring))
+        .routes(routes!(delete_media_file))
+        .routes(routes!(list_collections, upsert_collection))
+        .routes(routes!(get_collection, update_collection))
+}

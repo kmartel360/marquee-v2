@@ -7,6 +7,7 @@ use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use utoipa::ToSchema;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
@@ -22,7 +23,7 @@ const TVDB_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_EPISODE_PAGES: usize = 50;
 const MAX_SERIES_EPISODES: usize = 25_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct TvdbTestOutcome {
     pub ok: bool,
     /// `"user_pin"` when authenticated with a TVDB v4 Subscriber PIN, else `"project_key"`.

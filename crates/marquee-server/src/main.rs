@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use marquee_core::{AppRuntime, JobEngine, LoggingOutboxHandler, OutboxDispatcher, SecretKey};
+use marquee_core::{AppRuntime, JobEngine, OutboxDispatcher, SecretKey};
 use marquee_db::DbPools;
+use marquee_integrations::HttpClientFactory;
 use marquee_server::{ProxyConfig, build_router};
 
 #[derive(Debug, Parser)]
@@ -58,7 +59,13 @@ async fn run_server() -> Result<()> {
 
     let secret_key = Arc::new(SecretKey::load_or_create(secret_env.as_deref(), &config_dir)?);
     let db = DbPools::connect_and_migrate(&database_url).await?;
-    let runtime = Arc::new(AppRuntime::new(db, secret_key));
+    let runtime = Arc::new(AppRuntime::with_options(
+        db,
+        secret_key.clone(),
+        secret_key.source,
+        HttpClientFactory::new_default(),
+        config_dir.clone(),
+    ));
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -67,7 +74,7 @@ async fn run_server() -> Result<()> {
     let _ = runtime.jobs.recover_stale_leases().await?;
     let _ = runtime.outbox.recover_stale_processing().await?;
     JobEngine::spawn_workers(runtime.clone());
-    OutboxDispatcher::spawn_loop(runtime.clone(), Arc::new(LoggingOutboxHandler));
+    OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
 
     let proxy = ProxyConfig::from_env();
     let app = build_router(runtime.clone(), proxy);

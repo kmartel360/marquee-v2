@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use marquee_domain::MediaType;
 
@@ -42,7 +43,7 @@ impl Default for TmdbPreferences {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct TmdbTestOutcome {
     pub ok: bool,
     pub token_type: String,
@@ -180,7 +181,7 @@ pub struct TmdbEpisodeGroupDetails {
     pub groups: Vec<TmdbEpisodeGroupSeason>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 pub struct TmdbDiscoverEntry {
     pub tmdb_id: i32,
     /// `"movies"` | `"tv"`

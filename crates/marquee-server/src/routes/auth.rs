@@ -3,17 +3,21 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::State,
-    http::StatusCode,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
     middleware,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use serde_json::Value;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::{AuthPrincipal, SetupRequest};
+use marquee_core::{
+    AuthPrincipal, AuthProvidersSummary, OidcStartResponse, PlexLoginPinResponse,
+    PlexLoginPollResponse, SetupRequest,
+};
 use marquee_domain::UserId;
 
 use crate::error::{ApiError, ErrorEnvelope};
@@ -241,10 +245,328 @@ async fn me(AuthUser(principal): AuthUser) -> Json<PrincipalResponse> {
     Json(principal.into())
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuthProvidersResponse {
+    pub local_enabled: bool,
+    pub oidc_enabled: bool,
+    pub oidc_display_name: Option<String>,
+    pub plex_enabled: bool,
+    pub jellyfin_enabled: bool,
+    pub forward_auth_enabled: bool,
+}
+
+impl From<AuthProvidersSummary> for AuthProvidersResponse {
+    fn from(s: AuthProvidersSummary) -> Self {
+        Self {
+            local_enabled: s.local_enabled,
+            oidc_enabled: s.oidc_enabled,
+            oidc_display_name: s.oidc_display_name,
+            plex_enabled: s.plex_enabled,
+            jellyfin_enabled: s.jellyfin_enabled,
+            forward_auth_enabled: s.forward_auth_enabled,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct OidcStartBody {
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OidcStartDto {
+    pub authorize_url: String,
+    pub state: String,
+}
+
+impl From<OidcStartResponse> for OidcStartDto {
+    fn from(r: OidcStartResponse) -> Self {
+        Self {
+            authorize_url: r.authorize_url,
+            state: r.state,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct OidcCallbackQuery {
+    pub state: String,
+    pub code: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlexLoginPinDto {
+    pub pin_id: i64,
+    pub code: String,
+    pub auth_url: String,
+}
+
+impl From<PlexLoginPinResponse> for PlexLoginPinDto {
+    fn from(r: PlexLoginPinResponse) -> Self {
+        Self {
+            pin_id: r.pin_id,
+            code: r.code,
+            auth_url: r.auth_url,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PlexPollBody {
+    pub pin_id: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlexLoginPollDto {
+    pub authorized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<PrincipalResponse>,
+}
+
+impl From<PlexLoginPollResponse> for PlexLoginPollDto {
+    fn from(r: PlexLoginPollResponse) -> Self {
+        Self {
+            authorized: r.authorized,
+            principal: r.principal.map(Into::into),
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/auth/providers",
+    tag = "Auth",
+    responses((status = 200, description = "Enabled authentication providers", body = AuthProvidersResponse))
+)]
+async fn auth_providers(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<AuthProvidersResponse>, ApiError> {
+    let summary = state.runtime.external_auth.list_providers().await?;
+    Ok(Json(summary.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/auth/me/preferences",
+    tag = "Auth",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Current user UI preferences", body = Value))
+)]
+async fn get_my_preferences(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    let prefs = state
+        .runtime
+        .iam
+        .get_user_preferences(principal.user_id)
+        .await?;
+    Ok(Json(prefs))
+}
+
+#[utoipa::path(
+    put,
+    path = "/auth/me/preferences",
+    tag = "Auth",
+    request_body = Value,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Updated user UI preferences", body = Value))
+)]
+async fn update_my_preferences(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(prefs): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let updated = state
+        .runtime
+        .iam
+        .update_user_preferences(principal.user_id, prefs)
+        .await?;
+    Ok(Json(updated))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/oidc/start",
+    tag = "Auth",
+    request_body = OidcStartBody,
+    responses((status = 200, description = "OIDC PKCE authorization URL", body = OidcStartDto))
+)]
+async fn oidc_start(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<OidcStartBody>,
+) -> Result<Json<OidcStartDto>, ApiError> {
+    let res = state
+        .runtime
+        .external_auth
+        .oidc_start(&body.redirect_uri)
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/auth/oidc/callback",
+    tag = "Auth",
+    params(OidcCallbackQuery),
+    responses((status = 200, description = "OIDC login completed", body = PrincipalResponse))
+)]
+async fn oidc_callback(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
+    Query(q): Query<OidcCallbackQuery>,
+) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    let (principal, raw_token) = state
+        .runtime
+        .external_auth
+        .oidc_callback(&q.state, &q.code, ctx.client_ip_string(), ctx.user_agent)
+        .await?;
+    let jar = jar.add(build_session_cookie(
+        raw_token,
+        state.proxy.cookie_path(),
+        ctx.is_https,
+    ));
+    Ok((jar, Json(principal.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/plex/start",
+    tag = "Auth",
+    responses((status = 200, description = "Plex login PIN created", body = PlexLoginPinDto))
+)]
+async fn plex_start(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<PlexLoginPinDto>, ApiError> {
+    let pin = state.runtime.external_auth.plex_start(None).await?;
+    Ok(Json(pin.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/plex/poll",
+    tag = "Auth",
+    request_body = PlexPollBody,
+    responses((status = 200, description = "Plex PIN authorization status", body = PlexLoginPollDto))
+)]
+async fn plex_poll(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
+    Json(body): Json<PlexPollBody>,
+) -> Result<(CookieJar, Json<PlexLoginPollDto>), ApiError> {
+    let (res, token_opt) = state
+        .runtime
+        .external_auth
+        .plex_poll(body.pin_id, ctx.client_ip_string(), ctx.user_agent)
+        .await?;
+    let jar = if let Some(raw_token) = token_opt {
+        jar.add(build_session_cookie(
+            raw_token,
+            state.proxy.cookie_path(),
+            ctx.is_https,
+        ))
+    } else {
+        jar
+    };
+    Ok((jar, Json(res.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/jellyfin/login",
+    tag = "Auth",
+    request_body = LoginBody,
+    responses(
+        (status = 200, description = "Jellyfin login succeeded", body = PrincipalResponse),
+        (status = 401, description = "Invalid credentials", body = ErrorEnvelope)
+    )
+)]
+async fn jellyfin_login(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
+    Json(body): Json<LoginBody>,
+) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    let (principal, raw_token) = state
+        .runtime
+        .external_auth
+        .jellyfin_login(
+            &body.username,
+            body.password.expose_secret(),
+            ctx.client_ip_string(),
+            ctx.user_agent,
+        )
+        .await?;
+    let jar = jar.add(build_session_cookie(
+        raw_token,
+        state.proxy.cookie_path(),
+        ctx.is_https,
+    ));
+    Ok((jar, Json(principal.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/forward",
+    tag = "Auth",
+    responses(
+        (status = 200, description = "Forward-Auth session established", body = PrincipalResponse),
+        (status = 403, description = "Untrusted proxy or Forward-Auth disabled", body = ErrorEnvelope)
+    )
+)]
+async fn forward_auth_login(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    if !ctx.is_trusted_proxy {
+        return Err(ApiError::Forbidden(
+            "Forward-Auth headers are only accepted from trusted proxies".to_string(),
+        ));
+    }
+    let cfg = state.runtime.settings.get_auth().await?.settings.forward_auth;
+    let remote_user = headers
+        .get(cfg.user_header.as_str())
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::Unauthorized("Missing Forward-Auth user header".to_string()))?;
+    let remote_email = headers
+        .get(cfg.email_header.as_str())
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (principal, raw_token) = state
+        .runtime
+        .external_auth
+        .authenticate_forward_auth(
+            remote_user,
+            remote_email,
+            ctx.client_ip_string(),
+            ctx.user_agent,
+        )
+        .await?;
+    let jar = jar.add(build_session_cookie(
+        raw_token,
+        state.proxy.cookie_path(),
+        ctx.is_https,
+    ));
+    Ok((jar, Json(principal.into())))
+}
+
 pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerState>> {
     let limited = OpenApiRouter::new()
         .routes(routes!(setup))
         .routes(routes!(login))
+        .routes(routes!(jellyfin_login))
+        .routes(routes!(plex_start))
+        .routes(routes!(plex_poll))
+        .routes(routes!(oidc_start))
+        .routes(routes!(forward_auth_login))
         .route_layer(middleware::from_fn_with_state(
             rate_limiter,
             auth_rate_limit_middleware,
@@ -252,7 +574,10 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
 
     OpenApiRouter::new()
         .routes(routes!(auth_status))
+        .routes(routes!(auth_providers))
         .routes(routes!(logout))
         .routes(routes!(me))
+        .routes(routes!(get_my_preferences, update_my_preferences))
+        .routes(routes!(oidc_callback))
         .merge(limited)
 }

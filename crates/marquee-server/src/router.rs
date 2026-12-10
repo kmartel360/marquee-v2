@@ -74,12 +74,30 @@ impl Modify for SecurityAddon {
     modifiers(&SecurityAddon),
     tags(
         (name = "Health", description = "Health and readiness probes"),
-        (name = "Auth", description = "Authentication and setup"),
-        (name = "Security", description = "API keys and security management"),
+        (name = "Dashboard", description = "SQL-backed dashboard overview"),
+        (name = "Auth", description = "Authentication, setup, and external providers"),
+        (name = "IAM", description = "Users, roles, and RBAC overrides"),
+        (name = "Security", description = "API keys, sessions, and audit logs"),
         (name = "Events", description = "Real-time Server-Sent Events stream"),
         (name = "Tags", description = "First-class entity tags"),
-        (name = "Libraries", description = "Libraries, root folders, and scans"),
-        (name = "Jobs", description = "Persistent background jobs and schedules")
+        (name = "Libraries", description = "Libraries, root folders, browse, virtual libraries, and scans"),
+        (name = "Media", description = "Catalog media items, episodes, genres, and anime mappings"),
+        (name = "Targets", description = "Multi-version targets and monitoring"),
+        (name = "Files", description = "Tracked media files"),
+        (name = "Collections", description = "Movie collections"),
+        (name = "Wanted", description = "Missing and cutoff-unmet queues"),
+        (name = "Calendar", description = "Upcoming episodes, releases, and iCalendar feed"),
+        (name = "Discover", description = "TMDB discovery shelves"),
+        (name = "Quality", description = "Quality definitions, profiles, custom/release/delay profiles, and sync sources"),
+        (name = "Indexers", description = "Torznab/Newznab indexers and search"),
+        (name = "Downloads", description = "Download clients, queue, grabs, delayed releases, history, and blocklist"),
+        (name = "MediaManagement", description = "Naming, hygiene, organize, manual import, and exclusions"),
+        (name = "MediaServers", description = "Plex, Jellyfin, and Emby integration"),
+        (name = "Notifications", description = "Notification channels"),
+        (name = "Settings", description = "Typed general, auth, automation, and metadata settings"),
+        (name = "Jobs", description = "Persistent background jobs and schedules"),
+        (name = "System", description = "System status, health, diskspace, diagnostics, filesystem, and backups"),
+        (name = "Logs", description = "Application log files and secret-redacted tail")
     )
 )]
 struct ApiDoc;
@@ -172,11 +190,20 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
     let build_v1_timed = || {
         OpenApiRouter::new()
             .routes(routes!(api_health))
+            .merge(routes::dashboard::router())
             .merge(routes::auth::router(auth_rate_limiter.clone()))
+            .merge(routes::iam::router())
             .merge(routes::security::router())
             .merge(routes::tags::router())
             .merge(routes::libraries::router())
+            .merge(routes::media::router())
+            .merge(routes::quality::router())
+            .merge(routes::acquisition::router())
+            .merge(routes::media_management::router())
+            .merge(routes::integrations::router())
+            .merge(routes::settings::router())
             .merge(routes::jobs::router())
+            .merge(routes::system::router())
     };
     let build_v1_sse = || OpenApiRouter::new().routes(routes!(routes::events::sse_events));
 

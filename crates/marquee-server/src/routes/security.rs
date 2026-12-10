@@ -2,16 +2,20 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use serde_json::Value;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
 
-use marquee_core::{ApiKeySummary, AuthMethod};
-use marquee_domain::ApiKeyId;
+use marquee_core::{
+    ApiKeySummary, AuditLogFilter, AuditLogPageResponse, AuditLogView, AuthMethod, SessionView,
+};
+use marquee_domain::{ApiKeyId, AuditLogId, SessionId, UserId};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
@@ -161,8 +165,174 @@ async fn delete_api_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionResponse {
+    pub id: SessionId,
+    pub user_id: UserId,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<SessionView> for SessionResponse {
+    fn from(s: SessionView) -> Self {
+        Self {
+            id: s.id,
+            user_id: s.user_id,
+            ip_address: s.ip_address,
+            user_agent: s.user_agent,
+            expires_at: s.expires_at,
+            created_at: s.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct AuditLogsQuery {
+    pub user_id: Option<Uuid>,
+    pub event_type: Option<String>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditLogResponse {
+    pub id: AuditLogId,
+    pub user_id: Option<String>,
+    pub event_type: String,
+    pub provider: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub details: Option<Value>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<AuditLogView> for AuditLogResponse {
+    fn from(v: AuditLogView) -> Self {
+        Self {
+            id: v.id,
+            user_id: v.user_id,
+            event_type: v.event_type,
+            provider: v.provider,
+            ip_address: v.ip_address,
+            user_agent: v.user_agent,
+            details: v.details,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditLogPageDto {
+    pub items: Vec<AuditLogResponse>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+    pub has_more: bool,
+}
+
+impl From<AuditLogPageResponse> for AuditLogPageDto {
+    fn from(p: AuditLogPageResponse) -> Self {
+        Self {
+            items: p.items.into_iter().map(Into::into).collect(),
+            total: p.total,
+            page: p.page,
+            page_size: p.page_size,
+            has_more: p.has_more,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/security/sessions",
+    tag = "Security",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "List current user's active sessions", body = [SessionResponse]),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn list_sessions(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<SessionResponse>>, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let rows = state
+        .runtime
+        .iam
+        .list_user_sessions(principal.user_id)
+        .await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/security/sessions/{id}",
+    tag = "Security",
+    params(("id" = SessionId, Path, description = "Session UUID")),
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "Session revoked"),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn revoke_session(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let owner_scope = if principal.has_permission("system.users") {
+        None
+    } else {
+        Some(principal.user_id)
+    };
+    state
+        .runtime
+        .iam
+        .revoke_session(SessionId::new(id), owner_scope)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/security/audit-logs",
+    tag = "Security",
+    params(AuditLogsQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated security audit logs", body = AuditLogPageDto),
+        (status = 403, description = "Missing system.audit permission", body = ErrorEnvelope)
+    )
+)]
+async fn list_audit_logs(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<AuditLogsQuery>,
+) -> Result<Json<AuditLogPageDto>, ApiError> {
+    principal.require_permission("system.audit")?;
+    let page = state
+        .runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            user_id: q.user_id.map(UserId::new),
+            event_type: q.event_type,
+            page: q.page,
+            page_size: q.page_size,
+        })
+        .await?;
+    Ok(Json(page.into()))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_api_keys, create_api_key))
         .routes(routes!(delete_api_key))
+        .routes(routes!(list_sessions))
+        .routes(routes!(revoke_session))
+        .routes(routes!(list_audit_logs))
 }
