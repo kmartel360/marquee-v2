@@ -54,6 +54,7 @@ const wizardMode = ref<WizardMode>('full');
 const username = ref('');
 const email = ref('');
 const password = ref('');
+const confirmPassword = ref('');
 const adminError = ref('');
 const creatingAdmin = ref(false);
 
@@ -121,6 +122,10 @@ async function loadWizardResources(): Promise<void> {
 
 async function submitAdmin(): Promise<void> {
   adminError.value = '';
+  if (password.value !== confirmPassword.value) {
+    adminError.value = 'Passwords do not match.';
+    return;
+  }
   creatingAdmin.value = true;
   try {
     await auth.setup({
@@ -311,17 +316,27 @@ onMounted(() => {
 
         <p v-if="adminError" class="alert alert-err" role="alert">{{ adminError }}</p>
 
-        <label class="block space-y-1">
-          <span class="micro-label">Username</span>
+        <label class="flex flex-col gap-1.5">
+          <span class="micro-label block">Username</span>
           <input v-model="username" type="text" autocomplete="username" required class="field text-base sm:text-sm" />
         </label>
-        <label class="block space-y-1">
-          <span class="micro-label">Email (optional)</span>
+        <label class="flex flex-col gap-1.5">
+          <span class="micro-label block">Email (optional)</span>
           <input v-model="email" type="email" autocomplete="email" class="field text-base sm:text-sm" />
         </label>
-        <label class="block space-y-1">
-          <span class="micro-label">Password</span>
+        <label class="flex flex-col gap-1.5">
+          <span class="micro-label block">Password</span>
           <input v-model="password" type="password" autocomplete="new-password" required class="field text-base sm:text-sm" />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="micro-label block">Confirm Password</span>
+          <input
+            v-model="confirmPassword"
+            type="password"
+            autocomplete="new-password"
+            required
+            class="field text-base sm:text-sm"
+          />
         </label>
 
         <div class="flex items-center justify-between pt-2">

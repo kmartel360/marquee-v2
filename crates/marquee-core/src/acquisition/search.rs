@@ -260,7 +260,7 @@ impl AcquisitionService {
             .map(|s| s.trim().to_ascii_lowercase())
             .collect();
 
-        let _ep_by_id: HashMap<i64, &episodes::Model> =
+        let ep_by_id: HashMap<i64, &episodes::Model> =
             item_episodes.iter().map(|e| (e.id, e)).collect();
 
         let mut raw_hits: Vec<(&indexers::Model, RawRelease)> = Vec::new();
@@ -386,12 +386,31 @@ impl AcquisitionService {
                     match_release_to_item_episodes(&item.media_type, &eval.parsed, &item_episodes);
                 if eps.is_empty() {
                     reasons.push("Could not match release to any known episode".to_string());
-                } else if !interactive
-                    && !eps
-                        .iter()
-                        .any(|eid| target_ep_mon.get(&eid.as_i64()).copied().unwrap_or(true))
-                {
-                    reasons.push("Matched episode(s) are unmonitored".to_string());
+                } else {
+                    // Enforce requested season/episode scope when searching a specific season or episode
+                    if let Some(req_s) = season {
+                        let in_scope = eps.iter().any(|eid| {
+                            ep_by_id.get(&eid.as_i64()).is_some_and(|e| {
+                                e.season_number == req_s
+                                    && episode.is_none_or(|req_e| e.episode_number == req_e)
+                            })
+                        });
+                        if !in_scope {
+                            reasons.push(match episode {
+                                Some(req_e) => format!(
+                                    "Release does not match requested S{req_s:02}E{req_e:02}"
+                                ),
+                                None => format!("Release does not match requested Season {req_s}"),
+                            });
+                        }
+                    }
+                    if !interactive
+                        && !eps
+                            .iter()
+                            .any(|eid| target_ep_mon.get(&eid.as_i64()).copied().unwrap_or(true))
+                    {
+                        reasons.push("Matched episode(s) are unmonitored".to_string());
+                    }
                 }
                 (eps, sp)
             };
@@ -452,8 +471,14 @@ impl AcquisitionService {
         }
 
         evaluated.sort_by(|a, b| {
+            let pack_cmp = if season.is_some() && episode.is_none() {
+                b.is_season_pack.cmp(&a.is_season_pack)
+            } else {
+                std::cmp::Ordering::Equal
+            };
             b.accepted
                 .cmp(&a.accepted)
+                .then(pack_cmp)
                 .then_with(|| {
                     a.quality_rank
                         .unwrap_or(usize::MAX)
@@ -980,6 +1005,61 @@ impl AcquisitionService {
         }
 
         Ok(summary)
+    }
+
+    /// Runs an automatic search for a target (optionally scoped to a season or episode)
+    /// and grabs the best accepted release(s):
+    /// - Movies: grabs the top accepted release.
+    /// - Full Season / Series: prefers season packs first, then falls back to individual
+    ///   episodes for any remaining uncovered episodes without double-grabbing.
+    pub async fn auto_search_and_grab(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+    ) -> Result<TargetSearchResult, CoreError> {
+        let search_res = self.search_target(target_id, season, episode, false).await?;
+        let mut covered_episodes: HashSet<EpisodeId> = HashSet::new();
+
+        for best in search_res.releases.iter().filter(|r| r.accepted) {
+            // Skip single/multi-episode releases whose episodes were already covered by a season pack or earlier grab
+            if !best.matched_episode_ids.is_empty()
+                && best
+                    .matched_episode_ids
+                    .iter()
+                    .all(|eid| covered_episodes.contains(eid))
+            {
+                continue;
+            }
+
+            let grab_req = GrabReleaseRequest {
+                version_target_id: target_id,
+                episode_ids: best.matched_episode_ids.clone(),
+                release_title: best.title.clone(),
+                download_url: best.download_url.clone(),
+                protocol: best.protocol,
+                indexer_id: Some(best.indexer_id),
+                indexer_name: Some(best.indexer_name.clone()),
+                download_client_id: None,
+                quality: Some(best.quality.clone()),
+                custom_format_score: Some(best.custom_format_score),
+                size_bytes: best.size_bytes.and_then(|v| i64::try_from(v).ok()),
+                info_hash: best.info_hash.clone(),
+                published_at: best.published_at,
+                is_season_pack: best.is_season_pack,
+                bypass_delay: false,
+            };
+
+            if self.grab_release(grab_req).await.is_ok() {
+                if best.matched_episode_ids.is_empty() {
+                    // Movie target: one grab is enough.
+                    break;
+                }
+                covered_episodes.extend(best.matched_episode_ids.iter().copied());
+            }
+        }
+
+        Ok(search_res)
     }
 
     pub async fn missing_upgrade_sweep(

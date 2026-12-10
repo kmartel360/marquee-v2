@@ -97,6 +97,16 @@ describe('SetupView guided wizard', () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain('STEP 0 · ADMINISTRATOR');
+    expect(wrapper.text()).toContain('Confirm Password');
+
+    const inputs = wrapper.findAll('input');
+    await inputs[0].setValue('admin');
+    await inputs[2].setValue('SecretPass123!');
+    await inputs[3].setValue('DifferentPass123!');
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Passwords do not match.');
   });
 
   it('opens post-auth guided wizard directly for authenticated Admin and steps through shared forms', async () => {

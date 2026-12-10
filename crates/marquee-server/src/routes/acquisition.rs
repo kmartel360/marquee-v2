@@ -842,16 +842,24 @@ async fn search_indexers(
     Json(body): Json<SearchTargetBody>,
 ) -> Result<Json<TargetSearchResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let res = state
-        .runtime
-        .acquisition
-        .search_target(
-            body.version_target_id,
-            body.season,
-            body.episode,
-            body.interactive,
-        )
-        .await?;
+    let res = if body.interactive {
+        state
+            .runtime
+            .acquisition
+            .search_target(
+                body.version_target_id,
+                body.season,
+                body.episode,
+                true,
+            )
+            .await?
+    } else {
+        state
+            .runtime
+            .acquisition
+            .auto_search_and_grab(body.version_target_id, body.season, body.episode)
+            .await?
+    };
     Ok(Json(res.into()))
 }
 
