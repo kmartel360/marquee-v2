@@ -163,9 +163,10 @@ watch(
             :year="card.year"
             :poster-url="card.poster_url"
             :media-type="card.media_type"
-            :tone="cardTone(card)"
-            :chips="cardChips(card)"
-            @click="router.push(`/media/${card.media_item_id}`)"
+            :status="cardTone(card)"
+            :versions="cardChips(card)"
+            :monitored="card.monitored"
+            @select="router.push(`/media/${card.media_item_id}`)"
           />
         </div>
       </section>

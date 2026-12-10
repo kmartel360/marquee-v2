@@ -1,7 +1,1042 @@
 <script setup lang="ts">
-import PlaceholderView from '@/views/PlaceholderView.vue';
+import { computed, onMounted, ref, watch } from 'vue';
+import { onKeyStroke, useDebounceFn, useMediaQuery, useStorage } from '@vueuse/core';
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckSquare,
+  Columns2,
+  Grid3x3,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Table2,
+} from 'lucide-vue-next';
+import LibraryQuickInspector from '@/components/library/LibraryQuickInspector.vue';
+import LibraryScrubber from '@/components/library/LibraryScrubber.vue';
+import MassEditModal from '@/components/library/MassEditModal.vue';
+import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import CommandBar from '@/components/primitives/CommandBar.vue';
+import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
+import type { CommandMetric, LifecycleTone, ObiVersionChip } from '@/components/primitives/types';
+import {
+  browseLibrary,
+  scanLibrary,
+  type BrowseFacetsResponse,
+  type BrowseTargetCardResponse,
+  type ScrubberBucketResponse,
+} from '@/api/libraries';
+import { listGenres, type GenreResponse } from '@/api/media';
+import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import { listTags, type TagResponse } from '@/api/tags';
+import { useSseEvent } from '@/composables/useSseEvent';
+import { ApiClientError } from '@/lib/api';
+import { formatBytes, formatNumber } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
+import { useShellStore } from '@/stores/shell';
+
+const props = withDefaults(
+  defineProps<{
+    libraryId?: string | null;
+    virtualLibraryId?: string | null;
+  }>(),
+  { libraryId: null, virtualLibraryId: null },
+);
+
+const auth = useAuthStore();
+const shell = useShellStore();
+const isLgViewport = useMediaQuery('(min-width: 1024px)');
+const isXlViewport = useMediaQuery('(min-width: 1280px)');
+
+type ViewMode = 'shelf' | 'split' | 'ledger';
+type QuickStatus = 'all' | 'available' | 'upgrades' | 'missing' | 'unmonitored';
+
+const viewMode = useStorage<ViewMode>('marquee.v2.library.viewMode', 'shelf');
+const density = useStorage<1 | 2 | 3>('marquee.v2.library.density', 2);
+const showScrubber = useStorage<boolean>('marquee.v2.library.scrubber', true);
+
+const PAGE_SIZE = 60;
+
+// Filters & sort
+const searchText = ref('');
+const debouncedSearch = ref('');
+const quickStatus = ref<QuickStatus>('all');
+const filterProfileId = ref('');
+const filterResolution = ref('');
+const filterHdr = ref('');
+const filterGenreId = ref('');
+const filterTagId = ref('');
+const filterYearMin = ref('');
+const filterYearMax = ref('');
+const startsWith = ref<string | null>(null);
+const sortBy = ref<'sort_title' | 'year' | 'added' | 'size'>('sort_title');
+const sortDir = ref<'asc' | 'desc'>('asc');
+
+// Data
+const items = ref<BrowseTargetCardResponse[]>([]);
+const total = ref(0);
+const page = ref(1);
+const hasMore = ref(false);
+const facets = ref<BrowseFacetsResponse | null>(null);
+const scrubber = ref<ScrubberBucketResponse[]>([]);
+const loading = ref(false);
+const loadingMore = ref(false);
+const errorMsg = ref('');
+
+// Filter metadata
+const profiles = ref<QualityProfileResponse[]>([]);
+const genres = ref<GenreResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
+
+// Inspector, selection & modals
+const inspectedCard = ref<BrowseTargetCardResponse | null>(null);
+const selectMode = ref(false);
+const selectedIds = ref<Set<string>>(new Set());
+const addModalOpen = ref(false);
+const massEditOpen = ref(false);
+const scanning = ref(false);
+const scanNotice = ref('');
+
+let activeAbort: AbortController | null = null;
+
+const showOverlayInspector = computed(() => {
+  if (!inspectedCard.value) return false;
+  if (viewMode.value === 'ledger') return true;
+  if (viewMode.value === 'split') return !isLgViewport.value;
+  return !isXlViewport.value;
+});
+
+const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+
+const currentLibrary = computed(() =>
+  props.libraryId
+    ? shell.libraries.find((l) => String(l.id) === props.libraryId) ?? null
+    : null,
+);
+
+const profileNames = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const p of profiles.value) map[String(p.id)] = p.name;
+  return map;
+});
+
+const secondaryFilterCount = computed(() => {
+  let n = 0;
+  if (filterProfileId.value) n++;
+  if (filterResolution.value) n++;
+  if (filterHdr.value) n++;
+  if (filterGenreId.value) n++;
+  if (filterTagId.value) n++;
+  if (filterYearMin.value) n++;
+  if (filterYearMax.value) n++;
+  if (startsWith.value) n++;
+  return n;
+});
+
+const hasAnyFilter = computed(
+  () =>
+    Boolean(debouncedSearch.value.trim()) ||
+    quickStatus.value !== 'all' ||
+    secondaryFilterCount.value > 0,
+);
+
+const loadedSizeBytes = computed(() =>
+  items.value.reduce((acc, c) => acc + (c.total_size_bytes || 0), 0),
+);
+
+const missingLoadedCount = computed(() =>
+  items.value.filter((c) => c.monitored && c.file_count === 0).length,
+);
+
+const commandMetrics = computed<CommandMetric[]>(() => {
+  const m: CommandMetric[] = [
+    { label: `${formatNumber(total.value)} titles` },
+  ];
+  if (loadedSizeBytes.value > 0) {
+    m.push({ label: formatBytes(loadedSizeBytes.value) });
+  }
+  if (missingLoadedCount.value > 0) {
+    m.push({ label: `${missingLoadedCount.value} missing`, tone: 'err' });
+  }
+  return m;
+});
+
+const shelfGridClass = computed(() => {
+  if (density.value === 1) {
+    return 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8 gap-2.5';
+  }
+  if (density.value === 3) {
+    return 'grid-cols-2 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4';
+  }
+  return 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3';
+});
+
+function cardTone(c: BrowseTargetCardResponse): LifecycleTone {
+  if (!c.monitored) return 'muted';
+  if (c.cutoff_met) return 'ok';
+  if (c.file_count > 0) return 'warn';
+  return 'err';
+}
+
+function cardStatusLabel(c: BrowseTargetCardResponse): string {
+  if (!c.monitored) return 'Unmonitored';
+  if (c.cutoff_met) return 'Cutoff Met';
+  if (c.file_count > 0) return 'Upgrade';
+  return 'Missing';
+}
+
+function cardVersions(c: BrowseTargetCardResponse): ObiVersionChip[] {
+  const chips: ObiVersionChip[] = [];
+  if (c.best_resolution) {
+    chips.push({
+      label: c.best_hdr ? `${c.best_resolution} ${c.best_hdr}` : c.best_resolution,
+      tone: c.cutoff_met ? 'ok' : 'warn',
+    });
+  } else if (c.monitored) {
+    chips.push({ label: 'Wanted', tone: 'err' });
+  }
+  if (c.label && c.label.toLowerCase() !== 'default') {
+    chips.push({ label: c.label });
+  }
+  return chips;
+}
+
+function cardProgress(c: BrowseTargetCardResponse): string | null {
+  if (c.media_type === 'movie' || c.monitored_episode_count <= 0) return null;
+  return `${c.available_episode_count}/${c.monitored_episode_count}`;
+}
+
+function buildBrowseQuery(targetPage: number) {
+  let monitored: boolean | undefined;
+  let has_file: boolean | undefined;
+  let cutoff_met: boolean | undefined;
+  if (quickStatus.value === 'available') has_file = true;
+  else if (quickStatus.value === 'upgrades') {
+    has_file = true;
+    cutoff_met = false;
+    monitored = true;
+  } else if (quickStatus.value === 'missing') {
+    has_file = false;
+    monitored = true;
+  } else if (quickStatus.value === 'unmonitored') {
+    monitored = false;
+  }
+
+  const yMin = filterYearMin.value.trim() ? Number(filterYearMin.value) : undefined;
+  const yMax = filterYearMax.value.trim() ? Number(filterYearMax.value) : undefined;
+
+  return {
+    library_id: props.libraryId ? Number(props.libraryId) : undefined,
+    virtual_library_id: props.virtualLibraryId ? Number(props.virtualLibraryId) : undefined,
+    search: debouncedSearch.value.trim() || undefined,
+    monitored,
+    has_file,
+    cutoff_met,
+    quality_profile_id: filterProfileId.value ? Number(filterProfileId.value) : undefined,
+    resolution: filterResolution.value || undefined,
+    hdr: filterHdr.value || undefined,
+    genre_id: filterGenreId.value ? Number(filterGenreId.value) : undefined,
+    tag_id: filterTagId.value ? Number(filterTagId.value) : undefined,
+    year_min: Number.isFinite(yMin) ? yMin : undefined,
+    year_max: Number.isFinite(yMax) ? yMax : undefined,
+    starts_with: startsWith.value ?? undefined,
+    sort_by: sortBy.value,
+    sort_dir: sortDir.value,
+    page: targetPage,
+    page_size: PAGE_SIZE,
+    include_facets: targetPage === 1,
+    include_scrubber: targetPage === 1 && sortBy.value === 'sort_title',
+  };
+}
+
+async function fetchBrowse(append = false): Promise<void> {
+  if (activeAbort) activeAbort.abort();
+  const controller = new AbortController();
+  activeAbort = controller;
+
+  const targetPage = append ? page.value + 1 : 1;
+  if (append) loadingMore.value = true;
+  else loading.value = true;
+  errorMsg.value = '';
+
+  try {
+    const res = await browseLibrary(buildBrowseQuery(targetPage), controller.signal);
+    if (controller.signal.aborted) return;
+    page.value = res.page;
+    total.value = res.total;
+    hasMore.value = res.has_more;
+    if (append) {
+      items.value = [...items.value, ...res.items];
+    } else {
+      items.value = res.items;
+      facets.value = res.facets ?? null;
+      scrubber.value = res.scrubber ?? [];
+      if (viewMode.value === 'split' && res.items.length > 0 && !inspectedCard.value) {
+        inspectedCard.value = res.items[0] ?? null;
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    errorMsg.value =
+      err instanceof ApiClientError ? err.message : 'Unable to load library titles.';
+  } finally {
+    loading.value = false;
+    loadingMore.value = false;
+  }
+}
+
+const scheduleSearch = useDebounceFn((val: string) => {
+  debouncedSearch.value = val;
+}, 140);
+
+watch(searchText, (val) => {
+  scheduleSearch(val);
+});
+
+watch(
+  [
+    () => props.libraryId,
+    () => props.virtualLibraryId,
+    debouncedSearch,
+    quickStatus,
+    filterProfileId,
+    filterResolution,
+    filterHdr,
+    filterGenreId,
+    filterTagId,
+    filterYearMin,
+    filterYearMax,
+    startsWith,
+    sortBy,
+    sortDir,
+  ],
+  () => {
+    void fetchBrowse(false);
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [props.libraryId, props.virtualLibraryId],
+  () => {
+    inspectedCard.value = null;
+    selectedIds.value = new Set();
+    selectMode.value = false;
+    startsWith.value = null;
+  },
+);
+
+function resetFilters(): void {
+  searchText.value = '';
+  debouncedSearch.value = '';
+  quickStatus.value = 'all';
+  filterProfileId.value = '';
+  filterResolution.value = '';
+  filterHdr.value = '';
+  filterGenreId.value = '';
+  filterTagId.value = '';
+  filterYearMin.value = '';
+  filterYearMax.value = '';
+  startsWith.value = null;
+}
+
+function toggleSelectCard(targetId: string): void {
+  const next = new Set(selectedIds.value);
+  if (next.has(targetId)) next.delete(targetId);
+  else next.add(targetId);
+  selectedIds.value = next;
+}
+
+function selectAllLoaded(): void {
+  selectedIds.value = new Set(items.value.map((i) => String(i.version_target_id)));
+}
+
+function clearSelection(): void {
+  selectedIds.value = new Set();
+  selectMode.value = false;
+}
+
+async function triggerLibraryScan(): Promise<void> {
+  if (!props.libraryId || !canManage.value) return;
+  scanning.value = true;
+  scanNotice.value = '';
+  try {
+    await scanLibrary(props.libraryId);
+    scanNotice.value = 'Library scan queued — titles will refresh automatically when finished.';
+  } catch (err) {
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Failed to start library scan.';
+  } finally {
+    scanning.value = false;
+  }
+}
+
+// Keyboard navigation in Split Studio
+onKeyStroke(['ArrowDown', 'ArrowUp'], (e) => {
+  if (viewMode.value !== 'split' || items.value.length === 0) return;
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  e.preventDefault();
+  const curIdx = inspectedCard.value
+    ? items.value.findIndex(
+        (c) => String(c.version_target_id) === String(inspectedCard.value?.version_target_id),
+      )
+    : -1;
+  const nextIdx =
+    e.key === 'ArrowDown'
+      ? Math.min(items.value.length - 1, curIdx + 1)
+      : Math.max(0, curIdx - 1);
+  inspectedCard.value = items.value[nextIdx] ?? null;
+});
+
+useSseEvent('scan_completed', () => {
+  scanNotice.value = '';
+  void fetchBrowse(false);
+});
+useSseEvent('media_updated', () => {
+  void fetchBrowse(false);
+});
+
+onMounted(async () => {
+  const [pRes, gRes, tRes] = await Promise.allSettled([
+    listQualityProfiles(),
+    listGenres(),
+    listTags(),
+  ]);
+  if (pRes.status === 'fulfilled') profiles.value = pRes.value;
+  if (gRes.status === 'fulfilled') genres.value = gRes.value;
+  if (tRes.status === 'fulfilled') tags.value = tRes.value;
+});
 </script>
 
 <template>
-  <PlaceholderView />
+  <div class="mx-auto max-w-[1600px] px-4 py-4 sm:px-6 space-y-4">
+    <!-- Command Bar (No duplicate H1 — Topbar owns LIBRARIES / <Name>) -->
+    <CommandBar
+      :metrics="commandMetrics"
+      :secondary-filter-count="secondaryFilterCount"
+      show-secondary-toggle
+    >
+      <template #filters>
+        <div class="flex flex-wrap items-center gap-1">
+          <button
+            v-for="tab in [
+              { id: 'all', label: 'All' },
+              { id: 'available', label: 'Available' },
+              { id: 'upgrades', label: 'Upgrades' },
+              { id: 'missing', label: 'Missing' },
+              { id: 'unmonitored', label: 'Unmonitored' },
+            ] as const"
+            :key="tab.id"
+            type="button"
+            class="h-8 border px-2.5 text-xs font-medium rounded-ui transition-colors cursor-pointer"
+            :class="
+              quickStatus === tab.id
+                ? 'border-accent bg-accent text-accent-fg'
+                : 'border-border bg-card text-muted hover:text-fg hover:bg-obi'
+            "
+            @click="quickStatus = tab.id"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+      </template>
+
+      <template #actions>
+        <!-- Instant Search -->
+        <div class="relative w-full sm:w-48">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+          <input
+            v-model="searchText"
+            type="search"
+            placeholder="Filter titles..."
+            class="h-10 sm:h-8 w-full border border-border bg-card pl-8 pr-2.5 text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none"
+          />
+        </div>
+
+        <!-- Sort -->
+        <div class="flex items-center">
+          <select
+            v-model="sortBy"
+            aria-label="Sort by"
+            class="h-10 sm:h-8 border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-l-ui"
+          >
+            <option value="sort_title">Title</option>
+            <option value="year">Year</option>
+            <option value="added">Added</option>
+            <option value="size">Size</option>
+          </select>
+          <button
+            type="button"
+            :aria-label="sortDir === 'asc' ? 'Ascending' : 'Descending'"
+            class="flex h-10 w-9 sm:h-8 sm:w-8 items-center justify-center border border-l-0 border-border bg-card text-muted hover:text-fg rounded-r-ui cursor-pointer"
+            @click="sortDir = sortDir === 'asc' ? 'desc' : 'asc'"
+          >
+            <ArrowUp v-if="sortDir === 'asc'" class="h-3.5 w-3.5" />
+            <ArrowDown v-else class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <!-- 3-Way View Mode Switcher -->
+        <div class="inline-flex border border-border bg-card rounded-ui overflow-hidden" role="group" aria-label="View mode">
+          <button
+            type="button"
+            title="Obi Shelf"
+            class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center cursor-pointer"
+            :class="viewMode === 'shelf' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
+            @click="viewMode = 'shelf'"
+          >
+            <Grid3x3 class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Split Studio"
+            class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border-l border-border cursor-pointer"
+            :class="viewMode === 'split' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
+            @click="
+              viewMode = 'split';
+              if (!inspectedCard && items.length) inspectedCard = items[0] ?? null;
+            "
+          >
+            <Columns2 class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Ledger Table"
+            class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border-l border-border cursor-pointer"
+            :class="viewMode === 'ledger' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
+            @click="viewMode = 'ledger'"
+          >
+            <Table2 class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <!-- RBAC-gated Actions -->
+        <template v-if="canManage">
+          <button
+            type="button"
+            class="inline-flex h-10 sm:h-8 items-center gap-1.5 border px-2.5 text-xs font-medium rounded-ui cursor-pointer"
+            :class="
+              selectMode
+                ? 'border-accent bg-accent-soft text-accent'
+                : 'border-border bg-card text-fg hover:border-border-strong'
+            "
+            @click="selectMode ? clearSelection() : (selectMode = true)"
+          >
+            <CheckSquare class="h-3.5 w-3.5" />
+            Select
+          </button>
+          <button
+            v-if="libraryId"
+            type="button"
+            :disabled="scanning"
+            class="inline-flex h-10 sm:h-8 items-center gap-1.5 border border-border bg-card px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
+            @click="triggerLibraryScan"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="scanning ? 'animate-spin' : ''" />
+            Scan
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-10 sm:h-8 items-center gap-1.5 bg-accent px-3 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer"
+            @click="addModalOpen = true"
+          >
+            <Plus class="h-3.5 w-3.5" />
+            Add Title
+          </button>
+        </template>
+      </template>
+
+      <!-- Collapsible Secondary Filters -->
+      <template #secondary>
+        <div class="grid gap-3 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-6">
+          <div class="space-y-1">
+            <label class="block micro-label">Quality Profile</label>
+            <select
+              v-model="filterProfileId"
+              class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
+            >
+              <option value="">All Profiles</option>
+              <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
+                {{ p.name }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block micro-label">Resolution</label>
+            <select
+              v-model="filterResolution"
+              class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
+            >
+              <option value="">Any</option>
+              <option v-for="b in facets?.resolutions ?? []" :key="b.value" :value="b.value">
+                {{ b.value }} ({{ b.count }})
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block micro-label">HDR</label>
+            <select
+              v-model="filterHdr"
+              class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
+            >
+              <option value="">Any</option>
+              <option v-for="b in facets?.hdr_formats ?? []" :key="b.value" :value="b.value">
+                {{ b.value }} ({{ b.count }})
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block micro-label">Genre</label>
+            <select
+              v-model="filterGenreId"
+              class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
+            >
+              <option value="">All Genres</option>
+              <option v-for="g in genres" :key="String(g.id)" :value="String(g.id)">
+                {{ g.name }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block micro-label">Tag</label>
+            <select
+              v-model="filterTagId"
+              class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
+            >
+              <option value="">All Tags</option>
+              <option v-for="t in tags" :key="String(t.id)" :value="String(t.id)">
+                {{ t.name }}
+              </option>
+            </select>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block micro-label">Density / Scrubber</label>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-for="d in [1, 2, 3] as const"
+                :key="d"
+                type="button"
+                class="h-8 w-8 border font-mono text-xs rounded-ui cursor-pointer"
+                :class="
+                  density === d
+                    ? 'border-accent bg-accent text-accent-fg'
+                    : 'border-border bg-bg text-muted hover:text-fg'
+                "
+                @click="density = d"
+              >
+                {{ d }}
+              </button>
+              <button
+                type="button"
+                class="h-8 border px-2 font-mono text-[10px] uppercase rounded-ui cursor-pointer"
+                :class="
+                  showScrubber
+                    ? 'border-border-strong bg-obi text-fg'
+                    : 'border-border bg-bg text-muted'
+                "
+                @click="showScrubber = !showScrubber"
+              >
+                A–Z
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+          <div class="flex items-center gap-2">
+            <input
+              v-model="filterYearMin"
+              type="number"
+              placeholder="Year min"
+              class="h-8 w-24 border border-border bg-bg px-2 text-xs text-fg rounded-ui font-mono tabular-nums"
+            />
+            <span class="text-xs text-muted">–</span>
+            <input
+              v-model="filterYearMax"
+              type="number"
+              placeholder="Year max"
+              class="h-8 w-24 border border-border bg-bg px-2 text-xs text-fg rounded-ui font-mono tabular-nums"
+            />
+          </div>
+          <button
+            v-if="hasAnyFilter"
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 text-xs text-muted hover:text-fg cursor-pointer"
+            @click="resetFilters"
+          >
+            <RotateCcw class="h-3.5 w-3.5" />
+            Reset Filters
+          </button>
+        </div>
+      </template>
+
+      <template #banner>
+        <div
+          v-if="scanNotice"
+          class="border border-ok/40 bg-ok-soft px-3 py-2 text-xs text-ok rounded-ui"
+        >
+          {{ scanNotice }}
+        </div>
+        <div
+          v-if="selectMode"
+          class="flex flex-wrap items-center justify-between gap-2 border border-accent/50 bg-accent-soft px-3 py-2 text-xs rounded-ui"
+        >
+          <span class="font-mono font-semibold text-accent tabular-nums">
+            {{ selectedIds.size }} selected
+          </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="h-8 border border-border bg-card px-2.5 text-xs text-fg rounded-ui cursor-pointer"
+              @click="selectAllLoaded"
+            >
+              Select Loaded ({{ items.length }})
+            </button>
+            <button
+              type="button"
+              :disabled="selectedIds.size === 0"
+              class="h-8 bg-accent px-3 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50"
+              @click="massEditOpen = true"
+            >
+              Mass Edit
+            </button>
+            <button
+              type="button"
+              class="h-8 border border-border bg-card px-2.5 text-xs text-muted hover:text-fg rounded-ui cursor-pointer"
+              @click="clearSelection"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      </template>
+    </CommandBar>
+
+    <!-- Error -->
+    <div v-if="errorMsg" role="alert" class="border border-err/50 bg-err-soft px-3.5 py-2.5 text-xs text-err rounded-ui">
+      {{ errorMsg }}
+    </div>
+
+    <!-- Loading Skeletons -->
+    <div v-if="loading && items.length === 0" class="grid gap-3" :class="shelfGridClass">
+      <div
+        v-for="i in 12"
+        :key="i"
+        class="border border-border bg-card rounded-ui overflow-hidden animate-pulse"
+      >
+        <div class="aspect-[2/3] bg-obi" />
+        <div class="p-2.5 space-y-1.5">
+          <div class="h-3 w-3/4 bg-obi rounded-ui" />
+          <div class="h-2.5 w-1/2 bg-obi rounded-ui" />
+        </div>
+      </div>
+    </div>
+
+    <!-- Empty States -->
+    <div
+      v-else-if="!loading && items.length === 0"
+      class="border border-border bg-card p-10 text-center space-y-3 rounded-ui"
+    >
+      <p class="text-sm font-medium text-fg">
+        {{ hasAnyFilter ? 'No titles match the active filters.' : 'This library is empty.' }}
+      </p>
+      <div class="flex flex-wrap items-center justify-center gap-2">
+        <button
+          v-if="hasAnyFilter"
+          type="button"
+          class="inline-flex h-9 items-center gap-1.5 border border-border bg-bg px-3.5 text-xs font-medium text-fg rounded-ui cursor-pointer"
+          @click="resetFilters"
+        >
+          <RotateCcw class="h-3.5 w-3.5" />
+          Reset Filters
+        </button>
+        <template v-else-if="canManage">
+          <button
+            type="button"
+            class="inline-flex h-9 items-center gap-1.5 bg-accent px-4 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer"
+            @click="addModalOpen = true"
+          >
+            <Plus class="h-3.5 w-3.5" />
+            Add Title
+          </button>
+          <button
+            v-if="libraryId"
+            type="button"
+            class="inline-flex h-9 items-center gap-1.5 border border-border bg-bg px-3.5 text-xs font-medium text-fg rounded-ui cursor-pointer"
+            @click="triggerLibraryScan"
+          >
+            <RefreshCw class="h-3.5 w-3.5" />
+            Scan Library
+          </button>
+        </template>
+      </div>
+    </div>
+
+    <!-- VIEW MODE 1: OBI SHELF -->
+    <div v-else-if="viewMode === 'shelf'" class="flex items-start gap-3">
+      <div class="min-w-0 flex-1 space-y-4">
+        <div class="grid" :class="shelfGridClass">
+          <ObiPosterPlate
+            v-for="card in items"
+            :key="String(card.version_target_id)"
+            :title="card.title"
+            :year="card.year"
+            :poster-url="card.poster_url"
+            :media-type="card.media_type"
+            :status="cardTone(card)"
+            :versions="cardVersions(card)"
+            :progress="cardProgress(card)"
+            :monitored="card.monitored"
+            :selectable="selectMode"
+            :checked="selectedIds.has(String(card.version_target_id))"
+            :selected="String(inspectedCard?.version_target_id) === String(card.version_target_id)"
+            @select="inspectedCard = card"
+            @toggle-check="toggleSelectCard(String(card.version_target_id))"
+          />
+        </div>
+      </div>
+
+      <LibraryScrubber
+        v-if="showScrubber && sortBy === 'sort_title'"
+        :buckets="scrubber"
+        :active-letter="startsWith"
+        @pick="startsWith = $event"
+      />
+
+      <div v-if="inspectedCard" class="hidden xl:block w-[380px] shrink-0 sticky top-16">
+        <LibraryQuickInspector
+          :open="true"
+          :card="inspectedCard"
+          mode="docked"
+          :profile-names="profileNames"
+          @close="inspectedCard = null"
+          @updated="fetchBrowse(false)"
+        />
+      </div>
+    </div>
+
+    <!-- VIEW MODE 2: SPLIT STUDIO -->
+    <div v-else-if="viewMode === 'split'" class="grid gap-4 lg:grid-cols-12 items-start">
+      <div class="lg:col-span-7 xl:col-span-7 divide-y divide-border border border-border bg-card rounded-ui">
+        <button
+          v-for="card in items"
+          :key="String(card.version_target_id)"
+          type="button"
+          class="relative flex w-full items-center gap-3 px-3.5 py-2.5 pl-4 text-left transition-colors cursor-pointer"
+          :class="
+            String(inspectedCard?.version_target_id) === String(card.version_target_id)
+              ? 'bg-obi'
+              : 'hover:bg-obi/60'
+          "
+          @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : (inspectedCard = card)"
+        >
+          <span
+            class="absolute inset-y-0 left-0 w-[2px]"
+            :class="{
+              'bg-ok': cardTone(card) === 'ok',
+              'bg-warn': cardTone(card) === 'warn',
+              'bg-err': cardTone(card) === 'err',
+              'bg-muted': cardTone(card) === 'muted',
+            }"
+          />
+          <input
+            v-if="selectMode"
+            type="checkbox"
+            :checked="selectedIds.has(String(card.version_target_id))"
+            class="h-4 w-4 shrink-0 accent-accent pointer-events-none"
+          />
+          <img
+            v-if="card.poster_url"
+            :src="card.poster_url"
+            :alt="card.title"
+            class="h-12 w-8 shrink-0 border border-border object-cover rounded-ui"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="truncate text-xs font-semibold text-fg">{{ card.title }}</span>
+              <span v-if="card.year" class="shrink-0 font-mono text-[11px] text-muted tabular-nums">
+                {{ card.year }}
+              </span>
+            </div>
+            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
+              <span v-if="card.best_resolution" class="border border-border bg-chip px-1.5 py-0.2 text-fg rounded-ui">
+                {{ card.best_hdr ? `${card.best_resolution} ${card.best_hdr}` : card.best_resolution }}
+              </span>
+              <span v-else>{{ cardStatusLabel(card) }}</span>
+              <span v-if="cardProgress(card)" class="tabular-nums">{{ cardProgress(card) }} eps</span>
+            </div>
+          </div>
+          <div class="shrink-0 text-right font-mono text-[11px] text-muted tabular-nums">
+            {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : '—' }}
+          </div>
+        </button>
+      </div>
+
+      <div class="hidden lg:block lg:col-span-5 sticky top-16">
+        <LibraryQuickInspector
+          :open="inspectedCard !== null"
+          :card="inspectedCard"
+          mode="docked"
+          :profile-names="profileNames"
+          @close="inspectedCard = null"
+          @updated="fetchBrowse(false)"
+        />
+      </div>
+    </div>
+
+    <!-- VIEW MODE 3: LEDGER (TABLE on md+, STACKED CARDS on < md) -->
+    <div v-else class="border border-border bg-card rounded-ui overflow-hidden">
+      <!-- Desktop Table -->
+      <div class="hidden md:block overflow-x-auto">
+        <table class="w-full border-collapse text-left text-xs">
+          <thead class="border-b border-border bg-obi font-mono text-[10px] uppercase tracking-wider text-muted">
+            <tr>
+              <th v-if="selectMode" class="w-9 px-3 py-2.5" />
+              <th class="px-3.5 py-2.5">Title</th>
+              <th class="px-3 py-2.5">Quality</th>
+              <th class="px-3 py-2.5">Progress</th>
+              <th class="px-3 py-2.5 text-right">Size</th>
+              <th class="px-3 py-2.5">Status</th>
+              <th class="px-3.5 py-2.5 text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-border">
+            <tr
+              v-for="card in items"
+              :key="String(card.version_target_id)"
+              class="hover:bg-obi/50"
+            >
+              <td v-if="selectMode" class="px-3 py-2">
+                <input
+                  type="checkbox"
+                  :checked="selectedIds.has(String(card.version_target_id))"
+                  class="h-4 w-4 accent-accent cursor-pointer"
+                  @change="toggleSelectCard(String(card.version_target_id))"
+                />
+              </td>
+              <td class="px-3.5 py-2 max-w-xs">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <img
+                    v-if="card.poster_url"
+                    :src="card.poster_url"
+                    :alt="card.title"
+                    class="h-9 w-6 shrink-0 border border-border object-cover rounded-ui"
+                  />
+                  <div class="min-w-0">
+                    <div class="truncate font-semibold text-fg">{{ card.title }}</div>
+                    <div class="font-mono text-[10px] text-muted tabular-nums">
+                      {{ card.year || '—' }} · {{ card.media_type.toUpperCase() }}
+                    </div>
+                  </div>
+                </div>
+              </td>
+              <td class="px-3 py-2 font-mono text-[11px] text-fg">
+                {{ card.best_resolution ? [card.best_resolution, card.best_hdr].filter(Boolean).join(' ') : '—' }}
+              </td>
+              <td class="px-3 py-2 font-mono text-[11px] text-muted tabular-nums">
+                {{ cardProgress(card) ?? `${card.file_count} file${card.file_count === 1 ? '' : 's'}` }}
+              </td>
+              <td class="px-3 py-2 text-right font-mono text-[11px] text-muted tabular-nums">
+                {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : '—' }}
+              </td>
+              <td class="px-3 py-2">
+                <span
+                  class="inline-block border px-1.5 py-0.5 font-mono text-[10px] rounded-ui"
+                  :class="{
+                    'border-ok/40 bg-ok-soft text-ok': cardTone(card) === 'ok',
+                    'border-warn/40 bg-warn-soft text-warn': cardTone(card) === 'warn',
+                    'border-err/40 bg-err-soft text-err': cardTone(card) === 'err',
+                    'border-border bg-chip text-muted': cardTone(card) === 'muted',
+                  }"
+                >
+                  {{ cardStatusLabel(card) }}
+                </span>
+              </td>
+              <td class="px-3.5 py-2 text-right">
+                <button
+                  type="button"
+                  class="h-7 border border-border bg-bg px-2.5 text-[11px] font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer"
+                  @click="inspectedCard = card"
+                >
+                  Inspect
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Mobile Stacked Cards (< md, zero horizontal overflow) -->
+      <div class="divide-y divide-border md:hidden">
+        <div
+          v-for="card in items"
+          :key="String(card.version_target_id)"
+          class="flex items-center justify-between gap-3 p-3"
+        >
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <div class="truncate text-xs font-semibold text-fg">{{ card.title }}</div>
+            <div class="font-mono text-[10px] text-muted tabular-nums">
+              {{ card.year || '—' }} · {{ card.best_resolution || cardStatusLabel(card) }} ·
+              {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : '0 B' }}
+            </div>
+          </div>
+          <button
+            type="button"
+            class="h-9 shrink-0 border border-border bg-bg px-3 text-xs font-medium text-fg rounded-ui cursor-pointer"
+            @click="inspectedCard = card"
+          >
+            Inspect
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Load More -->
+    <div v-if="hasMore" class="flex justify-center pt-2">
+      <button
+        type="button"
+        :disabled="loadingMore"
+        class="inline-flex h-9 items-center gap-2 border border-border bg-card px-5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
+        @click="fetchBrowse(true)"
+      >
+        <Loader2 v-if="loadingMore" class="h-3.5 w-3.5 animate-spin" />
+        Load More ({{ items.length }} / {{ total }})
+      </button>
+    </div>
+
+    <!-- Mobile / Tablet / Ledger Overlay Inspector -->
+    <LibraryQuickInspector
+      :open="showOverlayInspector"
+      :card="inspectedCard"
+      mode="overlay"
+      :profile-names="profileNames"
+      @close="inspectedCard = null"
+      @updated="fetchBrowse(false)"
+    />
+
+    <AddMediaModal
+      :open="addModalOpen"
+      :media-type="currentLibrary?.media_type ?? null"
+      :library-id="libraryId ?? null"
+      @close="addModalOpen = false"
+      @added="fetchBrowse(false)"
+    />
+
+    <MassEditModal
+      :open="massEditOpen"
+      :target-ids="Array.from(selectedIds)"
+      @close="massEditOpen = false"
+      @saved="
+        clearSelection();
+        fetchBrowse(false);
+      "
+    />
+  </div>
 </template>
