@@ -8,7 +8,7 @@
   var PRESETS = ['indigo', 'cobalt', 'gallery', 'brass', 'teal'];
   var MODES = ['dark', 'light', 'system'];
   var RADII = ['sharp', 'subtle', 'soft'];
-  var preset = 'indigo';
+  var preset = 'teal';
   var colorMode = 'dark';
   var radius = 'sharp';
 

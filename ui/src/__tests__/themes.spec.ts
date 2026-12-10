@@ -23,14 +23,14 @@ describe('Modernist Obi Theme Engine', () => {
     window.localStorage.clear();
   });
 
-  it('defaults to indigo dark sharp and applies DOM attributes', () => {
+  it('defaults to teal dark sharp and applies DOM attributes', () => {
     const store = useAppearanceStore();
-    expect(store.preset).toBe('indigo');
+    expect(store.preset).toBe('teal');
     expect(store.colorMode).toBe('dark');
     expect(store.resolvedMode).toBe('dark');
     expect(store.radius).toBe('sharp');
 
-    expect(document.documentElement.getAttribute('data-preset')).toBe('indigo');
+    expect(document.documentElement.getAttribute('data-preset')).toBe('teal');
     expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
     expect(document.documentElement.getAttribute('data-radius')).toBe('sharp');
   });
@@ -78,6 +78,6 @@ describe('Modernist Obi Theme Engine', () => {
     expect(store.preset).toBe(DEFAULT_APPEARANCE.preset);
     expect(store.colorMode).toBe(DEFAULT_APPEARANCE.colorMode);
     expect(store.radius).toBe(DEFAULT_APPEARANCE.radius);
-    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_STORAGE_KEY) || '{}').preset).toBe('indigo');
+    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_STORAGE_KEY) || '{}').preset).toBe('teal');
   });
 });

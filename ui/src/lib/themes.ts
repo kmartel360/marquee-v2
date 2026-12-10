@@ -38,7 +38,7 @@ export interface CornerRadiusDefinition {
 export const APPEARANCE_STORAGE_KEY = 'marquee.appearance.v2';
 
 export const DEFAULT_APPEARANCE: AppearancePreferences = {
-  preset: 'indigo',
+  preset: 'teal',
   colorMode: 'dark',
   radius: 'sharp',
   locale: 'auto',
@@ -47,7 +47,6 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
 export const THEME_PRESETS: ThemePresetDefinition[] = [
   {
     id: 'indigo',
-    isDefault: true,
     nameKey: 'appearance.presets.items.indigo.name',
     descKey: 'appearance.presets.items.indigo.desc',
     dark: {
@@ -132,6 +131,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
   },
   {
     id: 'teal',
+    isDefault: true,
     nameKey: 'appearance.presets.items.teal.name',
     descKey: 'appearance.presets.items.teal.desc',
     dark: {
