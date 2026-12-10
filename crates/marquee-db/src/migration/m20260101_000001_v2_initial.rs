@@ -503,6 +503,16 @@ async fn create_quality_base_tables(manager: &SchemaManager<'_>) -> Result<(), D
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_quality_profiles_source_ext",
+        QualityProfiles::Table,
+        vec![
+            QualityProfiles::Source.into_iden(),
+            QualityProfiles::ExternalId.into_iden(),
+        ],
+    )
+    .await?;
 
     // 13. quality_profile_items
     manager
@@ -567,6 +577,16 @@ async fn create_quality_base_tables(manager: &SchemaManager<'_>) -> Result<(), D
                 .to_owned(),
         )
         .await?;
+    create_idx(
+        manager,
+        "idx_custom_formats_source_ext",
+        CustomFormats::Table,
+        vec![
+            CustomFormats::Source.into_iden(),
+            CustomFormats::ExternalId.into_iden(),
+        ],
+    )
+    .await?;
 
     // 15. quality_profile_format_scores
     manager
@@ -939,6 +959,13 @@ async fn create_catalog_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr>
         vec![CollectionParts::MediaItemId.into_iden()],
     )
     .await?;
+    create_idx(
+        manager,
+        "idx_collection_parts_tmdb",
+        CollectionParts::Table,
+        vec![CollectionParts::TmdbMovieId.into_iden()],
+    )
+    .await?;
 
     // 24. movie_details
     manager
@@ -1239,6 +1266,8 @@ async fn create_catalog_tables(manager: &SchemaManager<'_>) -> Result<(), DbErr>
     create_idx(manager, "idx_anime_map_mal", AnimeIdMappings::Table, vec![AnimeIdMappings::MalId.into_iden()]).await?;
     create_idx(manager, "idx_anime_map_tmdb", AnimeIdMappings::Table, vec![AnimeIdMappings::TmdbId.into_iden()]).await?;
     create_idx(manager, "idx_anime_map_tvdb", AnimeIdMappings::Table, vec![AnimeIdMappings::TvdbId.into_iden()]).await?;
+    create_idx(manager, "idx_anime_map_imdb", AnimeIdMappings::Table, vec![AnimeIdMappings::ImdbId.into_iden()]).await?;
+    create_idx(manager, "idx_anime_map_source", AnimeIdMappings::Table, vec![AnimeIdMappings::Source.into_iden()]).await?;
 
     Ok(())
 }
@@ -1271,6 +1300,7 @@ async fn create_target_and_file_tables(manager: &SchemaManager<'_>) -> Result<()
                 .col(ColumnDef::new(VersionTargets::BestResolution).string_len(32).null())
                 .col(ColumnDef::new(VersionTargets::BestHdr).string_len(32).null())
                 .col(ColumnDef::new(VersionTargets::CutoffMet).boolean().not_null().default(false))
+                .col(col_ts_null(VersionTargets::LastSearchedAt))
                 .col(col_ts(VersionTargets::CreatedAt))
                 .col(col_ts(VersionTargets::UpdatedAt))
                 .check(Expr::cust("minimum_availability IN ('announced', 'in_cinemas', 'released')"))
@@ -1914,6 +1944,7 @@ async fn create_acquisition_and_policy_tables(manager: &SchemaManager<'_>) -> Re
                 .col(ColumnDef::new(PendingDelayedGrabs::Protocol).string_len(16).not_null())
                 .col(ColumnDef::new(PendingDelayedGrabs::ReleaseTitle).string_len(512).not_null())
                 .col(ColumnDef::new(PendingDelayedGrabs::DownloadUrlEnc).text().not_null())
+                .col(ColumnDef::new(PendingDelayedGrabs::InfoHash).string_len(128).null())
                 .col(ColumnDef::new(PendingDelayedGrabs::Quality).string_len(64).null())
                 .col(ColumnDef::new(PendingDelayedGrabs::CustomFormatScore).integer().null())
                 .col(ColumnDef::new(PendingDelayedGrabs::SizeBytes).big_integer().null())
@@ -2833,6 +2864,7 @@ enum VersionTargets {
     BestResolution,
     BestHdr,
     CutoffMet,
+    LastSearchedAt,
     CreatedAt,
     UpdatedAt,
 }
@@ -3084,6 +3116,7 @@ enum PendingDelayedGrabs {
     Protocol,
     ReleaseTitle,
     DownloadUrlEnc,
+    InfoHash,
     Quality,
     CustomFormatScore,
     SizeBytes,

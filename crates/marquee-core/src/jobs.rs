@@ -1017,7 +1017,8 @@ fn schedule_queue_class(task_key: &str) -> QueueClass {
         | "anime_mapping_sync"
         | "metadata_refresh"
         | "collection_sync"
-        | "completed_download_handling" => QueueClass::ExternalApi,
+        | "completed_download_handling"
+        | "process_delayed_grabs" => QueueClass::ExternalApi,
         _ => QueueClass::Fast,
     }
 }

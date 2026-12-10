@@ -110,6 +110,7 @@ const DEFAULT_SCHEDULES: &[(&str, i32)] = &[
     ("config_backup", 86_400),
     ("recycle_bin_cleanup", 86_400),
     ("completed_download_handling", 60),
+    ("process_delayed_grabs", 60),
     ("rss_sync", 900),
     ("missing_upgrade_sweep", 3600),
     ("profile_sync", 86_400),

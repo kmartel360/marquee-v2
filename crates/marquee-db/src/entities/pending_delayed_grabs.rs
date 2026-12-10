@@ -14,6 +14,7 @@ pub struct Model {
     pub protocol: String,
     pub release_title: String,
     pub download_url_enc: String,
+    pub info_hash: Option<String>,
     pub quality: Option<String>,
     pub custom_format_score: Option<i32>,
     pub size_bytes: Option<i64>,

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
     sea_query::{Expr, Func},
 };
 use serde::Serialize;
@@ -11,12 +11,14 @@ use serde::Serialize;
 use marquee_db::{
     DbPools,
     entities::{
-        delay_profile_tags, library_default_tags, release_profile_tags, tags, version_target_tags,
+        delay_profile_tags, library_default_tags, release_profile_tags, release_profiles, tags,
+        version_target_tags,
     },
 };
 use marquee_domain::TagId;
 
 use crate::error::{CoreError, is_unique_violation};
+use crate::quality::QualityService;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TagSummary {
@@ -49,11 +51,17 @@ pub fn normalize_tag_name(raw: &str) -> Result<String, CoreError> {
 #[derive(Clone)]
 pub struct TagService {
     db: DbPools,
+    quality: Option<QualityService>,
 }
 
 impl TagService {
     pub fn new(db: DbPools) -> Self {
-        Self { db }
+        Self { db, quality: None }
+    }
+
+    pub fn with_quality(mut self, quality: QualityService) -> Self {
+        self.quality = Some(quality);
+        self
     }
 
     pub async fn list(&self) -> Result<Vec<TagSummary>, CoreError> {
@@ -202,6 +210,33 @@ impl TagService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let rp_links = release_profile_tags::Entity::find()
+                        .filter(release_profile_tags::Column::TagId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    if !rp_links.is_empty() {
+                        let rp_ids: Vec<i64> =
+                            rp_links.into_iter().map(|r| r.release_profile_id).collect();
+                        let enabled_rps = release_profiles::Entity::find()
+                            .filter(release_profiles::Column::Id.is_in(rp_ids))
+                            .filter(release_profiles::Column::Enabled.eq(true))
+                            .all(tx)
+                            .await?;
+                        for rp in enabled_rps {
+                            let tag_count = release_profile_tags::Entity::find()
+                                .filter(release_profile_tags::Column::ReleaseProfileId.eq(rp.id))
+                                .count(tx)
+                                .await?;
+                            if tag_count <= 1 {
+                                return Err(CoreError::Conflict(format!(
+                                    "Cannot delete tag {}: it is the sole tag on enabled release profile '{}'",
+                                    id.as_i64(),
+                                    rp.name
+                                )));
+                            }
+                        }
+                    }
+
                     let res = tags::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
                     if res.rows_affected == 0 {
                         return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
@@ -209,7 +244,12 @@ impl TagService {
                     Ok(())
                 })
             })
-            .await
+            .await?;
+
+        if let Some(ref quality) = self.quality {
+            quality.invalidate_ruleset();
+        }
+        Ok(())
     }
 }
 

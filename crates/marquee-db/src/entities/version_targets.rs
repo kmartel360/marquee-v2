@@ -26,6 +26,7 @@ pub struct Model {
     pub best_resolution: Option<String>,
     pub best_hdr: Option<String>,
     pub cutoff_met: bool,
+    pub last_searched_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

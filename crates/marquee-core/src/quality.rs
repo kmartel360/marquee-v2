@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -6,12 +6,13 @@ use chrono::{DateTime, Utc};
 use marquee_domain::quality::{
     CompiledRuleset, CustomFormat, FormatCondition, QualityProfile, QualityTierConfig,
     ReleaseEvaluation, ReleaseProfileRule, ScoreContext, SimpleProfileConfig,
-    categorize_custom_format, compiled::CompileWarning, preset_size_limits,
+    categorize_custom_format, compiled::CompileWarning, effective_quality_rank, preset_size_limits,
     release_profiles as rp_domain, score_release_with_context,
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, JobId, ProfileMode, ProfileSyncSourceId,
-    QualityDefinitionId, QualityProfileId, QueueClass, ReleaseProfileId, TagId, VirtualMediaType,
+    QualityDefinitionId, QualityProfileId, QueueClass, ReleaseProfileId, TagId, VersionTargetId,
+    VirtualMediaType,
 };
 use marquee_integrations::http::validate_base_url;
 use marquee_integrations::quality_sync::{CatalogKind, QualitySyncResult};
@@ -27,8 +28,9 @@ use marquee_db::DbPools;
 use marquee_db::entities::{
     custom_formats, delay_profile_tags, delay_profiles, profile_sync_sources, quality_definitions,
     quality_profile_format_scores, quality_profile_items, quality_profiles, release_profile_tags,
-    release_profiles, tags,
+    release_profiles, tags, version_targets,
 };
+use marquee_db::rollups::recompute_target_rollups;
 
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::jobs::{EnqueueJobRequest, JobEngine};
@@ -278,16 +280,17 @@ impl QualityService {
         }
 
         let epoch = self.ruleset_epoch.load(Ordering::Acquire);
-        let conn = self.db.read().conn();
+        let rtx = self.db.read().conn().begin().await?;
         let cfs = custom_formats::Entity::find()
             .order_by_asc(custom_formats::Column::Id)
-            .all(conn)
+            .all(&rtx)
             .await?;
         let rps = release_profiles::Entity::find()
             .order_by_asc(release_profiles::Column::Id)
-            .all(conn)
+            .all(&rtx)
             .await?;
-        let rp_tags = release_profile_tags::Entity::find().all(conn).await?;
+        let rp_tags = release_profile_tags::Entity::find().all(&rtx).await?;
+        rtx.commit().await?;
 
         let mut rp_tag_map: HashMap<i64, Vec<TagId>> = HashMap::new();
         for join in rp_tags {
@@ -417,7 +420,18 @@ impl QualityService {
         &self,
         preset: &str,
     ) -> Result<Vec<QualityDefinitionView>, CoreError> {
-        let limits = preset_size_limits(preset);
+        let normalized_preset = match preset.trim().to_ascii_lowercase().as_str() {
+            "minimal" => "minimal",
+            "balanced" => "balanced",
+            "remux" => "remux",
+            _ => {
+                return Err(CoreError::validation(
+                    "size limit preset must be 'minimal', 'balanced', or 'remux'",
+                    Some("preset"),
+                ));
+            }
+        };
+        let limits = preset_size_limits(normalized_preset);
         self.db
             .write_tx(|tx| {
                 let tiers = limits.tiers.clone();
@@ -428,9 +442,18 @@ impl QualityService {
                             .one(tx)
                             .await?
                         {
+                            let clamped_pref = existing
+                                .preferred_mb_per_min
+                                .filter(|v| v.is_finite())
+                                .map(|v| {
+                                    let lower_clamped = v.max(tier.min_mb_per_min);
+                                    tier.max_mb_per_min
+                                        .map_or(lower_clamped, |max| lower_clamped.min(max))
+                                });
                             let mut active: quality_definitions::ActiveModel = existing.into();
                             active.min_mb_per_min = Set(tier.min_mb_per_min);
                             active.max_mb_per_min = Set(tier.max_mb_per_min);
+                            active.preferred_mb_per_min = Set(clamped_pref);
                             active.update(tx).await?;
                         } else {
                             quality_definitions::ActiveModel {
@@ -603,6 +626,10 @@ impl QualityService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let referencing_targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::QualityProfileId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?;
                     let res = quality_profiles::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
                         .await?;
@@ -612,10 +639,20 @@ impl QualityService {
                             id.as_i64()
                         )));
                     }
+                    for target in referencing_targets {
+                        recompute_target_rollups(
+                            tx,
+                            VersionTargetId::new(target.id),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    }
                     Ok::<_, CoreError>(())
                 })
             })
             .await?;
+        self.invalidate_ruleset();
         Ok(())
     }
 
@@ -992,7 +1029,7 @@ impl QualityService {
                         clear_default_delay_profile(tx, None).await?;
                     }
                     let saved = delay_profiles::ActiveModel {
-                        name: Set(clean.name),
+                        name: Set(clean.name.clone()),
                         priority: Set(clean.priority),
                         enabled: Set(clean.enabled),
                         is_default: Set(clean.is_default),
@@ -1008,7 +1045,17 @@ impl QualityService {
                         ..Default::default()
                     }
                     .insert(tx)
-                    .await?;
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(format!(
+                                "Delay profile '{}' already exists",
+                                clean.name
+                            ))
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
 
                     for tid in clean.tag_ids {
                         delay_profile_tags::ActiveModel {
@@ -1059,7 +1106,7 @@ impl QualityService {
                     }
 
                     let mut active: delay_profiles::ActiveModel = existing.into();
-                    active.name = Set(clean.name);
+                    active.name = Set(clean.name.clone());
                     active.priority = Set(clean.priority);
                     active.enabled = Set(clean.enabled);
                     active.is_default = Set(clean.is_default);
@@ -1071,7 +1118,16 @@ impl QualityService {
                     active.bypass_if_highest_quality = Set(clean.bypass_if_highest_quality);
                     active.bypass_if_above_cf_score = Set(clean.bypass_if_above_cf_score);
                     active.updated_at = Set(now);
-                    active.update(tx).await?;
+                    active.update(tx).await.map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(format!(
+                                "Delay profile '{}' already exists",
+                                clean.name
+                            ))
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
 
                     delay_profile_tags::Entity::delete_many()
                         .filter(delay_profile_tags::Column::DelayProfileId.eq(id.as_i64()))
@@ -1231,125 +1287,162 @@ impl QualityService {
         bundle: &QualitySyncResult,
     ) -> Result<SyncApplySummary, CoreError> {
         let now = Utc::now().fixed_offset();
-        let (cf_count, profile_ids) = self
+        let (cf_count, profile_ids, recompute_ids) = self
             .db
             .write_tx(|tx| {
                 let bundle = bundle.clone();
                 Box::pin(async move {
                     let mut ext_id_to_cf_id: HashMap<String, i64> = HashMap::new();
                     let existing_cfs = custom_formats::Entity::find().all(tx).await?;
-                    for row in &existing_cfs {
+                    let mut cf_by_source_ext: HashMap<(String, String), custom_formats::Model> =
+                        HashMap::new();
+                    let mut cf_by_source_name: HashMap<(String, String), custom_formats::Model> =
+                        HashMap::new();
+                    let mut cf_names_in_use: HashSet<String> = HashSet::new();
+                    for row in existing_cfs {
+                        cf_names_in_use.insert(row.name.clone());
                         if let Some(ref ext) = row.external_id {
                             ext_id_to_cf_id.insert(format!("{}:{}", row.source, ext), row.id);
                             ext_id_to_cf_id.entry(ext.clone()).or_insert(row.id);
+                            cf_by_source_ext
+                                .insert((row.source.clone(), ext.clone()), row.clone());
                         }
+                        cf_by_source_name.insert((row.source.clone(), row.name.clone()), row);
                     }
 
                     let mut cf_upserted = 0usize;
+                    let mut touched_cf_ids: Vec<i64> = Vec::new();
                     for cf in bundle.custom_formats {
-                        let name = cf.name.trim();
-                        if name.is_empty() || name.len() > 128 {
+                        let raw_name = cf.name.trim();
+                        if raw_name.is_empty() {
                             continue;
                         }
+                        let name = truncate_chars(raw_name, 128);
+                        let source = normalize_sync_source_col(&cf.source);
                         let cond_json = serde_json::to_string(&cf.conditions)
                             .map_err(|e| CoreError::Internal(e.into()))?;
                         let ext_opt = (!cf.external_id.trim().is_empty())
-                            .then(|| cf.external_id.trim().to_string());
+                            .then(|| truncate_chars(cf.external_id.trim(), 128));
 
-                        let matched = if let Some(ref ext) = ext_opt {
-                            custom_formats::Entity::find()
-                                .filter(custom_formats::Column::Source.eq(&cf.source))
-                                .filter(custom_formats::Column::ExternalId.eq(ext))
-                                .one(tx)
-                                .await?
-                        } else {
-                            None
-                        };
-                        let matched = match matched {
-                            Some(row) => Some(row),
-                            None => custom_formats::Entity::find()
-                                .filter(custom_formats::Column::Name.eq(name))
-                                .one(tx)
-                                .await?,
-                        };
+                        let matched = ext_opt
+                            .as_ref()
+                            .and_then(|ext| {
+                                cf_by_source_ext
+                                    .get(&(source.clone(), ext.clone()))
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                cf_by_source_name
+                                    .get(&(source.clone(), name.clone()))
+                                    .cloned()
+                            });
 
-                        let cf_id = if let Some(existing) = matched {
-                            // If matched by (source, external_id), avoid colliding with another row that owns `name`.
-                            let name_conflict = custom_formats::Entity::find()
-                                .filter(custom_formats::Column::Name.eq(name))
-                                .filter(custom_formats::Column::Id.ne(existing.id))
-                                .one(tx)
-                                .await?
-                                .is_some();
-                            let effective_name = if name_conflict {
-                                existing.name.clone()
-                            } else {
-                                name.to_string()
-                            };
+                        let (cf_id, saved_model) = if let Some(existing) = matched {
+                            let mut effective_name = name.clone();
+                            if effective_name != existing.name
+                                && cf_names_in_use.contains(&effective_name)
+                            {
+                                effective_name = existing.name.clone();
+                            }
+                            if effective_name != existing.name {
+                                cf_names_in_use.remove(&existing.name);
+                                cf_names_in_use.insert(effective_name.clone());
+                            }
                             let mut active: custom_formats::ActiveModel = existing.into();
                             active.name = Set(effective_name);
                             active.description = Set(cf.description.clone());
                             active.include_when_renaming = Set(cf.include_when_renaming);
                             active.conditions_json = Set(cond_json);
-                            active.source = Set(cf.source.clone());
+                            active.source = Set(source.clone());
                             active.external_id = Set(ext_opt.clone());
                             active.updated_at = Set(now);
-                            active.update(tx).await?.id
+                            let saved = active.update(tx).await?;
+                            (saved.id, saved)
                         } else {
-                            custom_formats::ActiveModel {
-                                name: Set(name.to_string()),
+                            let effective_name = if cf_names_in_use.contains(&name) {
+                                let candidate =
+                                    disambiguate_sync_name(&name, &source, 128);
+                                if cf_names_in_use.contains(&candidate) {
+                                    continue;
+                                }
+                                candidate
+                            } else {
+                                name.clone()
+                            };
+                            cf_names_in_use.insert(effective_name.clone());
+                            let saved = custom_formats::ActiveModel {
+                                name: Set(effective_name),
                                 description: Set(cf.description.clone()),
                                 include_when_renaming: Set(cf.include_when_renaming),
                                 conditions_json: Set(cond_json),
-                                source: Set(cf.source.clone()),
+                                source: Set(source.clone()),
                                 external_id: Set(ext_opt.clone()),
                                 created_at: Set(now),
                                 updated_at: Set(now),
                                 ..Default::default()
                             }
                             .insert(tx)
-                            .await?
-                            .id
+                            .await?;
+                            (saved.id, saved)
                         };
 
+                        cf_by_source_name.insert(
+                            (source.clone(), saved_model.name.clone()),
+                            saved_model.clone(),
+                        );
                         if let Some(ext) = ext_opt {
-                            ext_id_to_cf_id.insert(format!("{}:{}", cf.source, ext), cf_id);
-                            ext_id_to_cf_id.insert(ext, cf_id);
+                            ext_id_to_cf_id.insert(format!("{source}:{ext}"), cf_id);
+                            ext_id_to_cf_id.insert(ext.clone(), cf_id);
+                            cf_by_source_ext.insert((source, ext), saved_model);
                         }
+                        touched_cf_ids.push(cf_id);
                         cf_upserted += 1;
+                    }
+
+                    let existing_profiles = quality_profiles::Entity::find().all(tx).await?;
+                    let mut prof_by_source_ext: HashMap<(String, String), quality_profiles::Model> =
+                        HashMap::new();
+                    let mut prof_by_source_name: HashMap<(String, String), quality_profiles::Model> =
+                        HashMap::new();
+                    let mut prof_names_in_use: HashSet<String> = HashSet::new();
+                    for row in existing_profiles {
+                        prof_names_in_use.insert(row.name.clone());
+                        if let Some(ref ext) = row.external_id {
+                            prof_by_source_ext
+                                .insert((row.source.clone(), ext.clone()), row.clone());
+                        }
+                        prof_by_source_name.insert((row.source.clone(), row.name.clone()), row);
                     }
 
                     let mut profile_ids = Vec::with_capacity(bundle.profiles.len());
                     for prof in bundle.profiles {
-                        let name = prof.name.trim();
-                        if name.is_empty() || name.len() > 128 {
+                        let raw_name = prof.name.trim();
+                        if raw_name.is_empty() {
                             continue;
                         }
+                        let name = truncate_chars(raw_name, 128);
+                        let source = normalize_sync_source_col(&prof.source);
                         let norm_media = normalize_profile_media_type(&prof.media_type);
                         let ext_opt = (!prof.external_id.trim().is_empty())
-                            .then(|| prof.external_id.trim().to_string());
+                            .then(|| truncate_chars(prof.external_id.trim(), 128));
 
-                        let matched = if let Some(ref ext) = ext_opt {
-                            quality_profiles::Entity::find()
-                                .filter(quality_profiles::Column::Source.eq(&prof.source))
-                                .filter(quality_profiles::Column::ExternalId.eq(ext))
-                                .one(tx)
-                                .await?
-                        } else {
-                            None
-                        };
-                        let matched = match matched {
-                            Some(row) => Some(row),
-                            None => quality_profiles::Entity::find()
-                                .filter(quality_profiles::Column::Name.eq(name))
-                                .one(tx)
-                                .await?,
-                        };
+                        let matched = ext_opt
+                            .as_ref()
+                            .and_then(|ext| {
+                                prof_by_source_ext
+                                    .get(&(source.clone(), ext.clone()))
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                prof_by_source_name
+                                    .get(&(source.clone(), name.clone()))
+                                    .cloned()
+                            });
 
                         let mut clean_scores: BTreeMap<CustomFormatId, i32> = BTreeMap::new();
                         for (ext_key, score) in &prof.format_scores {
                             let resolved = ext_id_to_cf_id
-                                .get(&format!("{}:{ext_key}", prof.source))
+                                .get(&format!("{source}:{ext_key}"))
                                 .or_else(|| ext_id_to_cf_id.get(ext_key))
                                 .copied();
                             if let Some(cf_id) = resolved {
@@ -1361,36 +1454,49 @@ impl QualityService {
                         let cutoff_quality = if prof.cutoff_quality.trim().is_empty() {
                             "Bluray-1080p".to_string()
                         } else {
-                            prof.cutoff_quality.trim().to_string()
+                            truncate_chars(prof.cutoff_quality.trim(), 64)
                         };
 
-                        let profile_id = if let Some(existing) = matched {
-                            let name_conflict = quality_profiles::Entity::find()
-                                .filter(quality_profiles::Column::Name.eq(name))
-                                .filter(quality_profiles::Column::Id.ne(existing.id))
-                                .one(tx)
-                                .await?
-                                .is_some();
-                            let effective_name = if name_conflict {
-                                existing.name.clone()
-                            } else {
-                                name.to_string()
-                            };
+                        let (profile_id, saved_prof) = if let Some(existing) = matched {
+                            let mut effective_name = name.clone();
+                            if effective_name != existing.name
+                                && prof_names_in_use.contains(&effective_name)
+                            {
+                                effective_name = existing.name.clone();
+                            }
+                            if effective_name != existing.name {
+                                prof_names_in_use.remove(&existing.name);
+                                prof_names_in_use.insert(effective_name.clone());
+                            }
                             let mut active: quality_profiles::ActiveModel = existing.into();
                             active.name = Set(effective_name);
                             active.media_type = Set(norm_media.as_str().to_string());
+                            active.mode = Set(ProfileMode::Advanced.as_str().to_string());
                             active.upgrade_allowed = Set(prof.upgrade_allowed);
                             active.cutoff_quality = Set(cutoff_quality);
                             active.min_format_score = Set(prof.min_format_score);
                             active.cutoff_format_score = Set(prof.cutoff_format_score);
                             active.min_upgrade_increment = Set(prof.min_upgrade_increment.max(1));
-                            active.source = Set(prof.source.clone());
-                            active.external_id = Set(ext_opt);
+                            active.simple_config_json = Set(None);
+                            active.source = Set(source.clone());
+                            active.external_id = Set(ext_opt.clone());
                             active.updated_at = Set(now);
-                            active.update(tx).await?.id
+                            let saved = active.update(tx).await?;
+                            (saved.id, saved)
                         } else {
-                            quality_profiles::ActiveModel {
-                                name: Set(name.to_string()),
+                            let effective_name = if prof_names_in_use.contains(&name) {
+                                let candidate =
+                                    disambiguate_sync_name(&name, &source, 128);
+                                if prof_names_in_use.contains(&candidate) {
+                                    continue;
+                                }
+                                candidate
+                            } else {
+                                name.clone()
+                            };
+                            prof_names_in_use.insert(effective_name.clone());
+                            let saved = quality_profiles::ActiveModel {
+                                name: Set(effective_name),
                                 media_type: Set(norm_media.as_str().to_string()),
                                 mode: Set(ProfileMode::Advanced.as_str().to_string()),
                                 upgrade_allowed: Set(prof.upgrade_allowed),
@@ -1399,21 +1505,48 @@ impl QualityService {
                                 cutoff_format_score: Set(prof.cutoff_format_score),
                                 min_upgrade_increment: Set(prof.min_upgrade_increment.max(1)),
                                 simple_config_json: Set(None),
-                                source: Set(prof.source.clone()),
-                                external_id: Set(ext_opt),
+                                source: Set(source.clone()),
+                                external_id: Set(ext_opt.clone()),
                                 created_at: Set(now),
                                 updated_at: Set(now),
                                 ..Default::default()
                             }
                             .insert(tx)
-                            .await?
-                            .id
+                            .await?;
+                            (saved.id, saved)
                         };
+
+                        prof_by_source_name.insert(
+                            (source.clone(), saved_prof.name.clone()),
+                            saved_prof.clone(),
+                        );
+                        if let Some(ext) = ext_opt {
+                            prof_by_source_ext.insert((source, ext), saved_prof);
+                        }
 
                         replace_profile_children(tx, profile_id, &clean_qualities, &clean_scores)
                             .await?;
                         profile_ids.push(QualityProfileId::new(profile_id));
                     }
+
+                    let mut recompute_set: BTreeSet<i64> =
+                        profile_ids.iter().map(|p| p.as_i64()).collect();
+                    if !touched_cf_ids.is_empty() {
+                        let ref_rows = quality_profile_format_scores::Entity::find()
+                            .filter(
+                                quality_profile_format_scores::Column::CustomFormatId
+                                    .is_in(touched_cf_ids),
+                            )
+                            .all(tx)
+                            .await?;
+                        for row in ref_rows {
+                            recompute_set.insert(row.quality_profile_id);
+                        }
+                    }
+                    let recompute_ids: Vec<QualityProfileId> = recompute_set
+                        .into_iter()
+                        .map(QualityProfileId::new)
+                        .collect();
 
                     if let Some(src_id) = source_id
                         && let Some(src) = profile_sync_sources::Entity::find_by_id(src_id.as_i64())
@@ -1439,14 +1572,14 @@ impl QualityService {
                         active.update(tx).await?;
                     }
 
-                    Ok::<_, CoreError>((cf_upserted, profile_ids))
+                    Ok::<_, CoreError>((cf_upserted, profile_ids, recompute_ids))
                 })
             })
             .await?;
 
         self.invalidate_ruleset();
         let mut recompute_job_ids = Vec::new();
-        for pid in &profile_ids {
+        for pid in &recompute_ids {
             if let Ok(Some(jid)) = self.enqueue_profile_cutoff_recompute(*pid).await {
                 recompute_job_ids.push(jid);
             }
@@ -1506,8 +1639,31 @@ pub fn profile_view_to_domain(view: &QualityProfileView) -> QualityProfile {
         format_scores: view.format_scores.clone(),
         source: view.source.clone(),
         external_id: view.external_id.clone(),
-        simple_config: view.simple_config.clone(),
+        simple_config: if view.mode == ProfileMode::Simple {
+            view.simple_config.clone()
+        } else {
+            None
+        },
     }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+fn normalize_sync_source_col(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "trash".to_string()
+    } else {
+        truncate_chars(trimmed, 32)
+    }
+}
+
+fn disambiguate_sync_name(name: &str, source: &str, max_chars: usize) -> String {
+    let suffix = format!(" ({})", truncate_chars(source, 20));
+    let prefix_cap = max_chars.saturating_sub(suffix.chars().count());
+    format!("{}{}", truncate_chars(name, prefix_cap), suffix)
 }
 
 fn normalize_profile_media_type(raw: &str) -> VirtualMediaType {
@@ -1658,10 +1814,13 @@ async fn hydrate_profiles(
             .mode
             .parse::<ProfileMode>()
             .unwrap_or(ProfileMode::Advanced);
-        let simple_config = row
-            .simple_config_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<SimpleProfileConfig>(s).ok());
+        let simple_config = if mode == ProfileMode::Simple {
+            row.simple_config_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<SimpleProfileConfig>(s).ok())
+        } else {
+            None
+        };
         out.push(QualityProfileView {
             id: QualityProfileId::new(row.id),
             name: row.name,
@@ -1859,10 +2018,19 @@ fn validate_profile_input(
     }
     input.qualities = clean_qualities;
 
+    if effective_quality_rank(&input.qualities, &input.cutoff_quality).is_none() {
+        return Err(CoreError::validation(
+            "cutoff_quality must match one of the configured quality tiers or groups",
+            Some("cutoff_quality"),
+        ));
+    }
+
     if input.mode == ProfileMode::Simple {
         let cfg = input.simple_config.get_or_insert_with(SimpleProfileConfig::default);
         cfg.enabled = true;
         validate_simple_config(cfg)?;
+    } else {
+        input.simple_config = None;
     }
 
     Ok(input)

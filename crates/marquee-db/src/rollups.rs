@@ -1,19 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    Set, sea_query::Expr,
 };
 
-use marquee_domain::VersionTargetId;
+use marquee_domain::{CustomFormatId, QualityProfileId, VersionTargetId};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{
-    CompiledRuleset, QualityProfile, ScoreContext, effective_quality_rank, resolve_quality_name,
-    score_release_with_context,
+    CompiledRuleset, QualityProfile, QualityTierConfig, ScoreContext, SimpleProfileConfig,
+    effective_quality_rank, resolve_quality_name, score_release_with_context,
 };
 
 use crate::entities::{
-    media_file_episodes, media_files, media_items, version_target_episodes, version_targets,
+    media_file_episodes, media_files, media_items, quality_profile_format_scores,
+    quality_profile_items, quality_profiles, version_target_episodes, version_targets,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +44,17 @@ fn resolution_rank(raw: &str) -> u8 {
 
 fn hdr_rank(raw: &str) -> u8 {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower == "dv" || lower.contains("dolby vision") || lower.contains("dovi") {
+    let has_dv = lower == "dv"
+        || lower.starts_with("dv ")
+        || lower.starts_with("dv/")
+        || lower.starts_with("dv+")
+        || lower.ends_with(" dv")
+        || lower.contains(" dv ")
+        || lower.contains(" dv/")
+        || lower.contains(" dv+")
+        || lower.contains("dolby vision")
+        || lower.contains("dovi");
+    if has_dv {
         5
     } else if lower.contains("hdr10+") || lower.contains("hdr10plus") {
         4
@@ -55,6 +67,27 @@ fn hdr_rank(raw: &str) -> u8 {
     } else {
         0
     }
+}
+
+fn compute_file_cf_score(
+    file: &media_files::Model,
+    runtime_mins: Option<i32>,
+    original_language: Option<&str>,
+    profile: &QualityProfile,
+    ruleset: &CompiledRuleset,
+) -> i32 {
+    let source_name = file
+        .original_filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&file.relative_path);
+    let ctx = ScoreContext {
+        size_bytes: u64::try_from(file.size_bytes).ok().filter(|&s| s > 0),
+        runtime_mins,
+        original_language,
+        ..Default::default()
+    };
+    score_release_with_context(source_name, profile, ruleset, &ctx).custom_format_score
 }
 
 fn file_meets_cutoff(
@@ -101,39 +134,88 @@ fn file_meets_cutoff(
     }
 
     let Some(cutoff_rank) = effective_quality_rank(&profile.qualities, &profile.cutoff_quality) else {
-        return true;
+        return false;
     };
 
-    if file_rank < cutoff_rank {
-        return true;
-    }
+    // Lower rank index = higher quality. Any file below cutoff quality does not meet cutoff.
     if file_rank > cutoff_rank {
         return false;
     }
 
     let file_score = match file.custom_format_score {
         Some(score) => score,
-        None => {
-            if let Some(rs) = ruleset {
-                let source_name = file
-                    .original_filename
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&file.relative_path);
-                let ctx = ScoreContext {
-                    size_bytes: u64::try_from(file.size_bytes).ok().filter(|&s| s > 0),
-                    runtime_mins,
-                    original_language,
-                    ..Default::default()
-                };
-                score_release_with_context(source_name, profile, rs, &ctx).custom_format_score
-            } else {
-                0
-            }
-        }
+        None => ruleset
+            .map(|rs| compute_file_cf_score(file, runtime_mins, original_language, profile, rs))
+            .unwrap_or(0),
     };
 
     file_score >= profile.effective_cutoff_format_score()
+}
+
+/// Load a complete domain [`QualityProfile`] inside an active database transaction.
+///
+/// Only profiles with `mode == "simple"` receive `simple_config` so switching a profile
+/// from `simple` to `advanced` never leaks stale simple rules during cutoff or upgrade checks.
+pub async fn load_domain_quality_profile_in_tx(
+    tx: &DatabaseTransaction,
+    profile_id: QualityProfileId,
+) -> Result<Option<QualityProfile>, DbErr> {
+    let Some(row) = quality_profiles::Entity::find_by_id(profile_id.as_i64())
+        .one(tx)
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    let items = quality_profile_items::Entity::find()
+        .filter(quality_profile_items::Column::QualityProfileId.eq(row.id))
+        .order_by_asc(quality_profile_items::Column::Position)
+        .all(tx)
+        .await?;
+    let scores = quality_profile_format_scores::Entity::find()
+        .filter(quality_profile_format_scores::Column::QualityProfileId.eq(row.id))
+        .all(tx)
+        .await?;
+
+    let qualities = items
+        .into_iter()
+        .map(|item| QualityTierConfig {
+            name: item.quality_name,
+            allowed: item.allowed,
+            min_mb_per_min: item.min_mb_per_min,
+            max_mb_per_min: item.max_mb_per_min,
+            group: item.group_name,
+        })
+        .collect();
+
+    let mut format_scores = BTreeMap::new();
+    for score in scores {
+        format_scores.insert(CustomFormatId::new(score.custom_format_id), score.score);
+    }
+
+    let simple_config = if row.mode.eq_ignore_ascii_case("simple") {
+        row.simple_config_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<SimpleProfileConfig>(s).ok())
+    } else {
+        None
+    };
+
+    Ok(Some(QualityProfile {
+        id: QualityProfileId::new(row.id),
+        name: row.name,
+        media_type: row.media_type,
+        upgrade_allowed: row.upgrade_allowed,
+        cutoff_quality: row.cutoff_quality,
+        min_format_score: row.min_format_score,
+        cutoff_format_score: row.cutoff_format_score,
+        min_upgrade_increment: row.min_upgrade_increment,
+        qualities,
+        format_scores,
+        source: row.source,
+        external_id: row.external_id,
+        simple_config,
+    }))
 }
 
 /// Recompute episode availability/cutoff status and `version_targets` rollup columns
@@ -143,6 +225,19 @@ pub async fn recompute_target_rollups(
     version_target_id: VersionTargetId,
     profile: Option<&QualityProfile>,
     ruleset: Option<&CompiledRuleset>,
+) -> Result<Option<TargetRollupSnapshot>, DbErr> {
+    recompute_target_rollups_with_options(tx, version_target_id, profile, ruleset, false).await
+}
+
+/// Recompute episode availability/cutoff status and `version_targets` rollup columns inside `tx`,
+/// optionally re-scoring all attached `media_files.custom_format_score` values against the current
+/// `profile` and `ruleset`.
+pub async fn recompute_target_rollups_with_options(
+    tx: &DatabaseTransaction,
+    version_target_id: VersionTargetId,
+    profile: Option<&QualityProfile>,
+    ruleset: Option<&CompiledRuleset>,
+    rescore_files: bool,
 ) -> Result<Option<TargetRollupSnapshot>, DbErr> {
     let Some(target) = version_targets::Entity::find_by_id(version_target_id.as_i64())
         .one(tx)
@@ -161,10 +256,30 @@ pub async fn recompute_target_rollups(
     let runtime_mins = item.as_ref().and_then(|m| m.runtime_mins);
     let original_language = item.as_ref().and_then(|m| m.original_language.as_deref());
 
-    let files = media_files::Entity::find()
+    let mut files = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(target.id))
         .all(tx)
         .await?;
+
+    if rescore_files
+        && let (Some(prof), Some(rs)) = (profile, ruleset)
+    {
+        for file in &mut files {
+            let new_score =
+                compute_file_cf_score(file, runtime_mins, original_language, prof, rs);
+            if file.custom_format_score != Some(new_score) {
+                media_files::Entity::update_many()
+                    .col_expr(
+                        media_files::Column::CustomFormatScore,
+                        Expr::value(Some(new_score)),
+                    )
+                    .filter(media_files::Column::Id.eq(file.id))
+                    .exec(tx)
+                    .await?;
+                file.custom_format_score = Some(new_score);
+            }
+        }
+    }
 
     let file_count = i32::try_from(files.len()).unwrap_or(i32::MAX);
     let total_size_bytes = files
@@ -249,6 +364,7 @@ pub async fn recompute_target_rollups(
         let mut missing_cnt = 0i32;
         let mut all_monitored_met = true;
         let mut all_available_met = true;
+        let mut buckets: [Vec<i64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
         for vte in target_eps {
             let new_has_file = ep_has_any_file.get(&vte.episode_id).copied().unwrap_or(false);
@@ -259,10 +375,8 @@ pub async fn recompute_target_rollups(
             let was_monitored = vte.monitored;
 
             if (vte.has_file, vte.cutoff_met) != (new_has_file, new_cutoff_met) {
-                let mut active: version_target_episodes::ActiveModel = vte.into();
-                active.has_file = Set(new_has_file);
-                active.cutoff_met = Set(new_cutoff_met);
-                active.update(tx).await?;
+                let idx = (usize::from(new_has_file) << 1) | usize::from(new_cutoff_met);
+                buckets[idx].push(vte.episode_id);
             }
 
             if was_monitored {
@@ -279,6 +393,29 @@ pub async fn recompute_target_rollups(
                 if !new_cutoff_met {
                     all_available_met = false;
                 }
+            }
+        }
+
+        for (idx, ep_ids) in buckets.into_iter().enumerate() {
+            if ep_ids.is_empty() {
+                continue;
+            }
+            let new_has_file = (idx & 2) != 0;
+            let new_cutoff_met = (idx & 1) != 0;
+            for chunk in ep_ids.chunks(500) {
+                version_target_episodes::Entity::update_many()
+                    .col_expr(
+                        version_target_episodes::Column::HasFile,
+                        Expr::value(new_has_file),
+                    )
+                    .col_expr(
+                        version_target_episodes::Column::CutoffMet,
+                        Expr::value(new_cutoff_met),
+                    )
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(target.id))
+                    .filter(version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()))
+                    .exec(tx)
+                    .await?;
             }
         }
 

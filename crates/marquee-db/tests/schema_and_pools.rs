@@ -812,4 +812,156 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
         assert!(vte.has_file);
         assert!(vte.cutoff_met);
     }
+
+    // 4. Higher tier (Bluray-1080p < WEB 1080p cutoff) MUST still satisfy cutoff_format_score,
+    //    and "DV HDR10+" outranks "HDR10+".
+    use sea_orm::{ColumnTrait, QueryFilter};
+    let (hdr_target_id, hdr_file_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let qp = quality_profiles::Entity::find()
+                    .filter(quality_profiles::Column::Name.eq("WEB Group 1080p"))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let lib = libraries::Entity::find()
+                    .filter(libraries::Column::Name.eq("Movies"))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let rf = root_folders::Entity::find()
+                    .filter(root_folders::Column::LibraryId.eq(lib.id))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("HDR & Higher Tier Test".to_string()),
+                    sort_title: Set("hdr higher tier test".to_string()),
+                    year: Set(Some(2025)),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let target = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("/media/movies/HDR & Higher Tier Test (2025)".to_string()),
+                    quality_profile_id: Set(Some(qp.id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let file_a = media_files::ActiveModel {
+                    version_target_id: Set(target.id),
+                    relative_path: Set("Movie.Bluray-1080p.HDR10+.mkv".to_string()),
+                    size_bytes: Set(4_000_000),
+                    quality_tier: Set(Some("Bluray-1080p".to_string())),
+                    resolution: Set(Some("1080p".to_string())),
+                    hdr_format: Set(Some("HDR10+".to_string())),
+                    custom_format_score: Set(Some(0)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let _file_b = media_files::ActiveModel {
+                    version_target_id: Set(target.id),
+                    relative_path: Set("Movie.WEBDL-1080p.DV.HDR10+.mkv".to_string()),
+                    size_bytes: Set(3_000_000),
+                    quality_tier: Set(Some("WEBDL-1080p".to_string())),
+                    resolution: Set(Some("1080p".to_string())),
+                    hdr_format: Set(Some("DV HDR10+".to_string())),
+                    custom_format_score: Set(Some(0)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((target.id, file_a.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    let snap_hdr = pools
+        .write_tx(|tx| {
+            let prof = group_profile.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(hdr_target_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_hdr.best_hdr.as_deref(), Some("DV HDR10+"));
+    assert!(
+        !snap_hdr.cutoff_met,
+        "Bluray-1080p with CF score 0 < cutoff_format_score 100 must NOT satisfy cutoff"
+    );
+
+    // 5. Rescoring stale media_files.custom_format_score + loading profile in tx
+    let snap_rescored = pools
+        .write_tx(|tx| {
+            let mut prof = group_profile.clone();
+            prof.qualities.iter_mut().for_each(|q| q.allowed = true);
+            Box::pin(async move {
+                let cf = marquee_domain::quality::CustomFormat {
+                    id: marquee_domain::CustomFormatId::new(1),
+                    name: "Bluray Bonus".to_string(),
+                    description: None,
+                    category: "Misc".to_string(),
+                    include_when_renaming: false,
+                    conditions: vec![marquee_domain::quality::FormatCondition {
+                        name: "Bluray".to_string(),
+                        condition_type: "release_title".to_string(),
+                        pattern: "Bluray".to_string(),
+                        negate: false,
+                        required: true,
+                    }],
+                    source: "custom".to_string(),
+                    external_id: None,
+                };
+                let rs = marquee_domain::quality::CompiledRuleset::from_custom_formats(&[cf]);
+                marquee_db::rollups::recompute_target_rollups_with_options(
+                    tx,
+                    VersionTargetId::new(hdr_target_id),
+                    Some(&prof),
+                    Some(&rs),
+                    true,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snap_rescored.cutoff_met);
+    let updated_file = media_files::Entity::find_by_id(hdr_file_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_file.custom_format_score, Some(100));
+
+    // Verify seeded job_schedules contains process_delayed_grabs
+    let delayed_sched = marquee_db::entities::job_schedules::Entity::find()
+        .filter(marquee_db::entities::job_schedules::Column::TaskKey.eq("process_delayed_grabs"))
+        .one(pools.read().conn())
+        .await
+        .unwrap();
+    assert!(delayed_sched.is_some());
 }
