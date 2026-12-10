@@ -1,10 +1,12 @@
+use std::time::{Duration, Instant};
+
 use chrono::{Duration as ChronoDuration, Utc};
 use marquee_domain::{DownloadClientType, DownloadProtocol, IndexerProtocol, MediaType};
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::indexers::{
-    HttpIndexerClient, IndexerClient, IndexerConfig, ProwlarrClient, SearchQueryParams,
-    build_api_url_with_path, build_client_url, indexer_matches_tags, is_prowlarr_proxy_url,
-    normalize_torznab_flag, parse_rss_xml,
+    HttpIndexerClient, IndexerClient, IndexerConfig, IndexerError, ProwlarrClient,
+    SearchQueryParams, build_api_url_with_path, build_client_url, indexer_matches_tags,
+    is_prowlarr_proxy_url, normalize_torznab_flag, parse_rss_xml,
 };
 use marquee_integrations::resilience::HttpResilience;
 use secrecy::SecretString;
@@ -513,4 +515,148 @@ async fn phase_2h2a_regression_indexer_and_prowlarr_hardening() {
         .is_err()
     );
     assert!(!is_prowlarr_proxy_url("/12/api", ""));
+}
+
+#[tokio::test]
+async fn phase_2h3d_indexer_and_prowlarr_hardening() {
+    let srv = MockServer::start().await;
+
+    // 1. 429 with long Retry-After returns RateLimited immediately without inline retry/sleep
+    Mock::given(method("GET"))
+        .and(path("/long429/api"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "60")
+                .set_body_string("slow down"),
+        )
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let long_429_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::with_retry_delays(
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            3,
+        ),
+        IndexerConfig {
+            id: "idx-429".to_string(),
+            name: "Long429".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: format!("{}/long429", srv.uri()),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+        },
+    );
+    let started = Instant::now();
+    let err = long_429_client
+        .search(&SearchQueryParams::default())
+        .await
+        .expect_err("long Retry-After 429 must return immediately");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(matches!(
+        err.downcast_ref::<IndexerError>(),
+        Some(IndexerError::RateLimited {
+            retry_after_secs: Some(60)
+        })
+    ));
+
+    // 2. Per-attempt RPM gate charges retries: a 503 does not send a 2nd attempt past rpm=1
+    Mock::given(method("GET"))
+        .and(path("/rpmgate/api"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let gated_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::with_retry_delays(
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            3,
+        ),
+        IndexerConfig {
+            id: "idx-rpm-gate".to_string(),
+            name: "RpmGate".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: format!("{}/rpmgate", srv.uri()),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: Some(1),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+        },
+    );
+    let gate_err = gated_client
+        .search(&SearchQueryParams::default())
+        .await
+        .expect_err("retry attempt must be blocked by RPM gate");
+    assert!(gate_err.to_string().contains("Rate limit"));
+
+    // 3. Prefixed XML tags do not clobber RSS fields & HTML entities in attrs are preserved
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/" xmlns:media="http://search.yahoo.com/mrss/" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Caf&eacute;.2025.1080p.WEB-DL-GRP</title>
+      <media:title>Wrong Prefixed Title</media:title>
+      <comments>https://tracker.example/details/42</comments>
+      <slash:comments>9</slash:comments>
+      <enclosure url="https://tracker.example/dl/42?name=Caf&eacute;&amp;x=1" length="123456" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="12" />
+    </item>
+  </channel>
+</rss>"#;
+    let parsed = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].title, "Caf&eacute;.2025.1080p.WEB-DL-GRP");
+    assert_eq!(
+        parsed[0].info_url.as_deref(),
+        Some("https://tracker.example/details/42")
+    );
+    assert_eq!(
+        parsed[0].download_url,
+        "https://tracker.example/dl/42?name=Caf&eacute;&x=1"
+    );
+
+    // 4. Prowlarr build_client_url handles bracketed IPv6 and rejects userinfo/query injection
+    assert_eq!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "[::1]:8080" })]
+        )
+        .unwrap(),
+        "http://[::1]:8080"
+    );
+    assert_eq!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "[::1]" }), json!({ "name": "port", "value": 9095 })]
+        )
+        .unwrap(),
+        "http://[::1]:9095"
+    );
+    assert!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "evil@169.254.169.254" })]
+        )
+        .is_err()
+    );
+    assert!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "https://qbit.local:8080/?token=secret" })]
+        )
+        .is_err()
+    );
 }

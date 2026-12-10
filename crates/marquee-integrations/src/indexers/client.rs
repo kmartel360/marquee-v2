@@ -16,7 +16,7 @@ use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_ssrf_blocked_error, read_limited_text,
     redact_url_secrets, reject_cloud_metadata_url,
 };
-use crate::resilience::{HttpResilience, is_transient_status, parse_retry_after};
+use crate::resilience::{GatedRetryError, HttpResilience, is_transient_status, parse_retry_after};
 
 use super::{
     IndexerCapabilities, IndexerCategory, IndexerConfig, IndexerError, RawRelease, SearchQueryParams,
@@ -145,40 +145,48 @@ async fn send_indexer_get(
 ) -> std::result::Result<String, IndexerError> {
     reject_cloud_metadata_url(url).map_err(|e| IndexerError::SsrfBlocked(e.to_string()))?;
 
-    if let Some(rpm) = config.rate_limit_per_min
-        && rpm > 0
-    {
-        resilience
-            .check_rate_limit(&config.id, rpm)
-            .await
-            .map_err(IndexerError::Other)?;
-    }
-
     let client = http
         .get_or_build_no_redirects(config.allow_insecure_tls, None)
         .await
         .map_err(IndexerError::Other)?;
 
     let res = resilience
-        .send_with_retry("indexer", || {
-            let mut req = client.get(url).timeout(timeout);
-            if !query.is_empty() {
-                req = req.query(query);
-            }
-            req
-        })
+        .send_with_retry_gated(
+            "indexer",
+            || async {
+                if let Some(rpm) = config.rate_limit_per_min
+                    && rpm > 0
+                {
+                    resilience
+                        .check_rate_limit(&config.id, rpm)
+                        .await
+                        .map_err(IndexerError::Other)?;
+                }
+                Ok::<(), IndexerError>(())
+            },
+            || {
+                let mut req = client.get(url).timeout(timeout);
+                if !query.is_empty() {
+                    req = req.query(query);
+                }
+                req
+            },
+        )
         .await
-        .map_err(|err| {
-            if err.chain().any(is_ssrf_blocked_error) {
-                return IndexerError::SsrfBlocked(
-                    "Blocked indexer URL targeting restricted metadata/link-local address"
-                        .to_string(),
-                );
+        .map_err(|gated| match gated {
+            GatedRetryError::Gate(e) => e,
+            GatedRetryError::Http(err) => {
+                if err.chain().any(is_ssrf_blocked_error) {
+                    return IndexerError::SsrfBlocked(
+                        "Blocked indexer URL targeting restricted metadata/link-local address"
+                            .to_string(),
+                    );
+                }
+                IndexerError::Other(anyhow::anyhow!(
+                    "Indexer request failed ({}): {err}",
+                    sanitize_url_for_error(url, config)
+                ))
             }
-            IndexerError::Other(anyhow::anyhow!(
-                "Indexer request failed ({}): {err}",
-                sanitize_url_for_error(url, config)
-            ))
         })?;
 
     let status = res.status();
@@ -579,28 +587,73 @@ fn local_xml_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+fn decode_named_xml_entity(name: &str) -> Option<&'static str> {
+    match name {
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "amp" => Some("&"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        "nbsp" => Some(" "),
+        "ndash" | "mdash" => Some("-"),
+        _ => None,
+    }
+}
+
 fn decode_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
     match e.resolve_char_ref() {
         Ok(Some(ch)) => ch.to_string(),
-        _ => match e.as_ref() {
-            "lt" => "<".to_string(),
-            "gt" => ">".to_string(),
-            "amp" => "&".to_string(),
-            "quot" => "\"".to_string(),
-            "apos" => "'".to_string(),
-            "nbsp" => " ".to_string(),
-            "ndash" | "mdash" => "-".to_string(),
-            other => format!("&{other};"),
-        },
+        _ => {
+            let raw = e.as_ref();
+            decode_named_xml_entity(raw)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("&{raw};"))
+        }
     }
+}
+
+fn decode_xml_attr_fallback(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        let semi = after_amp
+            .find(';')
+            .filter(|&len| len > 0 && len <= 12 && !after_amp[..len].contains('&'));
+        if let Some(len) = semi {
+            let entity = &after_amp[..len];
+            let decoded_char = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                None
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after_amp[len + 1..];
+                continue;
+            } else if let Some(named) = decode_named_xml_entity(entity) {
+                out.push_str(named);
+                rest = &after_amp[len + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, target_name: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref().eq_ignore_ascii_case(target_name)
-            && let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0)
-        {
-            return Some(val.into_owned());
+        if attr.key.as_ref().eq_ignore_ascii_case(target_name) {
+            if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                return Some(val.into_owned());
+            }
+            return Some(decode_xml_attr_fallback(attr.value.as_ref()));
         }
     }
     None
@@ -800,7 +853,12 @@ pub fn parse_rss_xml(
                     && depth == id_depth.saturating_add(1)
                 {
                     handle_item_element_attrs(local, e, item);
-                    active_tag = ItemTextTag::from_local(local);
+                    let is_unprefixed = !qname.as_ref().contains(':');
+                    active_tag = if is_unprefixed {
+                        ItemTextTag::from_local(local)
+                    } else {
+                        None
+                    };
                     current_text.clear();
                 }
                 depth = depth.saturating_add(1);

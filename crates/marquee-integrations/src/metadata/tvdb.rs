@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
-    validate_base_url,
+    redact_url_secrets, validate_base_url,
 };
 use crate::metadata::{deserialize_null_default, send_with_resilience};
 use crate::resilience::HttpResilience;
@@ -215,7 +215,7 @@ pub struct TvdbClient {
 impl std::fmt::Debug for TvdbClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TvdbClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("has_pin", &self.pin.is_some())
             .finish()
     }

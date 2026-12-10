@@ -608,3 +608,207 @@ async fn phase_2h2c_regression_quality_sync_hardening() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn phase_2h3d_quality_sync_hardening() {
+    let server = MockServer::start().await;
+    let qs = QualitySyncClient::new(HttpClientFactory::new_default());
+
+    // 1. SeaDexClient blocks 302 redirects
+    Mock::given(method("GET"))
+        .and(path("/seadex-redir/api/collections/entries/records"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "http://169.254.169.254/latest"),
+        )
+        .mount(&server)
+        .await;
+    let seadex = SeaDexClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/seadex-redir", server.uri()),
+    )
+    .unwrap();
+    assert!(seadex.fetch_entry(154587).await.is_err());
+
+    // 2. fetch_bad_groups_feed fails when HTTP 200 body fails JSON parsing (succeeded_parses == 0)
+    Mock::given(method("GET"))
+        .and(path("/html-error.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>maintenance</html>"))
+        .mount(&server)
+        .await;
+    assert!(
+        fetch_bad_groups_feed(
+            &HttpClientFactory::new_default(),
+            "trash",
+            None,
+            BadGroupsFeedOverrides {
+                trash_urls: Some(&[&format!("{}/html-error.json", server.uri())]),
+                dictionarry_url: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Manifest traversal guards: absolute URL escaping repo prefix, percent-encoded %2e%2e, invalid branch
+    Mock::given(method("GET"))
+        .and(path("/subrepo/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profiles": [format!("{}/other/profile.json", server.uri())],
+            "custom_formats": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        qs.fetch_sync_bundle(
+            "trash",
+            &format!("{}/subrepo", server.uri()),
+            "main",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/encrepo/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profiles": ["%2e%2e/secret.json"],
+            "custom_formats": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        qs.fetch_sync_bundle(
+            "trash",
+            &format!("{}/encrepo", server.uri()),
+            "main",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    assert!(
+        qs.fetch_sync_bundle(
+            "trash",
+            "https://github.com/TRaSH-Guides/Guides",
+            "../evil",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. TRaSH numeric source/modifier mapping + formatScores layering over formatItems
+    let Ok(ParsedRawPayload::CustomFormat(sonarr_remux)) = QualitySyncClient::parse_raw_payload(
+        "trash",
+        "tv",
+        r#"{"trash_id":"cf-r","name":"Sonarr Remux","specifications":[{"name":"Remux","implementation":"SourceSpecification","negate":false,"required":true,"fields":{"value":7}}]}"#,
+    ) else {
+        panic!("expected CustomFormat");
+    };
+    assert_eq!(sonarr_remux.conditions[0].condition_type, "quality_modifier");
+    assert_eq!(sonarr_remux.conditions[0].pattern, "REMUX");
+
+    let Ok(ParsedRawPayload::CustomFormat(radarr_scr)) = QualitySyncClient::parse_raw_payload(
+        "trash",
+        "movies",
+        r#"{"trash_id":"cf-s","name":"Screener","specifications":[{"name":"Scr","implementation":"QualityModifierSpecification","negate":false,"required":true,"fields":{"value":2}}]}"#,
+    ) else {
+        panic!("expected CustomFormat");
+    };
+    assert_eq!(radarr_scr.conditions[0].condition_type, "release_title");
+    assert!(radarr_scr.conditions[0].pattern.contains("SCREENER"));
+
+    Mock::given(method("GET"))
+        .and(path("/layer/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profiles": ["profiles/p1.json"],
+            "custom_formats": ["cf/a.json", "cf/b.json"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/layer/profiles/p1.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "trash_id": "p-1",
+            "name": "Layered",
+            "cutoff": "Bluray-1080p",
+            "items": [{ "name": "Bluray-1080p", "allowed": true }],
+            "formatItems": { "CF A": "cf-a", "CF B": "cf-b" },
+            "formatScores": { "CF A": 999 }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/layer/cf/a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "trash_id": "cf-a",
+            "name": "CF A",
+            "trash_scores": { "default": 100 },
+            "specifications": [{ "name": "A", "implementation": "ReleaseTitleSpecification", "fields": { "value": "A" } }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/layer/cf/b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "trash_id": "cf-b",
+            "name": "CF B",
+            "trash_scores": { "default": 250 },
+            "specifications": [{ "name": "B", "implementation": "ReleaseTitleSpecification", "fields": { "value": "B" } }]
+        })))
+        .mount(&server)
+        .await;
+
+    let layered = qs
+        .fetch_sync_bundle(
+            "trash",
+            &format!("{}/layer", server.uri()),
+            "main",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(layered.profiles[0].format_scores.get("trash:cf-a"), Some(&999));
+    assert_eq!(layered.profiles[0].format_scores.get("trash:cf-b"), Some(&250));
+
+    // 5. Profilarr required missing pattern fails closed & inverted/negative float bounds sanitize
+    assert!(
+        QualitySyncClient::parse_raw_payload(
+            "profilarr",
+            "movies",
+            "name: Broken\nconditions:\n  - name: EmptyReq\n    type: release_title\n    required: true\n",
+        )
+        .is_err()
+    );
+    let Ok(ParsedRawPayload::QualityProfile(prof_bounds)) = QualitySyncClient::parse_raw_payload(
+        "profilarr",
+        "movies",
+        "name: Bounds\ncutoff_quality: Bluray-1080p\nqualities:\n  - name: Bluray-1080p\n    allowed: true\n    min_mb_per_min: 50.0\n    max_mb_per_min: 10.0\n  - name: WEB-1080p\n    allowed: true\n    min_mb_per_min: -5.0\n",
+    ) else {
+        panic!("expected QualityProfile");
+    };
+    let br = prof_bounds
+        .qualities
+        .iter()
+        .find(|q| q.name == "Bluray-1080p")
+        .unwrap();
+    assert_eq!(br.min_mb_per_min, Some(50.0));
+    assert_eq!(br.max_mb_per_min, None);
+    let web = prof_bounds
+        .qualities
+        .iter()
+        .find(|q| q.name == "WEBDL-1080p")
+        .unwrap();
+    assert_eq!(web.min_mb_per_min, None);
+}

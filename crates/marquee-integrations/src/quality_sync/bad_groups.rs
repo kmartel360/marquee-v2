@@ -231,12 +231,11 @@ pub async fn fetch_bad_groups_feed(
 
     let mut collected = BTreeMap::new();
     let mut warnings = Vec::new();
-    let mut succeeded_fetches = 0usize;
+    let mut succeeded_parses = 0usize;
 
     for (fmt, res) in results {
         match res {
             Ok(text) => {
-                succeeded_fetches += 1;
                 let (groups, parse_warn) = match fmt {
                     FeedFormat::Trash => parse_trash_json_with_warnings(&text),
                     FeedFormat::Dictionarry => parse_dictionarry_yaml_with_warnings(&text),
@@ -244,6 +243,8 @@ pub async fn fetch_bad_groups_feed(
                 };
                 if let Some(w) = parse_warn {
                     warnings.push(w);
+                } else {
+                    succeeded_parses += 1;
                 }
                 for group in groups {
                     insert_case_insensitive(&mut collected, &group);
@@ -253,7 +254,7 @@ pub async fn fetch_bad_groups_feed(
         }
     }
 
-    if succeeded_fetches == 0 {
+    if succeeded_parses == 0 {
         bail!(
             "All bad-groups feed requests failed ({})",
             warnings.join("; ")

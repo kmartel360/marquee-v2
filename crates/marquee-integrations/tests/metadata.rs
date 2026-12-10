@@ -754,3 +754,105 @@ async fn phase_2h2b_regression_metadata_hardening() {
     let details = tmdb.movie_details(603).await.unwrap();
     assert_eq!(details.in_cinemas_date.as_deref(), Some("1999-03-31"));
 }
+
+#[tokio::test]
+async fn phase_2h3d_metadata_and_anime_hardening() {
+    let server = MockServer::start().await;
+
+    // 1. TvMazeClient blocks cross-origin redirects
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "http://evil.example/shows/1"))
+        .mount(&server)
+        .await;
+    let tvmaze = TvMazeClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/tvmaze", server.uri()),
+    )
+    .unwrap();
+    assert!(
+        tvmaze
+            .fetch_show_and_episodes(Some("tt0133093"), None, "Matrix")
+            .await
+            .is_err()
+    );
+
+    // 2. AnimeClient: redacts URL creds in Debug, blocks redirects on AniList/XEM, fails closed on
+    // empty GraphQL search error payload, preserves Fribb season 0, and tolerates N/A/false sentinels
+    Mock::given(method("POST"))
+        .and(path("/anilist-redir"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/other", server.uri())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xem-redir/map/all"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/other", server.uri())))
+        .mount(&server)
+        .await;
+
+    let anime_redir = AnimeClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/anilist-redir", server.uri()),
+        format!("{}/fribb-ok.json", server.uri()),
+        format!("{}/xem-redir", server.uri()),
+    )
+    .unwrap();
+    assert!(anime_redir.fetch_anilist_by_id(1).await.is_err());
+    assert!(anime_redir.fetch_xem_by_tvdb(1).await.is_err());
+
+    Mock::given(method("POST"))
+        .and(path("/anilist-err"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "errors": [{ "status": 500, "message": "upstream failure" }],
+            "data": { "Page": { "media": [] } }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fribb-sentinels.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "anilist_id": 2001,
+                "anidb_id": 6001,
+                "mal_id": "N/A",
+                "thetvdb_id": false,
+                "season": { "tmdb": 0, "tvdb": 0 }
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let anime = AnimeClient::new(
+        HttpClientFactory::new_default(),
+        "https://user:secret-pass@anilist.invalid/graphql",
+        format!("{}/fribb-sentinels.json", server.uri()),
+        format!("{}/xem-redir", server.uri()),
+    )
+    .unwrap();
+    let dbg = format!("{anime:?}");
+    assert!(!dbg.contains("secret-pass"));
+
+    let anime_err = AnimeClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/anilist-err", server.uri()),
+        format!("{}/fribb-sentinels.json", server.uri()),
+        format!("{}/xem-redir", server.uri()),
+    )
+    .unwrap();
+    assert!(anime_err.search_anilist_by_title("Frieren").await.is_err());
+
+    let FribbSyncResult::Updated {
+        skipped_malformed,
+        indexed,
+        index,
+        ..
+    } = anime_err.sync_fribb_index(None).await.unwrap()
+    else {
+        panic!("expected FribbSyncResult::Updated");
+    };
+    assert_eq!(skipped_malformed, 0);
+    assert_eq!(indexed, 1);
+    let entry = index.lookup_by_anilist(2001).unwrap();
+    assert_eq!(entry.season_tmdb, Some(0));
+    assert_eq!(entry.season_tvdb, Some(0));
+}

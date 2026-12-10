@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use url::Url;
 
 use marquee_domain::{DownloadClientType, IndexerProtocol};
 
@@ -473,18 +472,17 @@ fn build_client_url_internal(
     let host = field_str(fields, "host").context("Download client missing host")?;
     let host_lower = host.to_ascii_lowercase();
     if host_lower.starts_with("http://") || host_lower.starts_with("https://") {
-        let trimmed = host.trim_end_matches('/').to_string();
-        reject_cloud_metadata_url(&trimmed)?;
-        Url::parse(&trimmed).context("Invalid download client host URL")?;
-        return Ok(trimmed);
+        return validate_base_url(&host, &host);
     }
 
-    let is_bare_ipv6 = host.parse::<Ipv6Addr>().is_ok();
-    let formatted_host = if is_bare_ipv6 {
-        format!("[{host}]")
-    } else {
-        host
-    };
+    if host.contains('@')
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\'))
+    {
+        bail!("Download client host contains disallowed characters");
+    }
+
     let use_ssl = field_bool(fields, "useSsl").unwrap_or(false);
     let scheme = if use_ssl { "https" } else { "http" };
     let default_port = match client_type {
@@ -512,17 +510,43 @@ fn build_client_url_internal(
         .map(|s| format!("/{s}"))
         .unwrap_or_default();
 
-    let built = if !is_bare_ipv6
-        && formatted_host.contains(':')
-        && !formatted_host.starts_with('[')
-    {
-        format!("{scheme}://{formatted_host}{suffix}")
+    let authority = if let Ok(v6) = host.parse::<Ipv6Addr>() {
+        format!("[{v6}]:{port}")
+    } else if let Some(rest) = host.strip_prefix('[') {
+        if let Some(inner) = rest.strip_suffix(']') {
+            let v6 = inner
+                .parse::<Ipv6Addr>()
+                .context("Invalid bracketed IPv6 host")?;
+            format!("[{v6}]:{port}")
+        } else if let Some((inner, port_str)) = rest.split_once("]:") {
+            let v6 = inner
+                .parse::<Ipv6Addr>()
+                .context("Invalid bracketed IPv6 host")?;
+            let inline_port: u16 = port_str
+                .parse()
+                .ok()
+                .filter(|&p| p >= 1)
+                .context("Invalid port on bracketed IPv6 host")?;
+            format!("[{v6}]:{inline_port}")
+        } else {
+            bail!("Invalid bracketed IPv6 download client host");
+        }
+    } else if let Some((h, port_str)) = host.split_once(':') {
+        if h.is_empty() || port_str.contains(':') {
+            bail!("Invalid host:port format on download client");
+        }
+        let inline_port: u16 = port_str
+            .parse()
+            .ok()
+            .filter(|&p| p >= 1)
+            .context("Invalid inline port on download client host")?;
+        format!("{h}:{inline_port}")
     } else {
-        format!("{scheme}://{formatted_host}:{port}{suffix}")
+        format!("{host}:{port}")
     };
-    reject_cloud_metadata_url(&built)?;
-    Url::parse(&built).context("Invalid constructed download client URL")?;
-    Ok(built)
+
+    let built = format!("{scheme}://{authority}{suffix}");
+    validate_base_url(&built, &built)
 }
 
 fn flatten_caps_categories(cats: &[ProwlarrCapsCategoryRaw], depth: usize, out: &mut Vec<i32>) {

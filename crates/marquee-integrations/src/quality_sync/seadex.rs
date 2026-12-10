@@ -10,7 +10,7 @@ use marquee_domain::quality::SeaDexMatch;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, deserialize_null_default, read_limited_json,
-    validate_base_url,
+    redact_url_secrets, validate_base_url,
 };
 use crate::resilience::HttpResilience;
 
@@ -91,7 +91,7 @@ pub struct SeaDexClient {
 impl std::fmt::Debug for SeaDexClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeaDexClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .finish()
     }
 }
@@ -138,7 +138,7 @@ impl SeaDexClient {
     }
 
     async fn fetch_entry_live(&self, anilist_id: i32) -> Result<Option<SeaDexEntry>> {
-        let client = self.http.build(false, None)?;
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/api/collections/entries/records", self.base_url);
         let filter = format!("(alID={anilist_id})");
         let res = self

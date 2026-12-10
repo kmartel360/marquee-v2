@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use marquee_domain::MediaType;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, validate_base_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_url_secrets,
+    validate_base_url,
 };
 use crate::metadata::{
     MetadataProvider, MetadataSearchResult, deserialize_null_default, send_with_resilience,
@@ -488,7 +489,7 @@ pub struct TmdbClient {
 impl std::fmt::Debug for TmdbClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TmdbClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .field("token_type", &self.token_type_label())
             .field("preferences", &self.preferences)
             .finish()

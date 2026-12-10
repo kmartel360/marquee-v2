@@ -16,6 +16,7 @@ use marquee_domain::quality::{
 use crate::http::{
     HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, deserialize_null_default, read_limited_bytes,
     read_limited_text, redact_url_secrets, reject_cloud_metadata_url, same_url_origin,
+    validate_base_url,
 };
 use crate::resilience::HttpResilience;
 
@@ -459,15 +460,11 @@ impl QualitySyncClient {
         branch: &str,
         extensions: &[&str],
     ) -> Result<Vec<String>> {
-        let valid_seg = |s: &str| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        };
-        if !valid_seg(owner) || !valid_seg(repo) {
+        if !valid_github_seg(owner) || !valid_github_seg(repo) {
             bail!("Invalid GitHub owner or repository name");
+        }
+        if !valid_github_ref(branch) {
+            bail!("Invalid GitHub branch reference");
         }
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("https://api.github.com/repos/{owner}/{repo}/contents/{dir}");
@@ -534,18 +531,35 @@ impl QualitySyncClient {
         extensions: &[&str],
         if_none_match: Option<&str>,
     ) -> Result<SourceListing> {
-        let base = repo_url.trim().trim_end_matches('/');
-        reject_cloud_metadata_url(base)?;
+        let trimmed_repo = repo_url.trim();
+        if trimmed_repo.is_empty() {
+            bail!("Repository URL is required");
+        }
+        let clean_base = validate_base_url(trimmed_repo, trimmed_repo)?;
+        let base = clean_base.as_str();
+        let base_parsed = Url::parse(base).context("Invalid repository base URL")?;
 
         // GitHub HTTPS repo URL -> GitHub Contents API (with optional commit ETag check)
-        if let Some(gh_path) = base
-            .strip_prefix("https://github.com/")
-            .or_else(|| base.strip_prefix("HTTPS://github.com/"))
+        if base_parsed.scheme() == "https"
+            && base_parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
         {
-            let parts: Vec<&str> = gh_path.trim_end_matches(".git").split('/').collect();
-            if parts.len() >= 2 {
-                let owner = parts[0];
-                let repo = parts[1];
+            let mut segs = base_parsed
+                .path_segments()
+                .map(|it| it.filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if segs.len() >= 2 {
+                let owner = segs.remove(0);
+                let repo_raw = segs.remove(0);
+                let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+                if !valid_github_seg(owner) || !valid_github_seg(repo) {
+                    bail!("Invalid GitHub owner or repository name");
+                }
+                if !valid_github_ref(branch) {
+                    bail!("Invalid GitHub branch reference");
+                }
+                let branch = branch.trim();
                 let (not_mod, etag) = if let Some(prev) = if_none_match {
                     self.check_github_head_etag(owner, repo, branch, Some(prev))
                         .await?
@@ -617,8 +631,7 @@ impl QualitySyncClient {
         let manifest: ManifestIndex =
             serde_json::from_slice(&bytes).context("Invalid manifest.json payload")?;
 
-        let base_parsed = Url::parse(base).context("Invalid repository base URL")?;
-        let mut base_dir = base_parsed.clone();
+        let mut base_dir = base_parsed;
         if !base_dir.path().ends_with('/') {
             let p = base_dir.path().to_string();
             base_dir.set_path(&format!("{p}/"));
@@ -638,39 +651,63 @@ impl QualitySyncClient {
                 if trimmed.is_empty() {
                     continue;
                 }
+                let decoded_raw = decode_percent(trimmed);
+                if trimmed.contains('\\')
+                    || trimmed.contains('\0')
+                    || decoded_raw.contains('\\')
+                    || decoded_raw.contains('\0')
+                {
+                    bail!(
+                        "Manifest entry '{}' contains disallowed path characters",
+                        redact_url_secrets(trimmed)
+                    );
+                }
                 let lower = trimmed.to_ascii_lowercase();
-                let resolved = if lower.starts_with("http://") || lower.starts_with("https://") {
-                    reject_cloud_metadata_url(trimmed)?;
-                    if !same_url_origin(trimmed, base) {
-                        bail!(
-                            "Manifest entry URL '{}' violates same-origin policy for '{safe_manifest_url}'",
-                            redact_url_secrets(trimmed)
-                        );
-                    }
-                    trimmed.to_string()
+                let resolved_url = if lower.starts_with("http://") || lower.starts_with("https://")
+                {
+                    Url::parse(trimmed).context("Invalid absolute manifest entry URL")?
                 } else {
-                    if trimmed.contains("..") {
+                    let rel_path = trimmed.trim_start_matches('/');
+                    if rel_path
+                        .split('/')
+                        .any(|seg| !is_safe_manifest_segment(seg))
+                    {
                         bail!(
                             "Manifest entry '{}' contains disallowed path traversal",
                             redact_url_secrets(trimmed)
                         );
                     }
-                    let joined = base_dir
-                        .join(trimmed.trim_start_matches('/'))
-                        .context("Invalid relative manifest entry path")?;
-                    let joined_str = joined.as_str();
-                    reject_cloud_metadata_url(joined_str)?;
-                    if !same_url_origin(joined_str, base)
-                        || !joined.path().starts_with(&base_path_prefix)
-                    {
-                        bail!(
-                            "Manifest entry URL '{}' escapes repository base path '{safe_manifest_url}'",
-                            redact_url_secrets(joined_str)
-                        );
-                    }
-                    joined_str.to_string()
+                    base_dir
+                        .join(rel_path)
+                        .context("Invalid relative manifest entry path")?
                 };
-                out.push(resolved);
+                if resolved_url
+                    .path()
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .any(|seg| !is_safe_manifest_segment(seg))
+                {
+                    bail!(
+                        "Manifest entry URL '{}' contains disallowed path segments",
+                        redact_url_secrets(resolved_url.as_str())
+                    );
+                }
+                let resolved_str = resolved_url.as_str();
+                reject_cloud_metadata_url(resolved_str)?;
+                if !same_url_origin(resolved_str, base) {
+                    bail!(
+                        "Manifest entry URL '{}' violates same-origin policy for '{safe_manifest_url}'",
+                        redact_url_secrets(resolved_str)
+                    );
+                }
+                if !resolved_url.path().starts_with(&base_path_prefix) {
+                    bail!(
+                        "Manifest entry URL '{}' escapes repository base path '{safe_manifest_url}'",
+                        redact_url_secrets(resolved_str)
+                    );
+                }
+                out.push(resolved_str.to_string());
             }
             if total > cap {
                 warnings.push(format!("Truncated {label} list from {total} to {cap}"));
@@ -863,70 +900,70 @@ impl QualitySyncClient {
         let mut fetch_failures = 0usize;
 
         total_attempted += target_profile_urls.len();
-        let raw_profiles = self
-            .fetch_many(target_profile_urls, allow_github_auth)
-            .await;
-
-        let raw_cfs = if selected_set.is_empty() {
-            total_attempted += cf_urls.len();
-            self.fetch_many(cf_urls, allow_github_auth).await
-        } else if raw_profiles.iter().all(|(_, r)| r.is_err()) {
-            Vec::new()
-        } else {
-            total_attempted += cf_urls.len();
-            self.fetch_many(cf_urls, allow_github_auth).await
-        };
-
         let (custom_formats, profiles) = match catalog_kind {
             CatalogKind::Profilarr => {
                 let mut parsed_profiles = Vec::new();
                 let mut needed_cf_names = BTreeSet::new();
-                for (url, res) in raw_profiles {
+                let mut prof_stream = self.fetch_stream(target_profile_urls, allow_github_auth);
+                while let Some((url, res)) = prof_stream.next().await {
                     let safe_url = redact_url_secrets(&url);
                     match res {
                         Err(err) => {
                             fetch_failures += 1;
                             warnings.push(format!("Failed fetching Profilarr profile {safe_url}: {err}"));
                         }
-                        Ok(txt) => match serde_saphyr::from_str::<ProfilarrQualityProfile>(&txt) {
-                            Ok(prof) => {
-                                for cf in &prof.custom_formats {
-                                    needed_cf_names.insert(cf.name.to_ascii_lowercase());
+                        Ok(txt) => {
+                            match serde_saphyr::from_str::<ProfilarrQualityProfile>(&txt) {
+                                Ok(prof) => {
+                                    for cf in &prof.custom_formats {
+                                        needed_cf_names.insert(cf.name.to_ascii_lowercase());
+                                    }
+                                    parsed_profiles.push((url, prof));
                                 }
-                                parsed_profiles.push((url, prof));
+                                Err(err) => warnings.push(format!(
+                                    "Skipped invalid Profilarr profile {safe_url}: {err}"
+                                )),
                             }
-                            Err(err) => warnings.push(format!(
-                                "Skipped invalid Profilarr profile {safe_url}: {err}"
-                            )),
-                        },
+                            drop(txt);
+                        }
                     }
                 }
 
                 let mut custom_formats = Vec::new();
                 let mut name_to_ext_id = BTreeMap::new();
-                for (url, res) in raw_cfs {
-                    let safe_url = redact_url_secrets(&url);
-                    match res {
-                        Err(err) => {
-                            fetch_failures += 1;
-                            warnings.push(format!("Failed fetching Profilarr CF {safe_url}: {err}"));
-                        }
-                        Ok(txt) => match serde_saphyr::from_str::<ProfilarrCustomFormat>(&txt) {
-                            Ok(cf) => {
-                                let lower = cf.name.to_ascii_lowercase();
-                                if !selected_set.is_empty() && !needed_cf_names.contains(&lower) {
-                                    continue;
-                                }
-                                let slug = slug_from_url(&url, &cf.name);
-                                let external_id = format!("profilarr:{slug}");
-                                let converted = convert_profilarr_cf(&cf, &external_id);
-                                name_to_ext_id.insert(lower, external_id);
-                                custom_formats.push(converted);
+                if selected_set.is_empty() || !parsed_profiles.is_empty() {
+                    total_attempted += cf_urls.len();
+                    let mut cf_stream = self.fetch_stream(cf_urls, allow_github_auth);
+                    while let Some((url, res)) = cf_stream.next().await {
+                        let safe_url = redact_url_secrets(&url);
+                        match res {
+                            Err(err) => {
+                                fetch_failures += 1;
+                                warnings.push(format!("Failed fetching Profilarr CF {safe_url}: {err}"));
                             }
-                            Err(err) => warnings.push(format!(
-                                "Skipped invalid Profilarr CF {safe_url}: {err}"
-                            )),
-                        },
+                            Ok(txt) => {
+                                match serde_saphyr::from_str::<ProfilarrCustomFormat>(&txt) {
+                                    Ok(cf) => {
+                                        let lower = cf.name.to_ascii_lowercase();
+                                        if selected_set.is_empty() || needed_cf_names.contains(&lower) {
+                                            let slug = slug_from_url(&url, &cf.name);
+                                            let external_id = format!("profilarr:{slug}");
+                                            match convert_profilarr_cf(&cf, &external_id) {
+                                                Ok(converted) => {
+                                                    name_to_ext_id.insert(lower, external_id);
+                                                    custom_formats.push(converted);
+                                                }
+                                                Err(reason) => warnings.push(reason),
+                                            }
+                                        }
+                                    }
+                                    Err(err) => warnings.push(format!(
+                                        "Skipped invalid Profilarr CF {safe_url}: {err}"
+                                    )),
+                                }
+                                drop(txt);
+                            }
+                        }
                     }
                 }
 
@@ -945,28 +982,32 @@ impl QualitySyncClient {
                 let mut parsed_profiles = Vec::new();
                 let mut needed_trash_ids = BTreeSet::new();
                 let mut needed_cf_names = BTreeSet::new();
-                for (url, res) in raw_profiles {
+                let mut prof_stream = self.fetch_stream(target_profile_urls, allow_github_auth);
+                while let Some((url, res)) = prof_stream.next().await {
                     let safe_url = redact_url_secrets(&url);
                     match res {
                         Err(err) => {
                             fetch_failures += 1;
                             warnings.push(format!("Failed fetching TRaSH profile {safe_url}: {err}"));
                         }
-                        Ok(txt) => match serde_json::from_str::<TrashQualityProfile>(&txt) {
-                            Ok(prof) => {
-                                for (cf_name, tid) in &prof.format_items {
-                                    needed_trash_ids.insert(tid.clone());
-                                    needed_cf_names.insert(cf_name.to_ascii_lowercase());
+                        Ok(txt) => {
+                            match serde_json::from_str::<TrashQualityProfile>(&txt) {
+                                Ok(prof) => {
+                                    for (cf_name, tid) in &prof.format_items {
+                                        needed_trash_ids.insert(tid.clone());
+                                        needed_cf_names.insert(cf_name.to_ascii_lowercase());
+                                    }
+                                    for cf_name in prof.format_scores.keys() {
+                                        needed_cf_names.insert(cf_name.to_ascii_lowercase());
+                                    }
+                                    parsed_profiles.push(prof);
                                 }
-                                for cf_name in prof.format_scores.keys() {
-                                    needed_cf_names.insert(cf_name.to_ascii_lowercase());
-                                }
-                                parsed_profiles.push(prof);
+                                Err(err) => warnings.push(format!(
+                                    "Skipped invalid TRaSH profile {safe_url}: {err}"
+                                )),
                             }
-                            Err(err) => warnings.push(format!(
-                                "Skipped invalid TRaSH profile {safe_url}: {err}"
-                            )),
-                        },
+                            drop(txt);
+                        }
                     }
                 }
 
@@ -975,44 +1016,50 @@ impl QualitySyncClient {
                 let mut name_to_ext_id = BTreeMap::new();
                 let mut cf_trash_scores: BTreeMap<String, BTreeMap<String, i32>> = BTreeMap::new();
 
-                for (url, res) in raw_cfs {
-                    let safe_url = redact_url_secrets(&url);
-                    match res {
-                        Err(err) => {
-                            fetch_failures += 1;
-                            warnings.push(format!("Failed fetching TRaSH CF {safe_url}: {err}"));
-                        }
-                        Ok(txt) => match serde_json::from_str::<TrashCustomFormat>(&txt) {
-                            Ok(cf) => {
-                                let lower = cf.name.to_ascii_lowercase();
-                                if !selected_set.is_empty()
-                                    && !needed_trash_ids.contains(&cf.trash_id)
-                                    && !needed_cf_names.contains(&lower)
-                                {
-                                    continue;
-                                }
-                                match convert_trash_cf(&cf, is_sonarr) {
-                                    Ok(converted) => {
-                                        if !cf.trash_scores.is_empty() {
-                                            cf_trash_scores.insert(
-                                                converted.external_id.clone(),
-                                                cf.trash_scores,
-                                            );
-                                        }
-                                        trash_id_to_ext_id.insert(
-                                            cf.trash_id.clone(),
-                                            converted.external_id.clone(),
-                                        );
-                                        name_to_ext_id.insert(lower, converted.external_id.clone());
-                                        custom_formats.push(converted);
-                                    }
-                                    Err(reason) => warnings.push(reason),
-                                }
+                if selected_set.is_empty() || !parsed_profiles.is_empty() {
+                    total_attempted += cf_urls.len();
+                    let mut cf_stream = self.fetch_stream(cf_urls, allow_github_auth);
+                    while let Some((url, res)) = cf_stream.next().await {
+                        let safe_url = redact_url_secrets(&url);
+                        match res {
+                            Err(err) => {
+                                fetch_failures += 1;
+                                warnings.push(format!("Failed fetching TRaSH CF {safe_url}: {err}"));
                             }
-                            Err(err) => warnings.push(format!(
-                                "Skipped invalid TRaSH CF {safe_url}: {err}"
-                            )),
-                        },
+                            Ok(txt) => {
+                                match serde_json::from_str::<TrashCustomFormat>(&txt) {
+                                    Ok(cf) => {
+                                        let lower = cf.name.to_ascii_lowercase();
+                                        if selected_set.is_empty()
+                                            || needed_trash_ids.contains(&cf.trash_id)
+                                            || needed_cf_names.contains(&lower)
+                                        {
+                                            match convert_trash_cf(&cf, is_sonarr) {
+                                                Ok(converted) => {
+                                                    if !cf.trash_scores.is_empty() {
+                                                        cf_trash_scores.insert(
+                                                            converted.external_id.clone(),
+                                                            cf.trash_scores,
+                                                        );
+                                                    }
+                                                    trash_id_to_ext_id.insert(
+                                                        cf.trash_id.clone(),
+                                                        converted.external_id.clone(),
+                                                    );
+                                                    name_to_ext_id.insert(lower, converted.external_id.clone());
+                                                    custom_formats.push(converted);
+                                                }
+                                                Err(reason) => warnings.push(reason),
+                                            }
+                                        }
+                                    }
+                                    Err(err) => warnings.push(format!(
+                                        "Skipped invalid TRaSH CF {safe_url}: {err}"
+                                    )),
+                                }
+                                drop(txt);
+                            }
+                        }
                     }
                 }
 
@@ -1054,19 +1101,17 @@ impl QualitySyncClient {
         })
     }
 
-    async fn fetch_many(
+    fn fetch_stream(
         &self,
         urls: Vec<String>,
         allow_github_auth: bool,
-    ) -> Vec<(String, Result<String>)> {
+    ) -> impl futures::Stream<Item = (String, Result<String>)> + '_ {
         stream::iter(urls)
-            .map(|url| async move {
+            .map(move |url| async move {
                 let res = self.fetch_text(&url, allow_github_auth).await;
                 (url, res)
             })
             .buffered(FETCH_CONCURRENCY)
-            .collect()
-            .await
     }
 
     /// Parse a pasted Profilarr YAML or TRaSH JSON payload purely without database access.
@@ -1083,9 +1128,8 @@ impl QualitySyncClient {
                 {
                     let slug = slugify(&cf.name);
                     let ext_id = format!("profilarr:{slug}");
-                    return Ok(ParsedRawPayload::CustomFormat(convert_profilarr_cf(
-                        &cf, &ext_id,
-                    )));
+                    let converted = convert_profilarr_cf(&cf, &ext_id).map_err(anyhow::Error::msg)?;
+                    return Ok(ParsedRawPayload::CustomFormat(converted));
                 }
                 if let Ok(prof) = serde_saphyr::from_str::<ProfilarrQualityProfile>(payload)
                     && (!prof.qualities.is_empty()
@@ -1166,37 +1210,48 @@ fn is_github_host(raw_url: &str) -> bool {
     )
 }
 
-fn convert_profilarr_cf(cf: &ProfilarrCustomFormat, external_id: &str) -> SyncedCustomFormat {
-    let conditions = cf
-        .conditions
-        .iter()
-        .filter_map(|c| {
-            let pat = c.pattern.as_deref().or(c.regex.as_deref())?.trim();
-            if pat.is_empty() {
-                return None;
+fn convert_profilarr_cf(
+    cf: &ProfilarrCustomFormat,
+    external_id: &str,
+) -> std::result::Result<SyncedCustomFormat, String> {
+    let mut conditions = Vec::with_capacity(cf.conditions.len());
+    for c in &cf.conditions {
+        let pat = c
+            .pattern
+            .as_deref()
+            .or(c.regex.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(pat) = pat else {
+            if c.required {
+                return Err(format!(
+                    "Skipped Profilarr CF '{}': required condition '{}' has no pattern",
+                    cf.name, c.name
+                ));
             }
-            Some(FormatCondition {
-                name: if c.name.trim().is_empty() {
-                    c.cond_type.clone()
-                } else {
-                    c.name.clone()
-                },
-                condition_type: c.cond_type.clone(),
-                pattern: pat.to_string(),
-                negate: c.negate,
-                required: c.required,
-            })
-        })
-        .collect();
+            continue;
+        };
+        conditions.push(FormatCondition {
+            name: if c.name.trim().is_empty() {
+                c.cond_type.clone()
+            } else {
+                c.name.clone()
+            },
+            condition_type: c.cond_type.clone(),
+            pattern: pat.to_string(),
+            negate: c.negate,
+            required: c.required,
+        });
+    }
 
-    SyncedCustomFormat {
+    Ok(SyncedCustomFormat {
         external_id: external_id.to_string(),
         name: cf.name.clone(),
         description: cf.description.clone(),
         include_when_renaming: cf.include_when_renaming,
         conditions,
         source: "profilarr".to_string(),
-    }
+    })
 }
 
 fn convert_trash_cf(
@@ -1233,15 +1288,18 @@ fn convert_trash_cf(
             }
         }
 
-        let mapped_pattern = match spec.fields.get("value") {
-            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        let mapped = match spec.fields.get("value") {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some((
+                map_trash_implementation(&spec.implementation).to_string(),
+                s.clone(),
+            )),
             Some(serde_json::Value::Number(n)) => {
-                map_arr_numeric_field(&spec.implementation, n, is_sonarr)
+                resolve_trash_numeric_spec(&spec.implementation, n, is_sonarr)
             }
             _ => None,
         };
 
-        let Some(pattern) = mapped_pattern else {
+        let Some((condition_type, pattern)) = mapped else {
             if spec.required {
                 return Err(format!(
                     "Skipped TRaSH CF '{}': required specification '{}' could not be mapped",
@@ -1253,7 +1311,7 @@ fn convert_trash_cf(
 
         conditions.push(FormatCondition {
             name: spec.name.clone(),
-            condition_type: map_trash_implementation(&spec.implementation).to_string(),
+            condition_type,
             pattern,
             negate: spec.negate,
             required: spec.required,
@@ -1357,13 +1415,15 @@ fn convert_profilarr_profile(
                             group_to_best.insert(key, canon.clone());
                         }
                     }
+                    let (sanitized_min, sanitized_max) =
+                        sanitize_mb_per_min_bounds(q.min_mb_per_min, q.max_mb_per_min);
                     merge_tier_entry(
                         order,
                         out,
                         canon,
                         effective_allowed,
-                        q.min_mb_per_min,
-                        q.max_mb_per_min,
+                        sanitized_min,
+                        sanitized_max,
                         parent_group.map(str::to_string),
                     );
                 }
@@ -1503,6 +1563,32 @@ fn convert_trash_profile(
         .unwrap_or_else(|| "Bluray-1080p".to_string());
 
     let mut format_scores = BTreeMap::new();
+    // Populate default scores from `formatItems` + CF `trash_scores` first, then layer explicit
+    // `profile.formatScores` overrides on top so partial overrides don't drop the remaining items.
+    if !prof.format_items.is_empty() {
+        let score_set = prof
+            .trash_score_set
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        for (cf_name, tid) in &prof.format_items {
+            let key = trash_id_to_ext_id
+                .get(tid)
+                .cloned()
+                .unwrap_or_else(|| format!("trash:{tid}"));
+            let scores_map = cf_trash_scores.get(&key).or_else(|| {
+                name_to_ext_id
+                    .get(&cf_name.to_ascii_lowercase())
+                    .and_then(|k| cf_trash_scores.get(k))
+            });
+            if let Some(map) = scores_map
+                && let Some(&score) = map.get(score_set).or_else(|| map.get("default"))
+            {
+                format_scores.insert(key, score);
+            }
+        }
+    }
     for (cf_name, score) in &prof.format_scores {
         if let Some(tid) = prof.format_items.get(cf_name) {
             let key = trash_id_to_ext_id
@@ -1518,35 +1604,6 @@ fn convert_trash_profile(
             .cloned()
             .unwrap_or_else(|| format!("trash:{}", slugify(cf_name)));
         format_scores.insert(key, *score);
-    }
-
-    // Modern upstream TRaSH profiles use `trash_score_set` + `formatItems` and store scores
-    // inside each Custom Format's `trash_scores` map instead of `profile.formatScores`.
-    if format_scores.is_empty() && !prof.format_items.is_empty() {
-        let score_set = prof
-            .trash_score_set
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        for (cf_name, tid) in &prof.format_items {
-            let key = trash_id_to_ext_id
-                .get(tid)
-                .cloned()
-                .unwrap_or_else(|| format!("trash:{tid}"));
-            let scores_map = cf_trash_scores
-                .get(&key)
-                .or_else(|| {
-                    name_to_ext_id
-                        .get(&cf_name.to_ascii_lowercase())
-                        .and_then(|k| cf_trash_scores.get(k))
-                });
-            if let Some(map) = scores_map
-                && let Some(&score) = map.get(score_set).or_else(|| map.get("default"))
-            {
-                format_scores.insert(key, score);
-            }
-        }
     }
 
     SyncedQualityProfile {
@@ -1699,6 +1756,80 @@ pub fn map_arr_numeric_field(
         },
         _ => Some(v.to_string()),
     }
+}
+
+fn valid_github_seg(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn valid_github_ref(branch: &str) -> bool {
+    let trimmed = branch.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('\\')
+        && !trimmed.contains('?')
+        && !trimmed.contains('#')
+        && !trimmed.contains("..")
+        && !trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && trimmed
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn is_safe_manifest_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    let decoded = decode_percent(seg);
+    decoded != "."
+        && decoded != ".."
+        && !decoded.contains('/')
+        && !decoded.contains('\\')
+        && !decoded.contains('\0')
+}
+
+fn sanitize_mb_per_min_bounds(min: Option<f64>, max: Option<f64>) -> (Option<f64>, Option<f64>) {
+    let clean_min = min.filter(|&v| v.is_finite() && v >= 0.0);
+    let mut clean_max = max.filter(|&v| v.is_finite() && v >= 0.0);
+    if let (Some(mn), Some(mx)) = (clean_min, clean_max)
+        && mx < mn
+    {
+        clean_max = None;
+    }
+    (clean_min, clean_max)
+}
+
+fn resolve_trash_numeric_spec(
+    impl_name: &str,
+    n: &serde_json::Number,
+    is_sonarr: bool,
+) -> Option<(String, String)> {
+    let v = n.as_i64()?;
+    if impl_name == "SourceSpecification" {
+        if is_sonarr && matches!(v, 2 | 7) {
+            return map_arr_numeric_field(impl_name, n, is_sonarr)
+                .map(|pat| ("quality_modifier".to_string(), pat));
+        }
+        if !is_sonarr {
+            match v {
+                3 => return Some(("release_title".to_string(), r"\b(?:TELECINE|TC)\b".to_string())),
+                4 => return Some(("release_title".to_string(), r"\b(?:WORKPRINT|WP)\b".to_string())),
+                _ => {}
+            }
+        }
+    } else if impl_name == "QualityModifierSpecification" && v == 2 {
+        return Some((
+            "release_title".to_string(),
+            r"\b(?:SCREENER|SCR|DVDSCR|BDSCR)\b".to_string(),
+        ));
+    }
+    map_arr_numeric_field(impl_name, n, is_sonarr)
+        .map(|pat| (map_trash_implementation(impl_name).to_string(), pat))
 }
 
 fn decode_percent(input: &str) -> String {

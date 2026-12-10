@@ -10,7 +10,7 @@ use marquee_domain::parser::make_sort_title;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
-    reject_cloud_metadata_url, validate_base_url,
+    redact_url_secrets, reject_cloud_metadata_url, same_url_origin, validate_base_url,
 };
 use crate::metadata::send_with_resilience;
 use crate::resilience::HttpResilience;
@@ -69,7 +69,7 @@ pub struct TvMazeClient {
 impl std::fmt::Debug for TvMazeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TvMazeClient")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_secrets(&self.base_url))
             .finish()
     }
 }
@@ -136,9 +136,23 @@ impl TvMazeClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("TVMaze redirect missing Location header")?;
-                current_url = current_url
+                let next_url = current_url
                     .join(location)
                     .context("Invalid TVMaze redirect Location URL")?;
+                reject_cloud_metadata_url(next_url.as_str())?;
+                let is_http_upgrade = current_url.scheme() == "http"
+                    && next_url.scheme() == "https"
+                    && current_url
+                        .host_str()
+                        .zip(next_url.host_str())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    && (current_url.port_or_known_default() == Some(80)
+                        && next_url.port_or_known_default() == Some(443)
+                        || current_url.port() == next_url.port());
+                if !same_url_origin(current_url.as_str(), next_url.as_str()) && !is_http_upgrade {
+                    bail!("Blocked TVMaze redirect crossing origin boundary");
+                }
+                current_url = next_url;
                 attach_query = false;
                 continue;
             }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -6,12 +7,13 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
+use url::Url;
 
 use marquee_domain::EpisodeOrdering;
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_bytes, read_limited_json,
-    reject_cloud_metadata_url, validate_base_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_blocked_metadata_ip, read_limited_bytes,
+    read_limited_json, redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
 };
 use crate::metadata::{deserialize_null_default, send_with_resilience};
 use crate::resilience::HttpResilience;
@@ -566,9 +568,49 @@ impl From<AniListMediaRaw> for AniListMediaInfo {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum FlexiblePositiveIntRaw {
+enum FlexibleIntRaw {
     Int(i64),
     Str(String),
+    Bool(bool),
+}
+
+fn is_sentinel_str(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed == "-"
+}
+
+fn deserialize_flexible_int_min<'de, D>(
+    deserializer: D,
+    min_val: i64,
+) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<FlexibleIntRaw>::deserialize(deserializer)?;
+    match opt {
+        None | Some(FlexibleIntRaw::Bool(false)) => Ok(None),
+        Some(FlexibleIntRaw::Bool(true)) => {
+            Err(serde::de::Error::custom("unexpected boolean true for ID"))
+        }
+        Some(FlexibleIntRaw::Int(n)) => {
+            Ok(i32::try_from(n).ok().filter(|&id| i64::from(id) >= min_val))
+        }
+        Some(FlexibleIntRaw::Str(s)) => {
+            let trimmed = s.trim();
+            if is_sentinel_str(trimmed) {
+                return Ok(None);
+            }
+            let n = trimmed
+                .parse::<i64>()
+                .map_err(|_| serde::de::Error::custom("expected integer or numeric string"))?;
+            Ok(i32::try_from(n).ok().filter(|&id| i64::from(id) >= min_val))
+        }
+    }
 }
 
 fn deserialize_flexible_positive_int<'de, D>(
@@ -577,21 +619,41 @@ fn deserialize_flexible_positive_int<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let opt = Option::<FlexiblePositiveIntRaw>::deserialize(deserializer)?;
-    match opt {
-        None => Ok(None),
-        Some(FlexiblePositiveIntRaw::Int(n)) => Ok(i32::try_from(n).ok().filter(|&id| id > 0)),
-        Some(FlexiblePositiveIntRaw::Str(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            let n = trimmed
-                .parse::<i64>()
-                .map_err(|_| serde::de::Error::custom("expected integer or numeric string"))?;
-            Ok(i32::try_from(n).ok().filter(|&id| id > 0))
-        }
+    deserialize_flexible_int_min(deserializer, 1)
+}
+
+fn deserialize_flexible_non_negative_int<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_flexible_int_min(deserializer, 0)
+}
+
+fn is_private_or_loopback_host(url: &Url) -> bool {
+    let Some(host) = url.host_str().map(str::trim) else {
+        return true;
+    };
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") || clean.ends_with(".local") {
+        return true;
     }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_blocked_metadata_ip(ip)
+            || match ip.to_canonical() {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+                IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            };
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -619,9 +681,9 @@ impl FribbTmdbId {
 
 #[derive(Deserialize)]
 struct FribbSeasonMap {
-    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
+    #[serde(default, deserialize_with = "deserialize_flexible_non_negative_int")]
     tmdb: Option<i32>,
-    #[serde(default, deserialize_with = "deserialize_flexible_positive_int")]
+    #[serde(default, deserialize_with = "deserialize_flexible_non_negative_int")]
     tvdb: Option<i32>,
 }
 
@@ -725,9 +787,9 @@ pub struct AnimeClient {
 impl std::fmt::Debug for AnimeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnimeClient")
-            .field("anilist_url", &self.anilist_url)
-            .field("fribb_url", &self.fribb_url)
-            .field("xem_base_url", &self.xem_base_url)
+            .field("anilist_url", &redact_url_secrets(&self.anilist_url))
+            .field("fribb_url", &redact_url_secrets(&self.fribb_url))
+            .field("xem_base_url", &redact_url_secrets(&self.xem_base_url))
             .finish()
     }
 }
@@ -769,7 +831,7 @@ impl AnimeClient {
     }
 
     pub async fn fetch_anilist_by_id(&self, anilist_id: i32) -> Result<Option<AniListMediaInfo>> {
-        let client = self.http.build(false, None)?;
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let body = serde_json::json!({
             "query": ANILIST_BY_ID_QUERY,
             "variables": { "id": anilist_id },
@@ -824,7 +886,7 @@ impl AnimeClient {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let client = self.http.build(false, None)?;
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let body = serde_json::json!({
             "query": ANILIST_SEARCH_QUERY,
             "variables": { "search": trimmed },
@@ -847,14 +909,20 @@ impl AnimeClient {
             .context("Invalid AniList search JSON")?;
         if !parsed.errors.is_empty() {
             let formatted = format_anilist_errors(&parsed.errors);
-            if let Some(page) = parsed.data.and_then(|d| d.page) {
+            let results: Vec<AniListMediaInfo> = parsed
+                .data
+                .and_then(|d| d.page)
+                .map(|p| {
+                    p.media
+                        .into_iter()
+                        .flatten()
+                        .map(AniListMediaInfo::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !results.is_empty() {
                 tracing::warn!(errors = %formatted, "AniList search returned partial GraphQL errors alongside Page data");
-                return Ok(page
-                    .media
-                    .into_iter()
-                    .flatten()
-                    .map(AniListMediaInfo::from)
-                    .collect());
+                return Ok(results);
             }
             bail!("AniList GraphQL search error: {formatted}");
         }
@@ -873,17 +941,67 @@ impl AnimeClient {
     }
 
     pub async fn sync_fribb_index(&self, if_none_match: Option<&str>) -> Result<FribbSyncResult> {
+        const MAX_FRIBB_REDIRECTS: usize = 5;
         let _guard = self.fribb_sync_lock.lock().await;
-        let client = self.http.build(false, None)?;
-        let res = send_with_resilience(&self.resilience, "fribb", || {
-            let mut req = client.get(&self.fribb_url).timeout(FRIBB_TIMEOUT);
-            if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
+        let initial_url = Url::parse(&self.fribb_url).context("Invalid Fribb URL")?;
+        let initial_is_private = is_private_or_loopback_host(&initial_url);
+        let mut current_url = initial_url;
+        let mut attach_if_none_match = true;
+
+        let res = 'redir: {
+            for hop in 0..=MAX_FRIBB_REDIRECTS {
+                reject_cloud_metadata_url(current_url.as_str())?;
+                let req_url = current_url.to_string();
+                let send_etag = attach_if_none_match;
+                let res = send_with_resilience(&self.resilience, "fribb", || {
+                    let mut req = client.get(&req_url).timeout(FRIBB_TIMEOUT);
+                    if send_etag
+                        && let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                    }
+                    req
+                })
+                .await
+                .context("Failed to fetch Fribb anime-lists")?;
+
+                if matches!(
+                    res.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                ) {
+                    if hop == MAX_FRIBB_REDIRECTS {
+                        bail!("Fribb exceeded maximum safe redirect hops ({MAX_FRIBB_REDIRECTS})");
+                    }
+                    let location = res
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .context("Fribb redirect missing Location header")?;
+                    let next_url = current_url
+                        .join(location)
+                        .context("Invalid Fribb redirect Location URL")?;
+                    reject_cloud_metadata_url(next_url.as_str())?;
+                    if !initial_is_private && is_private_or_loopback_host(&next_url) {
+                        bail!(
+                            "Blocked Fribb redirect from public origin to private/loopback address"
+                        );
+                    }
+                    current_url = next_url;
+                    attach_if_none_match = false;
+                    continue;
+                }
+
+                break 'redir res;
             }
-            req
-        })
-        .await
-        .context("Failed to fetch Fribb anime-lists")?;
+            unreachable!("Fribb redirect loop always breaks or returns Err")
+        };
 
         if res.status() == StatusCode::NOT_MODIFIED {
             return Ok(FribbSyncResult::SkippedNotModified);
@@ -903,16 +1021,19 @@ impl AnimeClient {
             .await
             .context("Failed reading Fribb anime-lists body")?;
 
-        let mut de = serde_json::Deserializer::from_slice(&bytes);
-        let (total_parsed, skipped_malformed, index) = serde::de::Deserializer::deserialize_seq(
-            &mut de,
-            FribbStreamVisitor {
-                etag: new_etag.clone(),
-            },
-        )
-        .context("Invalid Fribb anime-lists top-level JSON")?;
-        de.end().context("Trailing data in Fribb anime-lists JSON")?;
-        drop(bytes);
+        let parsed_etag = new_etag.clone();
+        let (total_parsed, skipped_malformed, index) = tokio::task::spawn_blocking(move || {
+            let mut de = serde_json::Deserializer::from_slice(&bytes);
+            let parsed = serde::de::Deserializer::deserialize_seq(
+                &mut de,
+                FribbStreamVisitor { etag: parsed_etag },
+            )
+            .context("Invalid Fribb anime-lists top-level JSON")?;
+            de.end().context("Trailing data in Fribb anime-lists JSON")?;
+            Ok::<_, anyhow::Error>(parsed)
+        })
+        .await
+        .context("Fribb index parse task panicked")??;
 
         let indexed = index.len();
         {
@@ -938,7 +1059,7 @@ impl AnimeClient {
             bail!("Unsupported TheXEM origin '{origin}'; expected 'tvdb' or 'anidb'");
         }
 
-        let client = self.http.build(false, None)?;
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/map/all", self.xem_base_url);
         let id_str = id.to_string();
         let res = send_with_resilience(&self.resilience, "thexem", || {

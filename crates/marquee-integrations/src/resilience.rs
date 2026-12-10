@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use backon::{ExponentialBuilder, Retryable};
 use chrono::{DateTime, Utc};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
@@ -13,6 +13,12 @@ use crate::http::is_ssrf_blocked_error;
 
 const MAX_RESPONSE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+#[derive(Debug)]
+pub enum GatedRetryError<E> {
+    Gate(E),
+    Http(anyhow::Error),
+}
 
 #[derive(Debug)]
 pub enum TransientError<E> {
@@ -202,16 +208,56 @@ impl HttpResilience {
     pub async fn send_with_retry<F>(
         &self,
         provider_label: &str,
-        mut make_req: F,
+        make_req: F,
     ) -> anyhow::Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
+        match self
+            .send_with_retry_gated(
+                provider_label,
+                || async { Ok::<(), std::convert::Infallible>(()) },
+                make_req,
+            )
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(GatedRetryError::Http(err)) => Err(err),
+            Err(GatedRetryError::Gate(infallible)) => match infallible {},
+        }
+    }
+
+    /// Execute an HTTP request with a pre-attempt async gate (e.g. per-indexer RPM quota check)
+    /// charged before every attempt including retries.
+    pub async fn send_with_retry_gated<F, G, Fut, E>(
+        &self,
+        provider_label: &str,
+        mut gate: G,
+        mut make_req: F,
+    ) -> std::result::Result<reqwest::Response, GatedRetryError<E>>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+        G: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    {
         let total_attempts = self.retry_max_times.saturating_add(1);
+        let inline_cap = self.retry_max_delay.max(Duration::from_secs(5));
         for attempt in 0..total_attempts {
+            if let Err(err) = gate().await {
+                return Err(GatedRetryError::Gate(err));
+            }
             match make_req().send().await {
                 Ok(res) => {
                     let status = res.status();
+                    if status == StatusCode::TOO_MANY_REQUESTS
+                        && parse_retry_after(res.headers()).is_some_and(|w| w > inline_cap)
+                    {
+                        tracing::debug!(
+                            provider = provider_label,
+                            "upstream 429 Retry-After exceeds inline retry cap; returning immediately"
+                        );
+                        return Ok(res);
+                    }
                     if is_transient_status(status) && attempt + 1 < total_attempts {
                         let exp_wait = self.backoff_delay(attempt);
                         let wait = if status == StatusCode::TOO_MANY_REQUESTS {
@@ -219,7 +265,7 @@ impl HttpResilience {
                                 .unwrap_or(exp_wait)
                                 .clamp(
                                     self.retry_min_delay.min(Duration::from_secs(1)),
-                                    self.retry_max_delay.max(Duration::from_secs(5)),
+                                    inline_cap,
                                 )
                         } else {
                             exp_wait
@@ -241,12 +287,16 @@ impl HttpResilience {
                 Err(err) => {
                     let clean = err.without_url();
                     if is_ssrf_blocked_error(&clean) {
-                        return Err(anyhow::Error::new(clean)
-                            .context("Blocked outbound request targeting restricted address"));
+                        return Err(GatedRetryError::Http(
+                            anyhow::Error::new(clean)
+                                .context("Blocked outbound request targeting restricted address"),
+                        ));
                     }
                     if attempt + 1 >= total_attempts {
-                        return Err(clean)
-                            .with_context(|| format!("{provider_label} HTTP request failed"));
+                        return Err(GatedRetryError::Http(
+                            anyhow::Error::new(clean)
+                                .context(format!("{provider_label} HTTP request failed")),
+                        ));
                     }
                     let wait = self.backoff_delay(attempt);
                     tracing::warn!(
@@ -260,7 +310,7 @@ impl HttpResilience {
                 }
             }
         }
-        unreachable!("send_with_retry loop returns on final attempt")
+        unreachable!("send_with_retry_gated loop returns on final attempt")
     }
 
     fn backoff_delay(&self, attempt: usize) -> Duration {
