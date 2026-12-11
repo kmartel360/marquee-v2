@@ -1100,6 +1100,7 @@ impl AcquisitionService {
             return Ok(true);
         };
 
+        let bad_groups = self.quality.active_bad_groups().await;
         let cand_ctx = marquee_domain::quality::ScoreContext {
             size_bytes: row
                 .size_bytes
@@ -1108,7 +1109,7 @@ impl AcquisitionService {
             runtime_mins: item.runtime_mins,
             indexer_flags: &[],
             original_language: item.original_language.as_deref(),
-            community_bad_groups: &[],
+            community_bad_groups: &bad_groups,
             seadex_match: None,
         };
         let cand_eval = marquee_domain::quality::score_release_with_context(

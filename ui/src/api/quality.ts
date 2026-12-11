@@ -27,6 +27,11 @@ export type MatchedFormat = Schema<'MatchedFormat'>;
 export type AnimeSimplePreset = Schema<'AnimeSimplePreset'>;
 export type SimulateProfileBody = Schema<'SimulateProfileBody'>;
 export type SimulationResponse = Schema<'SimulationResponse'>;
+export type ProfileOutcomeSummary = Schema<'ProfileOutcomeSummary'>;
+export type SimulatedReleaseVerdict = Schema<'SimulatedReleaseVerdict'>;
+export type BadGroupsFeed = Schema<'BadGroupsFeed'>;
+export type UpdateBadGroupsFeedBody = Schema<'UpdateBadGroupsFeedBody'>;
+export type DirectImportBody = Schema<'DirectImportBody'>;
 export type CatalogQueryBody = Schema<'CatalogQueryBody'>;
 export type CatalogProfileEntryResponse = Schema<'CatalogProfileEntryResponse'>;
 export type CatalogImportBody = Schema<'CatalogImportBody'>;
@@ -187,4 +192,22 @@ export function listQualityCatalog(body: CatalogQueryBody): Promise<CatalogProfi
 
 export function importQualityCatalog(body: CatalogImportBody): Promise<CatalogImportResponse> {
   return api.post('/api/v1/quality/catalog/import', { body });
+}
+
+export function importRawQualityPayload(body: DirectImportBody): Promise<CatalogImportResponse> {
+  return api.post('/api/v1/quality/import', { body });
+}
+
+// ── Community Bad Release Groups Feed ────────────────────────────────────
+
+export function getBadGroupsFeed(): Promise<BadGroupsFeed> {
+  return api.get('/api/v1/quality/bad-groups');
+}
+
+export function updateBadGroupsFeed(body: UpdateBadGroupsFeedBody): Promise<BadGroupsFeed> {
+  return api.put('/api/v1/quality/bad-groups', { body });
+}
+
+export function refreshBadGroupsFeed(): Promise<BadGroupsFeed> {
+  return api.post('/api/v1/quality/bad-groups/refresh');
 }

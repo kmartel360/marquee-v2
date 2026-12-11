@@ -324,6 +324,7 @@ impl AcquisitionService {
             })
             .collect();
 
+        let bad_groups = self.quality.active_bad_groups().await;
         let mut evaluated = Vec::with_capacity(raw_hits.len());
         for (idx_row, rel) in raw_hits {
             let is_blocklisted = block_titles.contains(&rel.title.trim().to_ascii_lowercase())
@@ -337,7 +338,7 @@ impl AcquisitionService {
                 runtime_mins: item.runtime_mins,
                 indexer_flags: &rel.flags,
                 original_language: item.original_language.as_deref(),
-                community_bad_groups: &[],
+                community_bad_groups: &bad_groups,
                 seadex_match: None,
             };
             let mut eval = score_release_with_context(&rel.title, &profile, &ruleset, &ctx);
@@ -852,12 +853,13 @@ impl AcquisitionService {
                             continue;
                         }
 
+                        let bad_groups = self.quality.active_bad_groups().await;
                         let ctx = ScoreContext {
                             size_bytes: rel.size_bytes,
                             runtime_mins: item.runtime_mins,
                             indexer_flags: &rel.flags,
                             original_language: item.original_language.as_deref(),
-                            community_bad_groups: &[],
+                            community_bad_groups: &bad_groups,
                             seadex_match: None,
                         };
                         let eval = score_release_with_context(&rel.title, profile, &ruleset, &ctx);

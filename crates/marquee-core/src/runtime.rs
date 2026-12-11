@@ -143,7 +143,9 @@ impl AppRuntime {
         let config_store = ConfigStore::new(db.clone(), secret_key.clone());
         let auth = AuthService::new(db.clone()).with_task_tracker(tasks.clone());
         let jobs = JobEngine::new(db.clone(), events.clone());
-        let quality = QualityService::new(db.clone()).with_jobs(jobs.clone());
+        let quality = QualityService::new(db.clone())
+            .with_jobs(jobs.clone())
+            .with_config_store(config_store.clone());
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone());
         let catalog = CatalogService::new(db.clone(), events.clone());

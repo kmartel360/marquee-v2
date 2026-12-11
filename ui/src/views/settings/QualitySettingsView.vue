@@ -1,20 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import {
+  AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import CommunitySyncTab from '@/components/quality/CommunitySyncTab.vue';
+import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue';
 import QualityProfileEditor from '@/components/quality/QualityProfileEditor.vue';
 import {
-  applyQualitySizePreset,
   createCustomFormat,
   deleteCustomFormat,
   deleteQualityProfile,
@@ -25,11 +27,13 @@ import {
   updateCustomFormat,
   updateQualityProfile,
   type CustomFormatResponse,
+  type FormatCondition,
   type ProfileSyncSourceResponse,
   type QualityDefinitionResponse,
   type QualityProfileResponse,
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
+import { CATEGORY_LABELS, qualityDisplayLabel } from '@/lib/quality';
 
 type QualityTabId = 'simple' | 'advanced' | 'saved' | 'formats' | 'definitions' | 'sync';
 
@@ -49,7 +53,11 @@ const savedSearch = ref('');
 const savedModeFilter = ref<'all' | 'simple' | 'advanced'>('all');
 const togglingModeId = ref<string | null>(null);
 
-// Custom Format modal
+// Custom Formats tab filter
+const cfSearch = ref('');
+const cfCategoryFilter = ref('all');
+
+// Multi-condition Custom Format modal
 const cfModalOpen = ref(false);
 const cfEditId = ref<string | null>(null);
 const savingCf = ref(false);
@@ -57,8 +65,7 @@ const cfForm = reactive({
   name: '',
   description: '',
   include_when_renaming: false,
-  condition_type: 'release_title',
-  pattern: '',
+  conditions: [] as FormatCondition[],
 });
 
 // Delete confirm
@@ -92,6 +99,26 @@ const filteredSavedProfiles = computed(() => {
   });
 });
 
+const cfCategories = computed(() => {
+  const set = new Set<string>();
+  for (const cf of formats.value) set.add(cf.category || 'other');
+  return Array.from(set).sort();
+});
+
+const filteredFormats = computed(() => {
+  const q = cfSearch.value.trim().toLowerCase();
+  return formats.value.filter((cf) => {
+    const cat = cf.category || 'other';
+    if (cfCategoryFilter.value !== 'all' && cat !== cfCategoryFilter.value) return false;
+    if (!q) return true;
+    return (
+      cf.name.toLowerCase().includes(q) ||
+      (cf.description?.toLowerCase().includes(q) ?? false) ||
+      cat.toLowerCase().includes(q)
+    );
+  });
+});
+
 function showNotice(msg: string): void {
   error.value = '';
   feedback.value = msg;
@@ -109,9 +136,10 @@ function openProfileInTab(p: QualityProfileResponse): void {
 
 function targetSummary(p: QualityProfileResponse): string {
   const allowed = (p.qualities ?? []).filter((q) => q.allowed);
-  if (!allowed.length) return p.cutoff_quality;
-  const lowest = allowed[allowed.length - 1].name;
-  return lowest === p.cutoff_quality ? p.cutoff_quality : `${lowest} → ${p.cutoff_quality}`;
+  if (!allowed.length) return qualityDisplayLabel(p.cutoff_quality);
+  const lowest = qualityDisplayLabel(allowed[allowed.length - 1].name);
+  const target = qualityDisplayLabel(p.cutoff_quality);
+  return lowest === target ? target : `${lowest} → ${target}`;
 }
 
 async function loadAll(): Promise<void> {
@@ -186,13 +214,22 @@ async function toggleProfileMode(p: QualityProfileResponse): Promise<void> {
   }
 }
 
+function newBlankCondition(): FormatCondition {
+  return {
+    name: '',
+    condition_type: 'release_title',
+    pattern: '',
+    negate: false,
+    required: true,
+  };
+}
+
 function openCreateCf(): void {
   cfEditId.value = null;
   cfForm.name = '';
   cfForm.description = '';
   cfForm.include_when_renaming = false;
-  cfForm.condition_type = 'release_title';
-  cfForm.pattern = '';
+  cfForm.conditions = [newBlankCondition()];
   cfModalOpen.value = true;
 }
 
@@ -201,22 +238,39 @@ function openEditCf(cf: CustomFormatResponse): void {
   cfForm.name = cf.name;
   cfForm.description = cf.description ?? '';
   cfForm.include_when_renaming = cf.include_when_renaming;
-  cfForm.condition_type = cf.conditions[0]?.condition_type ?? 'release_title';
-  cfForm.pattern = cf.conditions[0]?.pattern ?? '';
+  cfForm.conditions = cf.conditions.length
+    ? cf.conditions.map((c) => ({ ...c }))
+    : [newBlankCondition()];
   cfModalOpen.value = true;
+}
+
+function addConditionRow(): void {
+  cfForm.conditions.push(newBlankCondition());
+}
+
+function removeConditionRow(idx: number): void {
+  cfForm.conditions.splice(idx, 1);
 }
 
 async function saveCf(): Promise<void> {
   if (!cfForm.name.trim()) return;
   savingCf.value = true;
   error.value = '';
+  const cleanedConditions = cfForm.conditions
+    .filter((c) => c.pattern.trim().length > 0)
+    .map((c, idx) => ({
+      name: c.name.trim() || `${cfForm.name.trim()} #${idx + 1}`,
+      condition_type: c.condition_type,
+      pattern: c.pattern.trim(),
+      negate: Boolean(c.negate),
+      required: c.required ?? true,
+    }));
+
   const body = {
     name: cfForm.name.trim(),
     description: cfForm.description.trim() || null,
     include_when_renaming: cfForm.include_when_renaming,
-    conditions: cfForm.pattern.trim()
-      ? [{ name: cfForm.name.trim(), condition_type: cfForm.condition_type, pattern: cfForm.pattern.trim(), required: true }]
-      : [],
+    conditions: cleanedConditions,
   };
   try {
     if (cfEditId.value) await updateCustomFormat(cfEditId.value, body);
@@ -228,17 +282,6 @@ async function saveCf(): Promise<void> {
     showError(err instanceof ApiClientError ? err.message : 'Failed to save custom format.');
   } finally {
     savingCf.value = false;
-  }
-}
-
-async function applyPreset(preset: string): Promise<void> {
-  error.value = '';
-  feedback.value = '';
-  try {
-    definitions.value = await applyQualitySizePreset({ preset });
-    showNotice(`Applied "${preset}" size preset.`);
-  } catch (err) {
-    showError(err instanceof ApiClientError ? err.message : 'Failed to apply preset.');
   }
 }
 
@@ -264,7 +307,7 @@ onMounted(() => void loadAll());
 </script>
 
 <template>
-  <div class="space-y-4 max-w-5xl min-w-0">
+  <div class="space-y-4 max-w-7xl min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
         Choose Plain-English Simple Lifecycle profiles or full TRaSH Guides / Profilarr Custom Format scoring.
@@ -297,6 +340,7 @@ onMounted(() => void loadAll());
       mode="simple"
       :profiles="profiles"
       :formats="formats"
+      :definitions="definitions"
       :initial-profile-id="focusProfileId"
       @reload="loadAll"
       @open-sync="activeTab = 'sync'"
@@ -310,6 +354,7 @@ onMounted(() => void loadAll());
       mode="advanced"
       :profiles="profiles"
       :formats="formats"
+      :definitions="definitions"
       :initial-profile-id="focusProfileId"
       @reload="loadAll"
       @open-sync="activeTab = 'sync'"
@@ -320,7 +365,7 @@ onMounted(() => void loadAll());
     <!-- Saved Profiles Unified List -->
     <section v-else-if="activeTab === 'saved'" class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
           <button
             v-for="pill in ([
               { key: 'all', label: `All (${profiles.length})` },
@@ -395,22 +440,54 @@ onMounted(() => void loadAll());
 
     <!-- Custom Formats -->
     <section v-else-if="activeTab === 'formats'" class="space-y-3">
-      <div class="flex justify-end">
-        <button type="button" class="btn btn-primary btn-sm" @click="openCreateCf">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+          <div class="relative w-full sm:w-64">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted" />
+            <input
+              v-model="cfSearch"
+              type="text"
+              placeholder="Search custom formats…"
+              class="field pl-8 text-base sm:text-xs"
+            />
+          </div>
+          <select v-model="cfCategoryFilter" class="field w-auto text-base sm:text-xs">
+            <option value="all">All Categories ({{ formats.length }})</option>
+            <option v-for="cat in cfCategories" :key="cat" :value="cat">
+              {{ CATEGORY_LABELS[cat] ?? cat }}
+            </option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm shrink-0" @click="openCreateCf">
           <Plus class="h-3.5 w-3.5" />
           <span>Add Custom Format</span>
         </button>
       </div>
-      <div v-if="!formats.length" class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted">
-        No custom formats yet. Create one or import from TRaSH Guides / Profilarr.
+
+      <div v-if="!filteredFormats.length" class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted">
+        No custom formats match this filter. Create one or import from TRaSH Guides / Profilarr.
       </div>
       <div v-else class="divide-y divide-border border border-border rounded-ui bg-card">
-        <div v-for="cf in formats" :key="String(cf.id)" class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
+        <div
+          v-for="cf in filteredFormats"
+          :key="String(cf.id)"
+          class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+        >
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-semibold text-fg">{{ cf.name }}</span>
-              <span class="chip">{{ cf.category }}</span>
+              <span class="chip">{{ CATEGORY_LABELS[cf.category] ?? cf.category }}</span>
               <span class="chip uppercase">{{ cf.source }}</span>
+              <span class="chip font-mono text-[10px]">{{ cf.conditions.length }} cond</span>
+              <span v-if="cf.include_when_renaming" class="chip text-accent text-[9px]">RENAME TAG</span>
+              <span
+                v-if="cf.compile_warnings?.length"
+                class="chip text-warn text-[10px]"
+                :title="cf.compile_warnings.map((w) => w.message).join(' · ')"
+              >
+                <AlertTriangle class="h-3 w-3" />
+                {{ cf.compile_warnings.length }} warning{{ cf.compile_warnings.length === 1 ? '' : 's' }}
+              </span>
             </div>
             <div v-if="cf.description" class="text-[11px] text-muted truncate">{{ cf.description }}</div>
           </div>
@@ -430,41 +507,16 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <!-- Size Limits -->
-    <section v-else-if="activeTab === 'definitions'" class="space-y-3">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="micro-label mr-1">Apply Global Preset:</span>
-        <button
-          v-for="preset in ['trash', 'balanced', 'compact', 'relaxed']"
-          :key="preset"
-          type="button"
-          class="btn btn-sm capitalize"
-          @click="applyPreset(preset)"
-        >
-          {{ preset }}
-        </button>
-      </div>
-      <div class="overflow-x-auto border border-border rounded-ui bg-card">
-        <table class="ledger">
-          <thead>
-            <tr>
-              <th>Quality Tier</th>
-              <th>Min MB/min</th>
-              <th>Max MB/min</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="d in definitions" :key="String(d.id)">
-              <td class="font-mono font-semibold text-fg">{{ d.quality_name }}</td>
-              <td class="font-mono tabular-nums text-muted">{{ d.min_mb_per_min }}</td>
-              <td class="font-mono tabular-nums text-muted">{{ d.max_mb_per_min ?? 'Unlimited' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <!-- File Size Limits (Full Interactive Sliders, Live Inspector & Storage Estimator) -->
+    <FileSizeLimitsTab
+      v-else-if="activeTab === 'definitions'"
+      :definitions="definitions"
+      @updated="definitions = $event"
+      @notify="showNotice"
+      @error="showError"
+    />
 
-    <!-- Community Sync (TRaSH Guides & Profilarr Catalog + Recurring Sync) -->
+    <!-- Community Sync (TRaSH Guides, Profilarr, Scoped API Keys, Direct Paste & Bad Groups Feed) -->
     <CommunitySyncTab
       v-else
       :sync-sources="syncSources"
@@ -473,46 +525,105 @@ onMounted(() => void loadAll());
       @error="showError"
     />
 
-    <!-- Custom Format Modal -->
+    <!-- Multi-Condition Custom Format Modal -->
     <ArchitecturalModal
       :open="cfModalOpen"
       :title="cfEditId ? 'Edit Custom Format' : 'Add Custom Format'"
-      size="md"
+      size="lg"
       :busy="savingCf"
       @close="cfModalOpen = false"
     >
-      <form class="space-y-3" @submit.prevent="saveCf">
-        <label class="block space-y-1">
-          <span class="micro-label">Name</span>
-          <input v-model="cfForm.name" type="text" class="field text-base sm:text-sm" required />
-        </label>
-        <label class="block space-y-1">
-          <span class="micro-label">Description</span>
-          <input v-model="cfForm.description" type="text" class="field text-base sm:text-sm" />
-        </label>
+      <form class="space-y-3.5" @submit.prevent="saveCf">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
-            <span class="micro-label">Condition Type</span>
-            <select v-model="cfForm.condition_type" class="field text-base sm:text-sm">
-              <option value="release_title">Release Title (Regex)</option>
-              <option value="release_group">Release Group</option>
-              <option value="hdr">HDR Format</option>
-              <option value="audio_codec">Audio Codec</option>
-              <option value="video_codec">Video Codec</option>
-              <option value="resolution">Resolution</option>
-              <option value="source">Source</option>
-              <option value="edition">Edition</option>
-            </select>
+            <span class="micro-label">Name</span>
+            <input v-model="cfForm.name" type="text" class="field text-base sm:text-sm" required />
           </label>
           <label class="block space-y-1">
-            <span class="micro-label">Pattern</span>
-            <input v-model="cfForm.pattern" type="text" class="field font-mono text-base sm:text-sm" placeholder="e.g. DV|DoVi" />
+            <span class="micro-label">Description</span>
+            <input v-model="cfForm.description" type="text" class="field text-base sm:text-sm" />
           </label>
         </div>
+
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="cfForm.include_when_renaming" type="checkbox" class="accent-[var(--accent)]" />
           <span>Include Custom Format when renaming files</span>
         </label>
+
+        <div class="space-y-2 pt-1 border-t border-border">
+          <div class="flex items-center justify-between">
+            <span class="micro-label">CONDITIONS ({{ cfForm.conditions.length }})</span>
+            <button type="button" class="btn btn-sm" @click="addConditionRow">
+              <Plus class="h-3.5 w-3.5" />
+              <span>Add Condition</span>
+            </button>
+          </div>
+
+          <div v-if="!cfForm.conditions.length" class="text-xs text-muted py-3 text-center border border-dashed border-border rounded-ui">
+            No conditions yet. Add at least one condition for this Custom Format to match releases.
+          </div>
+
+          <div
+            v-for="(cond, idx) in cfForm.conditions"
+            :key="idx"
+            class="rounded-ui border border-border bg-bg p-3 space-y-2"
+          >
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <label class="block space-y-1">
+                <span class="micro-label">Label</span>
+                <input
+                  v-model="cond.name"
+                  type="text"
+                  placeholder="Condition name"
+                  class="field text-base sm:text-xs"
+                />
+              </label>
+              <label class="block space-y-1">
+                <span class="micro-label">Type</span>
+                <select v-model="cond.condition_type" class="field text-base sm:text-xs">
+                  <option value="release_title">Release Title (Regex)</option>
+                  <option value="release_group">Release Group</option>
+                  <option value="hdr">HDR Format</option>
+                  <option value="audio_codec">Audio Codec</option>
+                  <option value="video_codec">Video Codec</option>
+                  <option value="resolution">Resolution</option>
+                  <option value="source">Source</option>
+                  <option value="edition">Edition</option>
+                </select>
+              </label>
+              <label class="block space-y-1">
+                <span class="micro-label">Pattern</span>
+                <input
+                  v-model="cond.pattern"
+                  type="text"
+                  placeholder="e.g. DV|DoVi"
+                  class="field font-mono text-base sm:text-xs"
+                />
+              </label>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-4 text-muted">
+                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input v-model="cond.required" type="checkbox" class="accent-[var(--accent)]" />
+                  <span>Required</span>
+                </label>
+                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input v-model="cond.negate" type="checkbox" class="accent-[var(--accent)]" />
+                  <span>Negate (must NOT match)</span>
+                </label>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                :disabled="cfForm.conditions.length <= 1"
+                @click="removeConditionRow(idx)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+                <span>Remove</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </form>
       <template #footer>
         <button type="button" class="btn" @click="cfModalOpen = false">Cancel</button>
