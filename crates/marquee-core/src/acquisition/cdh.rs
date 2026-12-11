@@ -557,6 +557,12 @@ impl AcquisitionService {
             let adapter = match self.build_client_adapter(c) {
                 Ok(a) => a,
                 Err(e) => {
+                    tracing::warn!(
+                        client_id = c.id,
+                        client_name = %c.name,
+                        error = %redact_urls_in_text(&e.to_string()),
+                        "CDH failed to initialize download client adapter"
+                    );
                     summary.errors.push(format!("{}: {}", c.name, e));
                     continue;
                 }
@@ -591,6 +597,12 @@ impl AcquisitionService {
                 }
                 Err(err) => {
                     let msg = redact_urls_in_text(&err.to_string());
+                    tracing::warn!(
+                        client_id = c.id,
+                        client_name = %c.name,
+                        error = %msg,
+                        "CDH failed to poll download client queue"
+                    );
                     summary.errors.push(format!("{}: {}", c.name, msg));
                     let cid = c.id;
                     let _ = self
@@ -899,6 +911,11 @@ impl AcquisitionService {
                 )
             {
                 if media_cfg.read_only_mode {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        release_title = %td.release_title,
+                        "CDH skipping completed download import because Read-Only Safe Mode is active"
+                    );
                     continue;
                 }
                 let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
@@ -924,6 +941,12 @@ impl AcquisitionService {
                     .or(live.remote_output_path.as_deref())
                     .map(PathBuf::from);
                 let Some(output_path) = mapped_path else {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        release_title = %td.release_title,
+                        client_name = %client_row.name,
+                        "CDH moving download to NeedsManualImport: download completed without an output path"
+                    );
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
@@ -941,6 +964,11 @@ impl AcquisitionService {
                 };
 
                 let Some(target_id) = td.version_target_id.map(VersionTargetId::new) else {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        release_title = %td.release_title,
+                        "CDH moving download to NeedsManualImport: no version target attached"
+                    );
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
@@ -960,6 +988,19 @@ impl AcquisitionService {
                 let disc = match discover_output_files(output_path.clone()).await {
                     Ok(d) => d,
                     Err(e) => {
+                        let reason = format!(
+                            "Output path inaccessible: {}",
+                            redact_urls_in_text(&e.to_string())
+                        );
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            release_title = %td.release_title,
+                            output_path = %output_path.display(),
+                            remote_output_path = ?live.remote_output_path,
+                            mapped_output_path = ?live.mapped_output_path,
+                            error = %reason,
+                            "CDH moving download to NeedsManualImport: output path inaccessible (check PUID/PGID permissions and Remote Path Mappings)"
+                        );
                         let manual = importing_state
                             .transition(DownloadEvent::ImportNeedsManual)
                             .unwrap_or(DownloadState::NeedsManualImport);
@@ -968,7 +1009,7 @@ impl AcquisitionService {
                                 td.id,
                                 importing_state,
                                 manual,
-                                Some(&format!("Output path inaccessible: {}", redact_urls_in_text(&e.to_string()))),
+                                Some(&reason),
                                 None,
                             )
                             .await?;
@@ -1032,6 +1073,12 @@ impl AcquisitionService {
                 }
 
                 if disc.video_files.is_empty() {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        release_title = %td.release_title,
+                        output_path = %output_path.display(),
+                        "CDH moving download to NeedsManualImport: no video files found in completed download"
+                    );
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
@@ -1055,6 +1102,13 @@ impl AcquisitionService {
                 {
                     Ok(p) => p,
                     Err(reason) => {
+                        let clean_reason = redact_urls_in_text(&reason);
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            release_title = %td.release_title,
+                            error = %clean_reason,
+                            "CDH moving download to NeedsManualImport: could not plan file import"
+                        );
                         let manual = importing_state
                             .transition(DownloadEvent::ImportNeedsManual)
                             .unwrap_or(DownloadState::NeedsManualImport);
@@ -1063,7 +1117,7 @@ impl AcquisitionService {
                                 td.id,
                                 importing_state,
                                 manual,
-                                Some(&redact_urls_in_text(&reason)),
+                                Some(&clean_reason),
                                 None,
                             )
                             .await?;
@@ -1108,6 +1162,12 @@ impl AcquisitionService {
                 }
 
                 if !import_errors.is_empty() {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        release_title = %td.release_title,
+                        errors = %import_errors.join("; "),
+                        "CDH moving download to NeedsManualImport: import_file failed"
+                    );
                     let manual = importing_state
                         .transition(DownloadEvent::ImportNeedsManual)
                         .unwrap_or(DownloadState::NeedsManualImport);
@@ -1717,18 +1777,18 @@ impl JobHandler for CdhJobHandler {
             .acquisition
             .process_completed_downloads(ctx.cancel.clone())
             .await?;
-        ctx.report_progress(
-            1,
-            1,
-            Some(format!(
-                "CDH checked {} tracked download(s), {} imported",
-                summary.tracked_checked, summary.imported
-            )),
-        )
-        .await?;
+        let summary_msg = format!(
+            "CDH checked {} tracked, imported {}, needs_manual {}, failed {}, errors {}",
+            summary.tracked_checked,
+            summary.imported,
+            summary.needs_manual,
+            summary.failed,
+            summary.errors.len()
+        );
+        ctx.report_progress(1, 1, Some(summary_msg.clone())).await?;
         Ok(Some(json!({
             "summary": summary,
-            "message": format!("CDH imported {} download(s)", summary.imported),
+            "message": summary_msg,
         })))
     }
 }

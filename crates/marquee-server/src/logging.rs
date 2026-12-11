@@ -66,7 +66,9 @@ pub fn init_file_logging(log_dir: &Path, default_level: &str) -> Result<LoggingG
         EnvFilter::try_from_default_env().unwrap_or_else(|_| build_env_filter(default_level));
     let (filter_layer, reload_handle) = reload::Layer::new(initial_filter);
 
-    let stdout_layer = fmt::layer().with_target(true);
+    // Disable ANSI on stdout as well so shared `FormattedFields` on spans (e.g. `http_request`)
+    // never leak raw ANSI escape sequences into `marquee.log`.
+    let stdout_layer = fmt::layer().with_ansi(false).with_target(true);
     let file_layer = fmt::layer()
         .with_ansi(false)
         .with_target(true)
