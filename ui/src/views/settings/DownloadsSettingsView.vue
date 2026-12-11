@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { CheckCircle2, FlaskConical, FolderSearch, Loader2, Pencil, Plus, Save, Trash2 } from 'lucide-vue-next';
+import { CheckCircle2, FlaskConical, FolderSearch, Loader2, Pencil, Plus, RefreshCw, Save, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
@@ -88,6 +88,32 @@ async function loadAll(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+const CLIENT_TYPE_LABELS: Record<string, string> = {
+  qbittorrent: 'qBittorrent',
+  transmission: 'Transmission',
+  deluge: 'Deluge',
+  rtorrent: 'rTorrent',
+  sabnzbd: 'SABnzbd',
+  nzbget: 'NZBGet',
+};
+
+function clientTypeLabel(clientType: string): string {
+  return CLIENT_TYPE_LABELS[clientType.toLowerCase()] ?? clientType;
+}
+
+function clientProtocolBadgeClass(protocol: string): string {
+  const p = protocol.toLowerCase();
+  if (p === 'torrent') return 'border-info/40 bg-info-soft text-info';
+  if (p === 'usenet') return 'border-warn/40 bg-warn-soft text-warn';
+  return 'border-border bg-chip text-muted';
+}
+
+function clientRowToneClass(c: DownloadClientResponse): string {
+  if (!c.enabled) return 'border-l-2 border-l-muted/50 bg-bg/40 opacity-75';
+  if (c.last_error) return 'border-l-2 border-l-[var(--err)]';
+  return 'border-l-2 border-l-[var(--ok)]';
 }
 
 async function handleTestClient(c: DownloadClientResponse): Promise<void> {
@@ -216,23 +242,60 @@ onMounted(() => void loadAll());
       >
         No download clients configured yet.
       </div>
-      <div v-else class="divide-y divide-border border border-border rounded-ui bg-card">
+      <div v-else class="divide-y divide-border border border-border rounded-ui bg-card overflow-hidden">
         <div
           v-for="c in clients"
           :key="String(c.id)"
-          class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
+          class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 transition-colors"
+          :class="clientRowToneClass(c)"
         >
-          <div class="min-w-0 space-y-0.5">
-            <div class="flex flex-wrap items-center gap-2">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-sm font-semibold text-fg">{{ c.name }}</span>
-              <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip">
-                {{ c.client_type }}
+              <span
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase border rounded-chip"
+                :class="
+                  c.enabled
+                    ? 'border-ok/40 bg-ok-soft text-ok'
+                    : 'border-warn/40 bg-warn-soft text-warn'
+                "
+              >
+                <span
+                  class="h-1.5 w-1.5 rounded-full"
+                  :class="c.enabled ? 'bg-[var(--ok)]' : 'bg-[var(--warn)]'"
+                />
+                <span>{{ c.enabled ? 'Enabled' : 'Disabled' }}</span>
               </span>
-              <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-bg text-muted rounded-chip">
+              <span
+                class="px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase border rounded-chip"
+                :class="clientProtocolBadgeClass(c.protocol)"
+              >
                 {{ c.protocol }}
+              </span>
+              <span class="px-1.5 py-0.5 font-mono text-[10px] font-semibold border border-border-strong bg-obi text-fg rounded-chip">
+                {{ clientTypeLabel(c.client_type) }}
+              </span>
+              <span
+                v-if="c.source === 'prowlarr'"
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase border border-accent/40 bg-accent-soft text-accent rounded-chip"
+                title="Synced automatically from Prowlarr"
+              >
+                <RefreshCw class="h-2.5 w-2.5" />
+                <span>Prowlarr Sync</span>
+              </span>
+              <span
+                v-else
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-chip text-muted rounded-chip"
+                title="Added manually in Marquee"
+              >
+                Manual
               </span>
             </div>
             <div class="font-mono text-xs text-muted break-all">{{ c.base_url }}</div>
+            <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted">
+              <span>Priority {{ c.priority }}</span>
+              <span>· Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}</span>
+            </div>
             <div v-if="c.last_error" class="font-mono text-[11px] text-err break-words">{{ c.last_error }}</div>
           </div>
 

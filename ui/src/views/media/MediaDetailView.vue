@@ -19,6 +19,7 @@ import {
   type ActivityHistoryResponse,
 } from '@/api/acquisition';
 import {
+  deleteMedia,
   getMedia,
   lookupMedia,
   refreshMediaMetadata,
@@ -38,7 +39,7 @@ import {
 } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
-import { formatDateTime } from '@/lib/format';
+import { formatBytes, formatDateTime } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -88,8 +89,16 @@ const fixMatchError = ref('');
 // Per-item activity history
 const itemHistory = ref<ActivityHistoryResponse[]>([]);
 
+// Delete entire title from library
+const deleteMediaOpen = ref(false);
+const deleteMediaFiles = ref(false);
+const deleteMediaExclusion = ref(false);
+const deletingMedia = ref(false);
+const deleteMediaError = ref<string | null>(null);
+
+// Delete individual version target (when 2+ versions exist)
 const removeTargetId = ref<string | null>(null);
-const addExclusionOnRemove = ref(false);
+const removeTargetDeleteFiles = ref(false);
 const removingTarget = ref(false);
 const removeError = ref<string | null>(null);
 
@@ -353,11 +362,51 @@ function openOrganize(targetId?: string): void {
   organizeOpen.value = true;
 }
 
+const totalMediaFilesCount = computed(() =>
+  targets.value.reduce((acc, t) => acc + (t.summary.file_count || 0), 0),
+);
+
+const totalMediaSizeBytes = computed(() =>
+  targets.value.reduce((acc, t) => acc + (t.summary.total_size_bytes || 0), 0),
+);
+
+const removingTargetObj = computed(
+  () => targets.value.find((t) => String(t.summary.id) === removeTargetId.value) ?? null,
+);
+
+function requestDeleteMedia(): void {
+  if (!media.value || effectiveReadOnly.value) return;
+  deleteMediaOpen.value = true;
+  deleteMediaFiles.value = false;
+  deleteMediaExclusion.value = false;
+  deleteMediaError.value = null;
+}
+
+async function confirmDeleteMedia(): Promise<void> {
+  if (!media.value) return;
+  deletingMedia.value = true;
+  deleteMediaError.value = null;
+  const libId = sourceLibrary.value ? String(sourceLibrary.value.id) : null;
+  try {
+    await deleteMedia(String(media.value.id), {
+      deleteFiles: deleteMediaFiles.value,
+      addImportExclusion: deleteMediaExclusion.value,
+    });
+    deleteMediaOpen.value = false;
+    await router.push(libId ? `/library/${libId}` : '/');
+  } catch (err) {
+    deleteMediaError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to delete title from library.';
+  } finally {
+    deletingMedia.value = false;
+  }
+}
+
 function requestRemoveTarget(targetId?: string): void {
   const id = targetId ?? activeTargetId.value;
-  if (!id || effectiveReadOnly.value) return;
+  if (!id || effectiveReadOnly.value || targets.value.length <= 1) return;
   removeTargetId.value = id;
-  addExclusionOnRemove.value = false;
+  removeTargetDeleteFiles.value = false;
   removeError.value = null;
 }
 
@@ -365,18 +414,14 @@ async function confirmRemoveTarget(): Promise<void> {
   if (!removeTargetId.value) return;
   removingTarget.value = true;
   removeError.value = null;
-  const libId = sourceLibrary.value ? String(sourceLibrary.value.id) : null;
-  const wasLastTarget = targets.value.length <= 1;
   try {
-    await deleteTarget(removeTargetId.value, addExclusionOnRemove.value);
+    await deleteTarget(removeTargetId.value, {
+      deleteFiles: removeTargetDeleteFiles.value,
+    });
     removeTargetId.value = null;
-    if (wasLastTarget && libId) {
-      await router.push(`/library/${libId}`);
-    } else {
-      await loadAll();
-    }
+    await loadAll();
   } catch (err) {
-    removeError.value = err instanceof ApiClientError ? err.message : 'Failed to remove version target.';
+    removeError.value = err instanceof ApiClientError ? err.message : 'Failed to delete version.';
   } finally {
     removingTarget.value = false;
   }
@@ -457,7 +502,7 @@ const organizeTargetLabel = computed(() => {
         @fix-match="openFixMatch()"
         @organize="openOrganize()"
         @edit="editDrawerOpen = true"
-        @delete="requestRemoveTarget()"
+        @delete="requestDeleteMedia()"
       />
 
       <!-- 4.2 Two-Column Workspace (xl:grid-cols-12) -->
@@ -649,22 +694,101 @@ const organizeTargetLabel = computed(() => {
         </div>
       </ArchitecturalModal>
 
-      <!-- Remove Version Target Confirmation -->
+      <!-- Delete Entire Title Confirmation -->
+      <ConfirmModal
+        :open="deleteMediaOpen"
+        :title="`Delete '${media.title}' from Library`"
+        :message="`Remove '${media.title}' and ${targets.length === 1 ? 'its version target' : `all ${targets.length} version targets`} from Marquee?`"
+        confirm-label="Delete Title"
+        danger
+        :busy="deletingMedia"
+        :error="deleteMediaError"
+        @close="deleteMediaOpen = false"
+        @confirm="confirmDeleteMedia"
+      >
+        <div class="space-y-2.5 pt-1">
+          <div
+            v-if="totalMediaFilesCount > 0"
+            class="border border-border bg-bg px-3 py-2 font-mono text-[11px] text-muted tabular-nums rounded-ui"
+          >
+            {{ targets.length }} {{ targets.length === 1 ? 'version' : 'versions' }} ·
+            {{ totalMediaFilesCount }} {{ totalMediaFilesCount === 1 ? 'file' : 'files' }}
+            <span v-if="totalMediaSizeBytes > 0"> · {{ formatBytes(totalMediaSizeBytes) }}</span>
+          </div>
+
+          <label class="flex items-start gap-2 text-xs text-fg cursor-pointer">
+            <input
+              v-model="deleteMediaFiles"
+              type="checkbox"
+              class="mt-0.5 accent-[var(--accent)]"
+              :disabled="effectiveReadOnly || totalMediaFilesCount === 0"
+            />
+            <span>
+              Delete all media files from disk
+              <span class="block text-[11px] text-muted">
+                {{
+                  recycleBinPath
+                    ? `Files will be moved to the recycle bin (${recycleBinPath}).`
+                    : 'Files will be permanently deleted from disk. This cannot be undone.'
+                }}
+              </span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2 text-xs text-fg cursor-pointer">
+            <input
+              v-model="deleteMediaExclusion"
+              type="checkbox"
+              class="mt-0.5 accent-[var(--accent)]"
+            />
+            <span>Add to import exclusion list (prevent automatic re-add from lists or scans)</span>
+          </label>
+        </div>
+      </ConfirmModal>
+
+      <!-- Delete Individual Version Confirmation -->
       <ConfirmModal
         :open="Boolean(removeTargetId)"
-        title="Remove Version Target"
-        message="Remove this version target from Marquee? Media files on disk are preserved."
-        confirm-label="Remove Target"
+        :title="removingTargetObj ? `Delete Version '${removingTargetObj.summary.label}'` : 'Delete Version'"
+        message="Remove this version target from Marquee? Other versions of this title will remain intact."
+        confirm-label="Delete Version"
         danger
         :busy="removingTarget"
         :error="removeError"
         @close="removeTargetId = null"
         @confirm="confirmRemoveTarget"
       >
-        <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer pt-1">
-          <input v-model="addExclusionOnRemove" type="checkbox" class="accent-[var(--accent)]" />
-          <span>Add to import exclusion list (prevent automatic re-add)</span>
-        </label>
+        <div class="space-y-2.5 pt-1">
+          <div
+            v-if="removingTargetObj && removingTargetObj.summary.file_count > 0"
+            class="border border-border bg-bg px-3 py-2 font-mono text-[11px] text-muted tabular-nums rounded-ui"
+          >
+            {{ removingTargetObj.summary.file_count }}
+            {{ removingTargetObj.summary.file_count === 1 ? 'file' : 'files' }}
+            <span v-if="removingTargetObj.summary.total_size_bytes > 0">
+              · {{ formatBytes(removingTargetObj.summary.total_size_bytes) }}
+            </span>
+          </div>
+
+          <label class="flex items-start gap-2 text-xs text-fg cursor-pointer">
+            <input
+              v-model="removeTargetDeleteFiles"
+              type="checkbox"
+              class="mt-0.5 accent-[var(--accent)]"
+              :disabled="effectiveReadOnly || (removingTargetObj?.summary.file_count ?? 0) === 0"
+            />
+            <span>
+              Delete attached files for this version from disk
+              <span class="block text-[11px] text-muted">
+                {{
+                  recycleBinPath
+                    ? `Files will be moved to the recycle bin (${recycleBinPath}).`
+                    : 'Files will be permanently deleted from disk. This cannot be undone.'
+                }}
+              </span>
+            </span>
+          </label>
+        </div>
       </ConfirmModal>
     </template>
   </div>

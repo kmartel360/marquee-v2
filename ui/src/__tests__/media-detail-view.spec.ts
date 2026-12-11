@@ -8,13 +8,16 @@ import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
 const getMediaMock = vi.fn();
+const deleteMediaMock = vi.fn().mockResolvedValue(undefined);
 const listTargetsMock = vi.fn();
 const getTargetMock = vi.fn();
+const deleteTargetMock = vi.fn().mockResolvedValue(undefined);
 const interactiveSearchMock = vi.fn();
 const previewOrganizeMock = vi.fn();
 
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
+  deleteMedia: (...args: unknown[]) => deleteMediaMock(...args),
   lookupMedia: vi.fn().mockResolvedValue([]),
   refreshMediaMetadata: vi.fn().mockResolvedValue({}),
   rematchMediaItem: vi.fn().mockResolvedValue({}),
@@ -29,7 +32,7 @@ vi.mock('@/api/targets', () => ({
   getTarget: (...args: unknown[]) => getTargetMock(...args),
   createTarget: vi.fn(),
   updateTarget: vi.fn(),
-  deleteTarget: vi.fn().mockResolvedValue(undefined),
+  deleteTarget: (...args: unknown[]) => deleteTargetMock(...args),
   setSeasonMonitoring: vi.fn().mockResolvedValue({}),
   setEpisodesMonitoring: vi.fn().mockResolvedValue({}),
 }));
@@ -248,7 +251,7 @@ describe('MediaDetailView', () => {
       global: { plugins: [i18n, router] },
     });
     await flushPromises();
-    return { wrapper, shell };
+    return { wrapper, shell, router };
   }
 
   it('renders hero, version targets, owned file specs, and metadata rail', async () => {
@@ -293,6 +296,77 @@ describe('MediaDetailView', () => {
 
     expect(previewOrganizeMock).toHaveBeenCalledWith('100');
     expect(document.body.textContent).toContain('Dune (2021).mkv');
+    wrapper.unmount();
+  });
+
+  it('hides version delete when only 1 version exists and deletes entire title from hero with safe default', async () => {
+    deleteMediaMock.mockClear();
+    const { wrapper, router } = await mountDetail();
+
+    // Option A: single version hides per-version delete button
+    expect(wrapper.find('button[aria-label="Delete version"]').exists()).toBe(false);
+
+    // Top-right Delete opens Delete Title modal with safe default (deleteFiles = false)
+    const heroDeleteBtn = wrapper.find('button[title="Delete title from library"]');
+    expect(heroDeleteBtn.exists()).toBe(true);
+    await heroDeleteBtn.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("Delete 'Dune' from Library");
+    const checkboxes = Array.from(dialog!.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    expect(checkboxes[0].checked).toBe(false);
+    expect(checkboxes[1].checked).toBe(false);
+
+    const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Delete Title'),
+    );
+    confirmBtn!.click();
+    await flushPromises();
+
+    expect(deleteMediaMock).toHaveBeenCalledWith('42', {
+      deleteFiles: false,
+      addImportExclusion: false,
+    });
+    expect(router.currentRoute.value.path).toBe('/library/1');
+    wrapper.unmount();
+  });
+
+  it('shows per-version delete when 2+ versions exist and deletes only that version', async () => {
+    deleteTargetMock.mockClear();
+    const secondTarget = {
+      ...sampleTarget,
+      summary: { ...sampleTarget.summary, id: '101', label: '1080p WEB' },
+      files: [],
+    };
+    listTargetsMock.mockResolvedValueOnce({
+      items: [sampleTarget.summary, secondTarget.summary],
+      total: 2,
+      page: 1,
+      page_size: 25,
+      has_more: false,
+    });
+    getTargetMock.mockImplementation((id: string) =>
+      Promise.resolve(id === '101' ? secondTarget : sampleTarget),
+    );
+
+    const { wrapper } = await mountDetail();
+
+    const versionDeleteBtn = wrapper.find('button[aria-label="Delete version"]');
+    expect(versionDeleteBtn.exists()).toBe(true);
+    await versionDeleteBtn.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("Delete Version '4K Remux'");
+    const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Delete Version'),
+    );
+    confirmBtn!.click();
+    await flushPromises();
+
+    expect(deleteTargetMock).toHaveBeenCalledWith('100', { deleteFiles: false });
     wrapper.unmount();
   });
 });

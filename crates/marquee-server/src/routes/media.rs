@@ -1151,6 +1151,39 @@ async fn get_media_item(
 }
 
 #[utoipa::path(
+    delete,
+    path = "/media/{id}",
+    tag = "Media",
+    params(
+        ("id" = MediaItemId, Path, description = "Media item ID"),
+        DeleteTargetQuery
+    ),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 204, description = "Media item and all its version targets deleted"),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn delete_media_item(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Query(q): Query<DeleteTargetQuery>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("library.delete")?;
+    state
+        .runtime
+        .targets
+        .delete_media_item(
+            MediaItemId::new(id),
+            q.delete_files,
+            q.add_import_exclusion,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
     post,
     path = "/media/{id}/episodes/sync",
     tag = "Media",
@@ -1405,6 +1438,8 @@ async fn update_target(
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct DeleteTargetQuery {
     #[serde(default)]
+    pub delete_files: bool,
+    #[serde(default)]
     pub add_import_exclusion: bool,
 }
 
@@ -1432,7 +1467,11 @@ async fn delete_target(
     state
         .runtime
         .targets
-        .delete_target(VersionTargetId::new(id), q.add_import_exclusion)
+        .delete_target(
+            VersionTargetId::new(id),
+            q.delete_files,
+            q.add_import_exclusion,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1915,7 +1954,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(list_genres))
         .routes(routes!(lookup_media))
         .routes(routes!(lookup_anime_mappings))
-        .routes(routes!(get_media_item))
+        .routes(routes!(get_media_item, delete_media_item))
         .routes(routes!(refresh_media_metadata))
         .routes(routes!(rematch_media_item))
         .routes(routes!(sync_media_episodes))

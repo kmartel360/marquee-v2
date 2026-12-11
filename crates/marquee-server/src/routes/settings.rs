@@ -821,12 +821,12 @@ async fn update_metadata(
 async fn test_tmdb(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
-    body: Option<Json<TestTmdbBody>>,
+    body: Option<Json<Option<TestTmdbBody>>>,
 ) -> Result<Json<TmdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
     let (override_key, override_url) = match body {
-        Some(Json(b)) => (b.api_key, b.base_url),
-        None => (None, None),
+        Some(Json(Some(b))) => (b.api_key, b.base_url),
+        _ => (None, None),
     };
     let res = state
         .runtime
@@ -850,12 +850,12 @@ async fn test_tmdb(
 async fn test_tvdb(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
-    body: Option<Json<TestTvdbBody>>,
+    body: Option<Json<Option<TestTvdbBody>>>,
 ) -> Result<Json<TvdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
     let (key, pin, base_url) = match body {
-        Some(Json(b)) => (b.api_key, b.pin, b.base_url),
-        None => (None, None, None),
+        Some(Json(Some(b))) => (b.api_key, b.pin, b.base_url),
+        _ => (None, None, None),
     };
     let res = state
         .runtime

@@ -56,6 +56,11 @@ vi.mock('@/api/settings', () => ({
     seadex_enabled: true,
     seadex_best_bonus: 3000,
     seadex_preferred_bonus: 1500,
+    protocol_preference: 'none',
+    broadcast_pre_air_guard_enabled: true,
+    sweep_batch_size: 25,
+    sweep_cooldown_hours: 24,
+    max_auto_grabs_per_hour: 10,
   }),
   putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
 }));
@@ -302,6 +307,29 @@ vi.mock('@/api/acquisition', () => ({
       avg_response_ms: 120,
       consecutive_failures: 0,
       rate_limit_per_min: 60,
+      source: 'prowlarr',
+      created_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: '2',
+      name: 'NZBgeek Manual',
+      protocol: 'newznab',
+      base_url: 'https://api.nzbgeek.info',
+      api_path: '/api',
+      enabled: false,
+      enable_rss: true,
+      enable_automatic_search: true,
+      enable_interactive_search: true,
+      priority: 30,
+      minimum_seeders: 0,
+      freeleech_mode: 'none',
+      allow_insecure_tls: false,
+      has_api_key: true,
+      categories: [],
+      avg_response_ms: 0,
+      consecutive_failures: 0,
+      rate_limit_per_min: 60,
+      source: 'manual',
       created_at: '2026-01-01T00:00:00Z',
     },
   ]),
@@ -322,6 +350,27 @@ vi.mock('@/api/acquisition', () => ({
       remove_completed: true,
       remove_failed: true,
       ignore_tls_errors: false,
+      source: 'prowlarr',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: '2',
+      name: 'SABnzbd Backup',
+      client_type: 'sabnzbd',
+      protocol: 'usenet',
+      base_url: 'http://sabnzbd:8080',
+      enabled: false,
+      has_secret: true,
+      priority: 2,
+      category_movies: 'movies',
+      category_tv: 'tv',
+      category_anime: 'anime',
+      add_paused: false,
+      remove_completed: true,
+      remove_failed: true,
+      ignore_tls_errors: false,
+      source: 'manual',
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
@@ -525,13 +574,175 @@ describe('Settings — Media & Acquisition', () => {
     const wrapper = mount(IndexersSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('Prowlarr Torrent');
+    expect(wrapper.text()).toContain('Prowlarr Sync');
+    expect(wrapper.text()).toContain('Manual');
+    expect(wrapper.text()).toContain('Enabled');
+    expect(wrapper.text()).toContain('Disabled');
+    expect(wrapper.text()).toContain('torznab');
+    expect(wrapper.text()).toContain('newznab');
+    expect(wrapper.html()).toContain('text-info');
+    expect(wrapper.html()).toContain('text-warn');
     expect(wrapper.text()).toContain('Search & Automation');
+
+    // Switch to Search & Automation and confirm Protocol Preference was moved to Delay Profiles
+    const autoTab = wrapper.findAll('button').find((b) => b.text().includes('Search & Automation'));
+    await autoTab!.trigger('click');
+    expect(wrapper.text()).toContain('RSS SYNC, SWEEP CADENCE');
+    expect(wrapper.text()).not.toContain('Protocol Preference');
+  });
+
+  it('renders Delay Profiles tab with Global Hybrid Protocol Preference, profile boxes, and full-parity modal', async () => {
+    const qualityApi = await import('@/api/quality');
+    const settingsApi = await import('@/api/settings');
+    vi.mocked(qualityApi.listDelayProfiles).mockResolvedValue([
+      {
+        id: '1',
+        name: 'Default',
+        priority: 100,
+        enabled: true,
+        is_default: true,
+        preferred_protocol: 'usenet',
+        usenet_delay_mins: 180,
+        torrent_delay_mins: 180,
+        fallback_protocol_delay_mins: 60,
+        min_usenet_age_mins: 15,
+        bypass_if_highest_quality: true,
+        bypass_if_above_cf_score: null,
+        tag_ids: [],
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: '2',
+        name: '4K Priority',
+        priority: 10,
+        enabled: true,
+        is_default: false,
+        preferred_protocol: 'torrent',
+        usenet_delay_mins: 60,
+        torrent_delay_mins: 60,
+        fallback_protocol_delay_mins: 30,
+        min_usenet_age_mins: 0,
+        bypass_if_highest_quality: true,
+        bypass_if_above_cf_score: 1500,
+        tag_ids: ['1'],
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ]);
+    vi.mocked(qualityApi.createDelayProfile).mockResolvedValue({
+      id: '3',
+      name: 'Anime Fast',
+      priority: 10,
+      enabled: true,
+      is_default: false,
+      preferred_protocol: 'torrent',
+      usenet_delay_mins: 60,
+      torrent_delay_mins: 60,
+      fallback_protocol_delay_mins: 45,
+      min_usenet_age_mins: 15,
+      bypass_if_highest_quality: true,
+      bypass_if_above_cf_score: 2000,
+      tag_ids: ['1'],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+
+    const wrapper = mount(IndexersSettingsView, {
+      attachTo: document.body,
+      global: { plugins: [i18n] },
+    });
+    await flushPromises();
+
+    const delayTab = wrapper.findAll('button').find((b) => b.text().includes('Delay Profiles'));
+    await delayTab!.trigger('click');
+
+    // Global Hybrid Protocol Preference card is present
+    expect(wrapper.text()).toContain('GLOBAL HYBRID PROTOCOL PREFERENCE');
+    expect(wrapper.text()).toContain('Default');
+    expect(wrapper.text()).toContain('4K Priority');
+    expect(wrapper.text()).toContain('#uhd');
+    expect(wrapper.text()).toContain('CF ≥ 1500 bypass');
+
+    // Select Usenet First override and save
+    const protoSelect = wrapper.find('select[aria-label="Global Hybrid Protocol Preference"]');
+    await protoSelect.setValue('prefer_usenet');
+    expect(wrapper.text()).toContain('overrides per-profile protocol priority');
+    const savePrefBtn = wrapper.findAll('button').find((b) => b.text().includes('Save Preference'));
+    await savePrefBtn!.trigger('click');
+    await flushPromises();
+    expect(settingsApi.putAutomationSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ protocol_preference: 'prefer_usenet' }),
+    );
+
+    // Open Add Delay Profile modal
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Delay Profile'));
+    await addBtn!.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Create Delay Profile');
+    expect(dialog?.textContent).toContain('Behavior:');
+    expect(dialog?.textContent).toContain('Prefer Paid NZB (Usenet)');
+    expect(dialog?.textContent).toContain('Minimum Usenet Propagation Age: 15 min');
+
+    // Fill name, pick Prefer Torrents, Short (1h) preset, tag #uhd, CF bypass 2000
+    const nameInput = dialog!.querySelector('input[type="text"]') as HTMLInputElement;
+    nameInput.value = 'Anime Fast';
+    nameInput.dispatchEvent(new Event('input'));
+
+    const modalButtons = Array.from(dialog!.querySelectorAll('button'));
+    modalButtons.find((b) => b.textContent?.includes('Prefer Torrents'))!.click();
+    modalButtons.find((b) => b.textContent?.includes('Short (1h)'))!.click();
+    modalButtons.find((b) => b.textContent?.includes('#uhd'))!.click();
+    await flushPromises();
+
+    const numberInputs = Array.from(dialog!.querySelectorAll('input[type="number"]')) as HTMLInputElement[];
+    // [0] = Priority, [1] = Fallback Protocol Wait Window, [2] = Optional CF Score Bypass Threshold
+    numberInputs[1].value = '45';
+    numberInputs[1].dispatchEvent(new Event('input'));
+    numberInputs[2].value = '2000';
+    numberInputs[2].dispatchEvent(new Event('input'));
+    await flushPromises();
+
+    expect(dialog?.textContent).toContain('Prefer Torrents; hold Usenet for 45m');
+    expect(dialog?.textContent).toContain('Wait up to 60m for a better quality release');
+
+    modalButtons.find((b) => b.textContent?.includes('Save Delay Profile'))!.click();
+    await flushPromises();
+
+    expect(qualityApi.createDelayProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Anime Fast',
+        priority: 10,
+        enabled: true,
+        is_default: false,
+        preferred_protocol: 'torrent',
+        usenet_delay_mins: 60,
+        torrent_delay_mins: 60,
+        fallback_protocol_delay_mins: 45,
+        min_usenet_age_mins: 15,
+        bypass_if_highest_quality: true,
+        bypass_if_above_cf_score: 2000,
+        tag_ids: ['1'],
+      }),
+    );
+    wrapper.unmount();
   });
 
   it('renders DownloadsSettingsView download clients list and download handling tab', async () => {
     const wrapper = mount(DownloadsSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('qBittorrent Main');
+    expect(wrapper.text()).toContain('qBittorrent');
+    expect(wrapper.text()).toContain('SABnzbd');
+    expect(wrapper.text()).toContain('Prowlarr Sync');
+    expect(wrapper.text()).toContain('Manual');
+    expect(wrapper.text()).toContain('Enabled');
+    expect(wrapper.text()).toContain('Disabled');
+    expect(wrapper.html()).toContain('text-info');
+    expect(wrapper.html()).toContain('text-warn');
     expect(wrapper.text()).toContain('Download Handling');
   });
 });

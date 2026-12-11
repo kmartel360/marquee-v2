@@ -1566,7 +1566,7 @@ export interface paths {
         get: operations["get_media_item"];
         put?: never;
         post?: never;
-        delete?: never;
+        delete: operations["delete_media_item"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3315,6 +3315,7 @@ export interface components {
             remove_completed: boolean;
             remove_failed: boolean;
             seed_relocate_path?: string | null;
+            source: string;
             /** Format: date-time */
             updated_at: string;
             username?: string | null;
@@ -3699,6 +3700,7 @@ export interface components {
             /** Format: int32 */
             seed_time_limit_mins?: number | null;
             skip_stalled_strikes: boolean;
+            source: string;
             /** Format: int64 */
             total_failures: number;
             /** Format: int64 */
@@ -9112,6 +9114,39 @@ export interface operations {
             };
         };
     };
+    delete_media_item: {
+        parameters: {
+            query?: {
+                delete_files?: boolean;
+                add_import_exclusion?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Media item and all its version targets deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     sync_media_episodes: {
         parameters: {
             query?: never;
@@ -11502,6 +11537,7 @@ export interface operations {
     delete_target: {
         parameters: {
             query?: {
+                delete_files?: boolean;
                 add_import_exclusion?: boolean;
             };
             header?: never;

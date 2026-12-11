@@ -83,6 +83,7 @@ pub struct IndexerResponse {
     pub skip_stalled_strikes: bool,
     pub last_rss_guid: Option<String>,
     pub last_rss_pub_date: Option<DateTime<Utc>>,
+    pub source: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -123,6 +124,7 @@ impl From<IndexerView> for IndexerResponse {
             skip_stalled_strikes: v.skip_stalled_strikes,
             last_rss_guid: v.last_rss_guid,
             last_rss_pub_date: v.last_rss_pub_date,
+            source: v.source,
             created_at: v.created_at,
             updated_at: v.updated_at,
         }
@@ -217,6 +219,7 @@ pub struct DownloadClientResponse {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub source: String,
     pub last_error: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -243,6 +246,7 @@ impl From<DownloadClientView> for DownloadClientResponse {
             add_paused: v.add_paused,
             ignore_tls_errors: v.ignore_tls_errors,
             seed_relocate_path: v.seed_relocate_path,
+            source: v.source,
             last_error: v.last_error,
             last_checked_at: v.last_checked_at,
             created_at: v.created_at,

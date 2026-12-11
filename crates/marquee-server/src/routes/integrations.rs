@@ -443,12 +443,12 @@ async fn refresh_media_server(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
-    body: Option<Json<RefreshMediaServerBody>>,
+    body: Option<Json<Option<RefreshMediaServerBody>>>,
 ) -> Result<Json<MediaServerRefreshOutcomeResponse>, ApiError> {
     principal.require_permission("library.manage")?;
     let (path, event) = match body {
-        Some(Json(b)) => (b.path, b.event.unwrap_or(MediaServerEvent::Import)),
-        None => (None, MediaServerEvent::Import),
+        Some(Json(Some(b))) => (b.path, b.event.unwrap_or(MediaServerEvent::Import)),
+        _ => (None, MediaServerEvent::Import),
     };
     let outcome = state
         .runtime
@@ -469,12 +469,12 @@ async fn refresh_media_server(
 async fn refresh_all_media_servers(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
-    body: Option<Json<RefreshMediaServerBody>>,
+    body: Option<Json<Option<RefreshMediaServerBody>>>,
 ) -> Result<Json<Vec<MediaServerRefreshOutcomeResponse>>, ApiError> {
     principal.require_permission("library.manage")?;
     let (path, event) = match body {
-        Some(Json(b)) => (b.path, b.event.unwrap_or(MediaServerEvent::Import)),
-        None => (None, MediaServerEvent::Import),
+        Some(Json(Some(b))) => (b.path, b.event.unwrap_or(MediaServerEvent::Import)),
+        _ => (None, MediaServerEvent::Import),
     };
     let outcomes = state
         .runtime

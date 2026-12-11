@@ -299,12 +299,12 @@ const isBusy = computed(() => Boolean(props.busyAction));
         <button
           type="button"
           class="btn text-err hover:bg-err-soft hover:border-err/40"
-          :disabled="isBusy || !hasActiveTarget || readOnlyMode"
-          :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
+          :disabled="isBusy || readOnlyMode"
+          :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Delete title from library'"
           @click="emit('delete')"
         >
           <Trash2 class="h-3.5 w-3.5" />
-          <span>Remove Target</span>
+          <span>Delete</span>
         </button>
       </div>
     </div>

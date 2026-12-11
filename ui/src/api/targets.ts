@@ -35,11 +35,19 @@ export function updateTarget(id: string, body: UpdateTargetBody): Promise<Versio
   return api.patch('/api/v1/targets/{id}', { path: { id }, body });
 }
 
-/** Deletes a target; `addImportExclusion` prevents it from being re-added by lists/scans. */
-export async function deleteTarget(id: string, addImportExclusion?: boolean): Promise<void> {
+/** Deletes a version target; optionally deletes attached files and/or adds an import exclusion. */
+export async function deleteTarget(
+  id: string,
+  options?: { deleteFiles?: boolean; addImportExclusion?: boolean } | boolean,
+): Promise<void> {
+  const opts =
+    typeof options === 'boolean' ? { addImportExclusion: options } : (options ?? {});
   await api.delete('/api/v1/targets/{id}', {
     path: { id },
-    query: { add_import_exclusion: addImportExclusion },
+    query: {
+      delete_files: opts.deleteFiles,
+      add_import_exclusion: opts.addImportExclusion,
+    },
   });
 }
 

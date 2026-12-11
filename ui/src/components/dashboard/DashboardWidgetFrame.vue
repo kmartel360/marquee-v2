@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { ArrowDown, ArrowUp, Columns2, EyeOff, Maximize2 } from 'lucide-vue-next';
+import { RouterLink } from 'vue-router';
+import { ArrowDown, ArrowRight, ArrowUp, Columns2, EyeOff, Maximize2 } from 'lucide-vue-next';
 
 withDefaults(
   defineProps<{
     title: string;
+    titleTo?: string | null;
     width: 'full' | 'half';
     customizeMode?: boolean;
     canMoveUp?: boolean;
     canMoveDown?: boolean;
   }>(),
   {
+    titleTo: null,
     customizeMode: false,
     canMoveUp: true,
     canMoveDown: true,
@@ -34,7 +37,15 @@ const emit = defineEmits<{
   >
     <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2 min-w-0">
       <div class="flex items-center gap-2 min-w-0">
-        <span class="micro-label truncate">{{ title }}</span>
+        <RouterLink
+          v-if="titleTo && !customizeMode"
+          :to="titleTo"
+          class="group inline-flex items-center gap-1 micro-label truncate hover:text-accent transition-colors"
+        >
+          <span class="truncate">{{ title }}</span>
+          <ArrowRight class="h-3 w-3 shrink-0 text-accent transition-transform group-hover:translate-x-0.5" />
+        </RouterLink>
+        <span v-else class="micro-label truncate">{{ title }}</span>
         <slot name="header-badge" />
       </div>
 

@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::QualityProfile;
 use marquee_domain::{
     EpisodeId, ExternalIdProvider, ImportExclusionId, LibraryId, MediaFileId, MediaItemId,
@@ -31,7 +32,10 @@ use crate::catalog::evaluate_monitor_preset;
 use crate::config_store::ConfigStore;
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
-use crate::media_fs::{create_dir_all_with_perms, load_media_management_config};
+use crate::media_fs::{
+    create_dir_all_with_perms, ensure_within_root, load_media_management_config,
+    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_dir,
+};
 use crate::quality::QualityService;
 
 const MAX_BATCH_INPUT: usize = 500;
@@ -739,12 +743,68 @@ impl TargetService {
         self.get_target(id).await
     }
 
-    pub async fn delete_target(
+    pub async fn delete_media_item(
         &self,
-        id: VersionTargetId,
+        id: MediaItemId,
+        delete_files: bool,
         add_import_exclusion: bool,
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
+
+        if delete_files {
+            let mm_cfg = load_media_management_config(&self.config_store).await?;
+            let deletions = self
+                .collect_disk_deletions_for_media(id)
+                .await?;
+            delete_disk_files(&mm_cfg, deletions).await?;
+        }
+
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let Some(item) = media_items::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            id.as_i64()
+                        )));
+                    };
+
+                    if add_import_exclusion {
+                        record_import_exclusion_in_tx(tx, &item, now).await?;
+                    }
+
+                    media_items::Entity::delete_by_id(item.id).exec(tx).await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: id,
+            reason: "media.deleted".to_string(),
+        });
+        Ok(())
+    }
+
+    pub async fn delete_target(
+        &self,
+        id: VersionTargetId,
+        delete_files: bool,
+        add_import_exclusion: bool,
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().fixed_offset();
+
+        if delete_files {
+            let mm_cfg = load_media_management_config(&self.config_store).await?;
+            let deletions = self
+                .collect_disk_deletions_for_target(id)
+                .await?;
+            delete_disk_files(&mm_cfg, deletions).await?;
+        }
+
         let media_item_id = self
             .db
             .write_tx(|tx| {
@@ -763,47 +823,20 @@ impl TargetService {
                     if add_import_exclusion
                         && let Some(item) = media_items::Entity::find_by_id(item_id).one(tx).await?
                     {
-                        let provider = if item.media_type == MediaType::Movie.as_str() {
-                            ExternalIdProvider::TmdbMovie
-                        } else {
-                            ExternalIdProvider::TmdbTv
-                        };
-                        if let Some(ext) = media_external_ids::Entity::find()
-                            .filter(media_external_ids::Column::MediaItemId.eq(item_id))
-                            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
-                            .one(tx)
-                            .await?
-                            && let Ok(tmdb_id) = ext.external_id.trim().parse::<i32>()
-                            && tmdb_id > 0
-                        {
-                            match import_exclusions::Entity::insert(import_exclusions::ActiveModel {
-                                media_type: Set(item.media_type),
-                                tmdb_id: Set(tmdb_id),
-                                title: Set(item.title),
-                                year: Set(item.year),
-                                created_at: Set(now),
-                                ..Default::default()
-                            })
-                            .on_conflict(
-                                OnConflict::columns([
-                                    import_exclusions::Column::MediaType,
-                                    import_exclusions::Column::TmdbId,
-                                ])
-                                .do_nothing()
-                                .to_owned(),
-                            )
-                            .exec(tx)
-                            .await
-                            {
-                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
+                        record_import_exclusion_in_tx(tx, &item, now).await?;
                     }
 
                     version_targets::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
                         .await?;
+
+                    let remaining = version_targets::Entity::find()
+                        .filter(version_targets::Column::MediaItemId.eq(item_id))
+                        .count(tx)
+                        .await?;
+                    if remaining == 0 {
+                        media_items::Entity::delete_by_id(item_id).exec(tx).await?;
+                    }
                     Ok::<_, CoreError>(MediaItemId::new(item_id))
                 })
             })
@@ -814,6 +847,45 @@ impl TargetService {
             reason: "target.deleted".to_string(),
         });
         Ok(())
+    }
+
+    async fn collect_disk_deletions_for_media(
+        &self,
+        media_item_id: MediaItemId,
+    ) -> Result<Vec<DiskFileDeletion>, CoreError> {
+        let conn = self.db.read().conn();
+        if media_items::Entity::find_by_id(media_item_id.as_i64())
+            .one(conn)
+            .await?
+            .is_none()
+        {
+            return Err(CoreError::NotFound(format!(
+                "Media item {} not found",
+                media_item_id.as_i64()
+            )));
+        }
+        let targets = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .all(conn)
+            .await?;
+        collect_disk_deletions_for_targets(conn, &targets).await
+    }
+
+    async fn collect_disk_deletions_for_target(
+        &self,
+        target_id: VersionTargetId,
+    ) -> Result<Vec<DiskFileDeletion>, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Version target {} not found",
+                target_id.as_i64()
+            )));
+        };
+        collect_disk_deletions_for_targets(conn, &[target]).await
     }
 
     pub async fn apply_monitor_preset(
@@ -1532,6 +1604,47 @@ impl TargetService {
     pub async fn remove_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
         let ruleset = self.quality.compiled_ruleset().await?;
 
+        // Resolve disk path outside the write transaction (never hold write_tx across disk I/O).
+        let disk_deletion = {
+            let conn = self.db.read().conn();
+            let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
+                .one(conn)
+                .await?
+            else {
+                return Err(CoreError::NotFound(format!(
+                    "Media file {} not found",
+                    file_id.as_i64()
+                )));
+            };
+            if let Some(target) = version_targets::Entity::find_by_id(row.version_target_id)
+                .one(conn)
+                .await?
+                && let Some(rf) = root_folders::Entity::find_by_id(target.root_folder_id)
+                    .one(conn)
+                    .await?
+            {
+                let root_path = PathBuf::from(&rf.path);
+                if root_path.exists() {
+                    let target_dir = resolve_target_dir(&root_path, &target.folder_path)?;
+                    let file_path = target_dir.join(&row.relative_path);
+                    Some(DiskFileDeletion {
+                        root_path,
+                        target_dir,
+                        file_path,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(del) = disk_deletion {
+            let mm_cfg = load_media_management_config(&self.config_store).await?;
+            delete_disk_files(&mm_cfg, vec![del]).await?;
+        }
+
         let (deleted_row, media_item_id, ep_ids) = self
             .db
             .write_tx(|tx| {
@@ -1748,6 +1861,163 @@ impl TargetService {
             .await?;
         Ok(count > 0)
     }
+}
+
+struct DiskFileDeletion {
+    root_path: PathBuf,
+    target_dir: PathBuf,
+    file_path: PathBuf,
+}
+
+async fn record_import_exclusion_in_tx(
+    tx: &DatabaseTransaction,
+    item: &media_items::Model,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(), CoreError> {
+    let provider = if item.media_type == MediaType::Movie.as_str() {
+        ExternalIdProvider::TmdbMovie
+    } else {
+        ExternalIdProvider::TmdbTv
+    };
+    if let Some(ext) = media_external_ids::Entity::find()
+        .filter(media_external_ids::Column::MediaItemId.eq(item.id))
+        .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
+        .one(tx)
+        .await?
+        && let Ok(tmdb_id) = ext.external_id.trim().parse::<i32>()
+        && tmdb_id > 0
+    {
+        match import_exclusions::Entity::insert(import_exclusions::ActiveModel {
+            media_type: Set(item.media_type.clone()),
+            tmdb_id: Set(tmdb_id),
+            title: Set(item.title.clone()),
+            year: Set(item.year),
+            created_at: Set(now),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::columns([
+                import_exclusions::Column::MediaType,
+                import_exclusions::Column::TmdbId,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec(tx)
+        .await
+        {
+            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn collect_disk_deletions_for_targets(
+    conn: &DatabaseConnection,
+    targets: &[version_targets::Model],
+) -> Result<Vec<DiskFileDeletion>, CoreError> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rf_ids: Vec<i64> = targets
+        .iter()
+        .map(|t| t.root_folder_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let rf_map: HashMap<i64, String> = root_folders::Entity::find()
+        .filter(root_folders::Column::Id.is_in(rf_ids))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r.path))
+        .collect();
+
+    let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+    let files = media_files::Entity::find()
+        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
+        .all(conn)
+        .await?;
+
+    let mut files_by_target: HashMap<i64, Vec<String>> = HashMap::new();
+    for f in files {
+        files_by_target
+            .entry(f.version_target_id)
+            .or_default()
+            .push(f.relative_path);
+    }
+
+    let mut out = Vec::new();
+    for t in targets {
+        let Some(root_str) = rf_map.get(&t.root_folder_id) else {
+            continue;
+        };
+        let root_path = PathBuf::from(root_str);
+        if !root_path.exists() {
+            continue;
+        }
+        let target_dir = resolve_target_dir(&root_path, &t.folder_path)?;
+        for rel in files_by_target.remove(&t.id).unwrap_or_default() {
+            let file_path = target_dir.join(&rel);
+            out.push(DiskFileDeletion {
+                root_path: root_path.clone(),
+                target_dir: target_dir.clone(),
+                file_path,
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn delete_disk_files(
+    mm_cfg: &MediaManagementConfig,
+    deletions: Vec<DiskFileDeletion>,
+) -> Result<(), CoreError> {
+    if deletions.is_empty() {
+        return Ok(());
+    }
+    if mm_cfg.read_only_mode {
+        return Err(CoreError::validation(
+            "Cannot delete media files while Read-Only Safe Mode is enabled",
+            Some("delete_files"),
+        ));
+    }
+
+    let recycle_bin = mm_cfg
+        .recycle_bin_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let prune_empty = mm_cfg.delete_empty_folders;
+
+    tokio::task::spawn_blocking(move || {
+        for d in deletions {
+            if std::fs::symlink_metadata(&d.file_path).is_ok() {
+                let safe_path = ensure_within_root(&d.root_path, &d.file_path)?;
+                if let Some(ref rb) = recycle_bin {
+                    move_to_recycle_bin(&safe_path, &d.root_path, Path::new(rb))?;
+                } else if let Err(err) = std::fs::remove_file(&safe_path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(CoreError::Internal(anyhow::anyhow!(
+                        "Failed to delete '{}': {err}",
+                        safe_path.display()
+                    )));
+                }
+                if prune_empty {
+                    if let Some(parent) = safe_path.parent() {
+                        prune_empty_dirs_up_to(parent, &d.root_path);
+                    }
+                    prune_empty_dirs_up_to(&d.target_dir, &d.root_path);
+                }
+            }
+        }
+        Ok::<_, CoreError>(())
+    })
+    .await
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("Disk deletion task failed: {e}")))?
 }
 
 fn validate_label(raw: &str) -> Result<String, CoreError> {

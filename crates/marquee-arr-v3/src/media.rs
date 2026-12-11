@@ -773,7 +773,7 @@ pub async fn delete_movie(
     let add_excl = q.add_import_exclusion || q.add_import_list_exclusion;
     runtime
         .targets
-        .delete_target(VersionTargetId::new(id), add_excl)
+        .delete_target(VersionTargetId::new(id), false, add_excl)
         .await?;
     Ok(StatusCode::OK)
 }
@@ -1384,7 +1384,7 @@ pub async fn delete_series(
     let add_excl = q.add_import_exclusion || q.add_import_list_exclusion;
     runtime
         .targets
-        .delete_target(VersionTargetId::new(id), add_excl)
+        .delete_target(VersionTargetId::new(id), false, add_excl)
         .await?;
     Ok(StatusCode::OK)
 }

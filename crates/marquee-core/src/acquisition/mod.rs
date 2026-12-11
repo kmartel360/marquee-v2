@@ -106,6 +106,7 @@ pub struct DownloadClientView {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub source: String,
     pub last_error: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -191,6 +192,7 @@ pub struct IndexerView {
     pub skip_stalled_strikes: bool,
     pub last_rss_guid: Option<String>,
     pub last_rss_pub_date: Option<DateTime<Utc>>,
+    pub source: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -260,6 +262,10 @@ struct ProwlarrConfigStored {
     pub tag_filter: String,
     #[serde(default)]
     pub last_synced_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub synced_indexer_ids: Vec<i64>,
+    #[serde(default)]
+    pub synced_download_client_ids: Vec<i64>,
 }
 
 fn default_true_flag() -> bool {
@@ -394,13 +400,33 @@ impl AcquisitionService {
         Ok(trimmed.to_string())
     }
 
+    async fn load_prowlarr_stored(&self) -> ProwlarrConfigStored {
+        self.config_store
+            .get_json::<ProwlarrConfigStored>(KEY_PROWLARR_CONFIG)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    }
+
     pub async fn list_download_clients(&self) -> Result<Vec<DownloadClientView>, CoreError> {
         let rows = download_clients::Entity::find()
             .order_by_asc(download_clients::Column::Priority)
             .order_by_asc(download_clients::Column::Name)
             .all(self.db.read().conn())
             .await?;
-        Ok(rows.into_iter().map(model_to_client_view).collect())
+        let prowlarr = self.load_prowlarr_stored().await;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mut v = model_to_client_view(r);
+                if prowlarr.synced_download_client_ids.contains(&v.id.as_i64()) {
+                    v.source = "prowlarr".to_string();
+                }
+                v
+            })
+            .collect())
     }
 
     pub async fn get_download_client(
@@ -413,7 +439,12 @@ impl AcquisitionService {
             .ok_or_else(|| {
                 CoreError::NotFound(format!("Download client {} not found", id.as_i64()))
             })?;
-        Ok(model_to_client_view(row))
+        let prowlarr = self.load_prowlarr_stored().await;
+        let mut v = model_to_client_view(row);
+        if prowlarr.synced_download_client_ids.contains(&v.id.as_i64()) {
+            v.source = "prowlarr".to_string();
+        }
+        Ok(v)
     }
 
     pub async fn create_download_client(
@@ -849,7 +880,18 @@ impl AcquisitionService {
             .order_by_asc(indexers::Column::Name)
             .all(self.db.read().conn())
             .await?;
-        Ok(rows.into_iter().map(model_to_indexer_view).collect())
+        let prowlarr = self.load_prowlarr_stored().await;
+        let prowlarr_prefix = normalized_prowlarr_prefix(&prowlarr.base_url);
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mut v = model_to_indexer_view(r);
+                if is_prowlarr_indexer(&v, &prowlarr.synced_indexer_ids, &prowlarr_prefix) {
+                    v.source = "prowlarr".to_string();
+                }
+                v
+            })
+            .collect())
     }
 
     pub async fn get_indexer(&self, id: IndexerId) -> Result<IndexerView, CoreError> {
@@ -857,7 +899,13 @@ impl AcquisitionService {
             .one(self.db.read().conn())
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Indexer {} not found", id.as_i64())))?;
-        Ok(model_to_indexer_view(row))
+        let prowlarr = self.load_prowlarr_stored().await;
+        let prowlarr_prefix = normalized_prowlarr_prefix(&prowlarr.base_url);
+        let mut v = model_to_indexer_view(row);
+        if is_prowlarr_indexer(&v, &prowlarr.synced_indexer_ids, &prowlarr_prefix) {
+            v.source = "prowlarr".to_string();
+        }
+        Ok(v)
     }
 
     pub async fn create_indexer(&self, input: SaveIndexerInput) -> Result<IndexerView, CoreError> {
@@ -1247,6 +1295,8 @@ impl AcquisitionService {
             sync_download_clients: input.sync_download_clients,
             tag_filter: input.tag_filter.trim().to_string(),
             last_synced_at: existing.last_synced_at,
+            synced_indexer_ids: existing.synced_indexer_ids,
+            synced_download_client_ids: existing.synced_download_client_ids,
         };
         self.config_store
             .set_json(KEY_PROWLARR_CONFIG, &stored, 1)
@@ -1393,14 +1443,24 @@ impl AcquisitionService {
                 };
                 if let Some(m) = matched {
                     match self.update_indexer(m.id, input).await {
-                        Ok(_) => summary.indexers_updated += 1,
+                        Ok(updated) => {
+                            summary.indexers_updated += 1;
+                            if !stored.synced_indexer_ids.contains(&updated.id.as_i64()) {
+                                stored.synced_indexer_ids.push(updated.id.as_i64());
+                            }
+                        }
                         Err(e) => summary
                             .warnings
                             .push(format!("Failed updating '{}': {e}", remote.name)),
                     }
                 } else {
                     match self.create_indexer(input).await {
-                        Ok(_) => summary.indexers_created += 1,
+                        Ok(created) => {
+                            summary.indexers_created += 1;
+                            if !stored.synced_indexer_ids.contains(&created.id.as_i64()) {
+                                stored.synced_indexer_ids.push(created.id.as_i64());
+                            }
+                        }
                         Err(e) => summary
                             .warnings
                             .push(format!("Failed creating '{}': {e}", remote.name)),
@@ -1439,14 +1499,30 @@ impl AcquisitionService {
                 };
                 if let Some(m) = matched {
                     match self.update_download_client(m.id, input).await {
-                        Ok(_) => summary.download_clients_updated += 1,
+                        Ok(updated) => {
+                            summary.download_clients_updated += 1;
+                            if !stored
+                                .synced_download_client_ids
+                                .contains(&updated.id.as_i64())
+                            {
+                                stored.synced_download_client_ids.push(updated.id.as_i64());
+                            }
+                        }
                         Err(e) => summary
                             .warnings
                             .push(format!("Failed updating client '{}': {e}", remote.name)),
                     }
                 } else {
                     match self.create_download_client(input).await {
-                        Ok(_) => summary.download_clients_created += 1,
+                        Ok(created) => {
+                            summary.download_clients_created += 1;
+                            if !stored
+                                .synced_download_client_ids
+                                .contains(&created.id.as_i64())
+                            {
+                                stored.synced_download_client_ids.push(created.id.as_i64());
+                            }
+                        }
                         Err(e) => summary
                             .warnings
                             .push(format!("Failed creating client '{}': {e}", remote.name)),
@@ -2019,6 +2095,7 @@ fn model_to_client_view(r: download_clients::Model) -> DownloadClientView {
         add_paused: r.add_paused,
         ignore_tls_errors: r.ignore_tls_errors,
         seed_relocate_path: r.seed_relocate_path,
+        source: "manual".to_string(),
         last_error: r.last_error,
         last_checked_at: r.last_checked_at.map(|dt| dt.with_timezone(&Utc)),
         created_at: r.created_at.with_timezone(&Utc),
@@ -2084,9 +2161,26 @@ fn model_to_indexer_view(r: indexers::Model) -> IndexerView {
         skip_stalled_strikes: r.skip_stalled_strikes,
         last_rss_guid: r.last_rss_guid,
         last_rss_pub_date: r.last_rss_pub_date.map(|dt| dt.with_timezone(&Utc)),
+        source: "manual".to_string(),
         created_at: r.created_at.with_timezone(&Utc),
         updated_at: r.updated_at.with_timezone(&Utc),
     }
+}
+
+fn normalized_prowlarr_prefix(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", trimmed.to_ascii_lowercase())
+    }
+}
+
+fn is_prowlarr_indexer(v: &IndexerView, synced_ids: &[i64], prowlarr_prefix: &str) -> bool {
+    if synced_ids.contains(&v.id.as_i64()) {
+        return true;
+    }
+    !prowlarr_prefix.is_empty() && v.base_url.to_ascii_lowercase().starts_with(prowlarr_prefix)
 }
 
 fn model_to_blocklist_view(r: download_blocklist::Model) -> BlocklistEntryView {

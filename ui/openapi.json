@@ -6226,6 +6226,65 @@
             "ApiKeyAuth": []
           }
         ]
+      },
+      "delete": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "delete_media_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          },
+          {
+            "name": "delete_files",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "add_import_exclusion",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Media item and all its version targets deleted"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
       }
     },
     "/api/v1/media/{id}/episodes/sync": {
@@ -10318,6 +10377,14 @@
             }
           },
           {
+            "name": "delete_files",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "add_import_exclusion",
             "in": "query",
             "required": false,
@@ -12978,6 +13045,7 @@
           "remove_failed",
           "add_paused",
           "ignore_tls_errors",
+          "source",
           "created_at",
           "updated_at"
         ],
@@ -13050,6 +13118,9 @@
               "string",
               "null"
             ]
+          },
+          "source": {
+            "type": "string"
           },
           "updated_at": {
             "type": "string",
@@ -14390,6 +14461,7 @@
           "avg_response_ms",
           "freeleech_mode",
           "skip_stalled_strikes",
+          "source",
           "created_at",
           "updated_at"
         ],
@@ -14540,6 +14612,9 @@
           },
           "skip_stalled_strikes": {
             "type": "boolean"
+          },
+          "source": {
+            "type": "string"
           },
           "total_failures": {
             "type": "integer",

@@ -381,11 +381,12 @@ useSseEvent('queue.updated', () => {
       <span class="font-mono text-xs">Loading dashboard…</span>
     </div>
 
-    <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+    <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
       <DashboardWidgetFrame
         v-for="(widget, idx) in dashStore.enabledWidgets"
         :key="widget.id"
         :title="widget.title"
+        :title-to="widget.id === 'discover' ? '/discover' : null"
         :width="widget.width"
         :customize-mode="dashStore.customizeMode"
         :can-move-up="idx > 0"
@@ -420,21 +421,31 @@ useSseEvent('queue.updated', () => {
             <span>Wanted</span>
             <ArrowRight class="h-3 w-3" />
           </RouterLink>
-          <RouterLink
-            v-else-if="widget.id === 'discover'"
-            to="/discover"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
-          >
-            <span>All Discover</span>
-            <ArrowRight class="h-3 w-3" />
-          </RouterLink>
+          <div v-else-if="widget.id === 'discover'" class="flex items-center gap-1">
+            <button
+              type="button"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-chip cursor-pointer"
+              :class="discoverShelf === 'trending' ? 'border-border-strong bg-card text-fg' : 'border-transparent text-muted hover:text-fg'"
+              @click="switchDiscoverKind('trending')"
+            >
+              Movies
+            </button>
+            <button
+              type="button"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-chip cursor-pointer"
+              :class="discoverShelf === 'tv' ? 'border-border-strong bg-card text-fg' : 'border-transparent text-muted hover:text-fg'"
+              @click="switchDiscoverKind('tv')"
+            >
+              TV Shows
+            </button>
+          </div>
           <div v-else-if="widget.id === 'recent'" class="flex items-center gap-1">
             <button
               v-for="tab in (['all', 'movie', 'tv'] as const)"
               :key="tab"
               type="button"
               class="px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-chip cursor-pointer"
-              :class="recentFilter === tab ? 'border-border-strong bg-card text-fg' : 'border-transparent text-muted'"
+              :class="recentFilter === tab ? 'border-border-strong bg-card text-fg' : 'border-transparent text-muted hover:text-fg'"
               @click="recentFilter = tab"
             >
               {{ tab }}
@@ -473,25 +484,7 @@ useSseEvent('queue.updated', () => {
         </div>
 
         <!-- Widget 3: Discover -->
-        <div v-else-if="widget.id === 'discover'" class="space-y-3">
-          <div class="flex items-center gap-1.5">
-            <button
-              type="button"
-              class="px-2 py-1 text-xs font-mono border rounded-ui cursor-pointer"
-              :class="discoverShelf === 'trending' ? 'border-border-strong bg-obi text-fg font-semibold' : 'border-border bg-bg text-muted'"
-              @click="switchDiscoverKind('trending')"
-            >
-              Movies
-            </button>
-            <button
-              type="button"
-              class="px-2 py-1 text-xs font-mono border rounded-ui cursor-pointer"
-              :class="discoverShelf === 'tv' ? 'border-border-strong bg-obi text-fg font-semibold' : 'border-border bg-bg text-muted'"
-              @click="switchDiscoverKind('tv')"
-            >
-              TV Shows
-            </button>
-          </div>
+        <div v-else-if="widget.id === 'discover'">
           <div v-if="discoverItems.length === 0" class="py-6 text-center text-xs text-muted font-mono">
             Configure TMDB in Settings → Metadata to browse trending titles.
           </div>

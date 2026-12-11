@@ -383,10 +383,10 @@ async fn list_backups(
 async fn trigger_backup(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
-    body: Option<Json<CreateBackupBody>>,
+    body: Option<Json<Option<CreateBackupBody>>>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
-    let label = body.and_then(|Json(b)| b.label);
+    let label = body.and_then(|Json(opt)| opt).and_then(|b| b.label);
     let enqueued = state
         .runtime
         .jobs

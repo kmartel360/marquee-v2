@@ -52,6 +52,20 @@ export function getMedia(id: string, signal?: AbortSignal): Promise<MediaItemDet
   return api.get('/api/v1/media/{id}', { path: { id }, signal });
 }
 
+/** Deletes a media item and all of its version targets from the library. */
+export async function deleteMedia(
+  id: string,
+  options?: { deleteFiles?: boolean; addImportExclusion?: boolean },
+): Promise<void> {
+  await api.delete('/api/v1/media/{id}', {
+    path: { id },
+    query: {
+      delete_files: options?.deleteFiles,
+      add_import_exclusion: options?.addImportExclusion,
+    },
+  });
+}
+
 /** Searches local catalog + TMDB/TVDB. Entries with `local_media_item_id` already exist locally. */
 export function lookupMedia(query: MediaLookupQuery, signal?: AbortSignal): Promise<MediaLookupResult[]> {
   return api.get('/api/v1/media/lookup', { query, signal });

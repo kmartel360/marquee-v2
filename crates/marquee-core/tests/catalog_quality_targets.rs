@@ -983,7 +983,7 @@ async fn target_service_presets_multi_version_rollups_bulk_exclusions_and_recomp
     assert_eq!(tagged_list.total, 2);
 
     // Delete target with add_import_exclusion = true
-    rt.targets.delete_target(vt_hdr.summary.id, true).await.unwrap();
+    rt.targets.delete_target(vt_hdr.summary.id, false, true).await.unwrap();
     assert!(rt.targets.is_excluded(MediaType::Movie, 329865).await.unwrap());
     assert!(matches!(
         rt.targets

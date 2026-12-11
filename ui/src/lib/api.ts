@@ -112,7 +112,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   }
 
   let bodyInit: BodyInit | undefined;
-  if (options.body !== undefined) {
+  if (options.body !== undefined && options.body !== null) {
     if (
       typeof options.body === 'string' ||
       options.body instanceof FormData ||
