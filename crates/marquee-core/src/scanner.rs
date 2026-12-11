@@ -128,7 +128,169 @@ struct DiscoveredCandidate {
     root_folder_id: RootFolderId,
     folder_rel: String,
     is_standalone_file: bool,
+    is_multi_version_sibling: bool,
     files: Vec<UnmatchedFile>,
+}
+
+/// Detect multi-part movie file markers (`CD1`, `Part 2`, `Disc 1`, `Pt.1`, etc.) so split
+/// movie parts stay grouped into a single target instead of being treated as separate versions.
+fn extract_movie_part_number(file_name: &str) -> Option<u32> {
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    let tokens: Vec<String> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        for prefix in ["cd", "part", "pt", "disc", "disk"] {
+            if let Some(rest) = tok.strip_prefix(prefix) {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>()
+                        && (1..=9).contains(&n)
+                    {
+                        return Some(n);
+                    }
+                } else if rest.is_empty()
+                    && let Some(next) = tokens.get(idx + 1)
+                    && next.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = next.parse::<u32>()
+                    && (1..=9).contains(&n)
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_resolution_label(resolution: Option<&str>) -> Option<&'static str> {
+    let res = resolution?.trim().to_ascii_lowercase();
+    match res.as_str() {
+        "2160p" | "4k" | "uhd" => Some("4K"),
+        "1080p" => Some("1080p"),
+        "720p" => Some("720p"),
+        "576p" | "480p" | "sd" => Some("SD"),
+        _ => None,
+    }
+}
+
+fn group_discovered_candidates(
+    root_folder_id: RootFolderId,
+    media_type: MediaType,
+    found: Vec<UnmatchedFile>,
+    unmatched_out: &mut Vec<UnmatchedFile>,
+) -> Vec<DiscoveredCandidate> {
+    let mut out = Vec::new();
+    if media_type != MediaType::Movie {
+        // Series / Anime: group by top-level show folder directly under the root folder.
+        let mut grouped: BTreeMap<String, Vec<UnmatchedFile>> = BTreeMap::new();
+        for uf in found {
+            if let Some((first_segment, _rest)) = uf.relative_path.split_once('/') {
+                grouped
+                    .entry(first_segment.to_string())
+                    .or_default()
+                    .push(uf);
+            } else {
+                // Standalone video file directly inside a series/anime root without a show folder.
+                unmatched_out.push(uf);
+            }
+        }
+        for (folder_rel, files) in grouped {
+            out.push(DiscoveredCandidate {
+                root_folder_id,
+                folder_rel,
+                is_standalone_file: false,
+                is_multi_version_sibling: false,
+                files,
+            });
+        }
+        return out;
+    }
+
+    // Movies: group by immediate parent directory so nested collection/franchise folders
+    // (e.g. `Star Wars Collection/Star Wars (1977)/...`) are discovered as distinct movies.
+    let mut by_parent: BTreeMap<String, Vec<UnmatchedFile>> = BTreeMap::new();
+    for uf in found {
+        let parent = uf
+            .relative_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        by_parent.entry(parent).or_default().push(uf);
+    }
+
+    for (parent_dir, files) in by_parent {
+        if parent_dir.is_empty() {
+            // Standalone movie files directly in the root folder.
+            for uf in files {
+                out.push(DiscoveredCandidate {
+                    root_folder_id,
+                    folder_rel: uf.relative_path.clone(),
+                    is_standalone_file: true,
+                    is_multi_version_sibling: false,
+                    files: vec![uf],
+                });
+            }
+            continue;
+        }
+
+        if files.len() == 1 {
+            out.push(DiscoveredCandidate {
+                root_folder_id,
+                folder_rel: parent_dir,
+                is_standalone_file: false,
+                is_multi_version_sibling: false,
+                files,
+            });
+            continue;
+        }
+
+        // Multiple video files inside the same folder:
+        // Keep together only if they are multi-part splits (CD1/CD2, Part 1/Part 2) of one movie.
+        let all_parts = files.iter().all(|f| {
+            let leaf = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path);
+            extract_movie_part_number(leaf).is_some()
+        });
+        if all_parts {
+            out.push(DiscoveredCandidate {
+                root_folder_id,
+                folder_rel: parent_dir,
+                is_standalone_file: false,
+                is_multi_version_sibling: false,
+                files,
+            });
+            continue;
+        }
+
+        // Otherwise split each video file into its own candidate so both:
+        // - flat multi-movie directories (`Collection/MovieA.mkv`, `Collection/MovieB.mkv`), and
+        // - Plex/Jellyfin multi-version directories (`Dune (2021)/Dune - 1080p.mkv`, `Dune - 2160p.mkv`)
+        // are indexed cleanly as distinct items or distinct version targets.
+        let mut title_counts: HashMap<String, usize> = HashMap::new();
+        for f in &files {
+            let key = f.parsed_title.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                *title_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        for uf in files {
+            let title_key = uf.parsed_title.trim().to_ascii_lowercase();
+            let is_sibling = title_counts.get(&title_key).copied().unwrap_or(0) > 1;
+            out.push(DiscoveredCandidate {
+                root_folder_id,
+                folder_rel: uf.relative_path.clone(),
+                is_standalone_file: true,
+                is_multi_version_sibling: is_sibling,
+                files: vec![uf],
+            });
+        }
+    }
+
+    out
 }
 
 #[derive(Clone)]
@@ -854,32 +1016,12 @@ impl ScannerService {
                 truncated = true;
             }
 
-            // Group unowned files by top-level folder directly under root (or standalone file for movies).
-            let mut grouped: BTreeMap<(String, bool), Vec<UnmatchedFile>> = BTreeMap::new();
-            for uf in found {
-                if let Some((first_segment, _rest)) = uf.relative_path.split_once('/') {
-                    grouped
-                        .entry((first_segment.to_string(), false))
-                        .or_default()
-                        .push(uf);
-                } else if media_type == MediaType::Movie {
-                    grouped
-                        .entry((uf.relative_path.clone(), true))
-                        .or_default()
-                        .push(uf);
-                } else {
-                    // Standalone video file directly inside a series/anime root without a show folder.
-                    report.unmatched_files.push(uf);
-                }
-            }
-            for ((folder_rel, is_standalone_file), files) in grouped {
-                discovered_candidates.push(DiscoveredCandidate {
-                    root_folder_id: RootFolderId::new(rf.id),
-                    folder_rel,
-                    is_standalone_file,
-                    files,
-                });
-            }
+            discovered_candidates.extend(group_discovered_candidates(
+                RootFolderId::new(rf.id),
+                media_type,
+                found,
+                &mut report.unmatched_files,
+            ));
         }
         if truncated {
             report.warnings.push(format!(
@@ -1070,25 +1212,58 @@ impl ScannerService {
                 return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
             }
 
-            let parsed = parse_release_name(&candidate.folder_rel);
+            let leaf_name = candidate
+                .folder_rel
+                .rsplit('/')
+                .next()
+                .unwrap_or(&candidate.folder_rel);
+            let parent_name = candidate
+                .folder_rel
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.rsplit('/').next().unwrap_or(dir));
+            let parsed = parse_release_name(leaf_name);
+            let parent_parsed = parent_name.map(parse_release_name);
             let fallback_title = if !parsed.title.trim().is_empty() {
                 parsed.title.clone()
+            } else if let Some(pt) = parent_parsed
+                .as_ref()
+                .map(|p| p.title.trim())
+                .filter(|t| !t.is_empty())
+            {
+                pt.to_string()
             } else {
                 candidate
                     .files
                     .first()
                     .map(|f| f.parsed_title.clone())
                     .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| candidate.folder_rel.clone())
+                    .unwrap_or_else(|| leaf_name.to_string())
             };
             let fallback_year = parsed
                 .year
-                .or_else(|| candidate.files.first().and_then(|f| f.parsed_year));
-            let embedded_tmdb_id = extract_embedded_tmdb_id(&candidate.folder_rel).or_else(|| {
+                .or_else(|| candidate.files.first().and_then(|f| f.parsed_year))
+                .or_else(|| parent_parsed.as_ref().and_then(|p| p.year));
+            let embedded_tmdb_id = extract_embedded_tmdb_id(leaf_name)
+                .or_else(|| parent_name.and_then(extract_embedded_tmdb_id))
+                .or_else(|| {
+                    candidate
+                        .files
+                        .first()
+                        .and_then(|f| extract_embedded_tmdb_id(&f.relative_path))
+                });
+            let effective_edition = parsed
+                .edition
+                .clone()
+                .or_else(|| parent_parsed.as_ref().and_then(|p| p.edition.clone()));
+            let effective_resolution = parsed.resolution.clone().or_else(|| {
                 candidate
                     .files
                     .first()
-                    .and_then(|f| extract_embedded_tmdb_id(&f.relative_path))
+                    .and_then(|f| {
+                        let f_leaf = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path);
+                        parse_release_name(f_leaf).resolution
+                    })
+                    .or_else(|| parent_parsed.as_ref().and_then(|p| p.resolution.clone()))
             });
 
             if let Some(ctx) = progress {
@@ -1144,13 +1319,15 @@ impl ScannerService {
                 report.unmatched_files.extend(candidate.files.clone());
             }
 
-            // Pick a unique target label if this media_item already has a target in this library.
+            // Pick a unique, human-readable target label (Edition / Resolution / Default).
             let target_label = self
                 .pick_target_label(
                     media_item_id,
                     LibraryId::new(library.id),
-                    parsed.edition.as_deref(),
-                    &candidate.folder_rel,
+                    effective_edition.as_deref(),
+                    effective_resolution.as_deref(),
+                    candidate.is_multi_version_sibling,
+                    leaf_name,
                 )
                 .await
                 .unwrap_or_else(|_| "Default".to_string());
@@ -1166,7 +1343,7 @@ impl ScannerService {
                     quality_profile_id: resolved_scan_profile_id,
                     monitored: library.monitor_on_scan,
                     monitor_preset: default_monitor_preset,
-                    edition: parsed.edition.clone(),
+                    edition: effective_edition,
                     minimum_availability: default_min_avail,
                     use_season_folders: if candidate.is_standalone_file {
                         false
@@ -1277,7 +1454,9 @@ impl ScannerService {
         media_item_id: MediaItemId,
         library_id: LibraryId,
         edition: Option<&str>,
-        folder_rel: &str,
+        resolution: Option<&str>,
+        is_multi_version_sibling: bool,
+        leaf_hint: &str,
     ) -> Result<String, CoreError> {
         let existing = {
             let conn = self.db.read().conn();
@@ -1287,22 +1466,50 @@ impl ScannerService {
                 .all(conn)
                 .await?
         };
+        let has_existing = !existing.is_empty();
         let used: HashSet<String> = existing
             .into_iter()
             .map(|t| t.label.to_ascii_lowercase())
             .collect();
 
-        let base = edition
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let clean_edition = edition.map(str::trim).filter(|s| !s.is_empty());
+        let res_label = format_resolution_label(resolution);
+
+        // Prefer descriptive Edition / Resolution labels when multi-version or when edition is explicit.
+        let mut preferred_candidates: Vec<String> = Vec::new();
+        if let Some(ed) = clean_edition {
+            preferred_candidates.push(ed.to_string());
+            if let Some(rl) = res_label {
+                preferred_candidates.push(format!("{ed} {rl}"));
+            }
+        }
+        if (has_existing || is_multi_version_sibling)
+            && let Some(rl) = res_label
+        {
+            preferred_candidates.push(rl.to_string());
+        }
+        if !has_existing && clean_edition.is_none() && !is_multi_version_sibling {
+            preferred_candidates.push("Default".to_string());
+        }
+        if let Some(rl) = res_label {
+            preferred_candidates.push(rl.to_string());
+        }
+        preferred_candidates.push("Default".to_string());
+
+        for candidate in &preferred_candidates {
+            if !used.contains(&candidate.to_ascii_lowercase()) {
+                return Ok(candidate.clone());
+            }
+        }
+
+        let clean_leaf: String = leaf_hint.chars().take(48).collect();
+        if !clean_leaf.is_empty() && !used.contains(&clean_leaf.to_ascii_lowercase()) {
+            return Ok(clean_leaf);
+        }
+
+        let base = clean_edition
+            .or(res_label)
             .unwrap_or("Default");
-        if !used.contains(&base.to_ascii_lowercase()) {
-            return Ok(base.to_string());
-        }
-        let folder_hint: String = folder_rel.chars().take(48).collect();
-        if !used.contains(&folder_hint.to_ascii_lowercase()) {
-            return Ok(folder_hint);
-        }
         for idx in 2..=999 {
             let candidate = format!("{base} #{idx}");
             if !used.contains(&candidate.to_ascii_lowercase()) {

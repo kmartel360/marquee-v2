@@ -282,46 +282,15 @@ impl QualityProfile {
     /// an unreachable positive `cutoff_format_score` is also clamped to `0`.
     pub fn effective_cutoff_format_score(&self) -> i32 {
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
-            let mut target = 0i32;
-            match simple_cfg.codec.to_ascii_lowercase().as_str() {
-                "h264" | "h265" | "h264_only" => target += 150,
-                _ => {}
-            }
-            if simple_cfg.prefer_hdr {
-                target += 200;
-            }
-            if simple_cfg.prefer_surround {
-                target += 150;
-            }
-            match simple_cfg.language.to_ascii_lowercase().as_str() {
-                "english_prefer" => target += 100,
-                "original" => target += 150,
-                _ => {}
-            }
-            if !simple_cfg.prefer_groups.is_empty() {
-                target += 300;
-            }
-            if let Some(preset) = simple_cfg
+            if simple_cfg
                 .anime_preset
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
             {
-                match preset.to_ascii_lowercase().as_str() {
-                    "subbed_fast" => target += 100,
-                    "dual_audio" => target += 2000,
-                    _ => {}
-                }
+                return 2000;
             }
-            if simple_cfg.prefer_seadex
-                || simple_cfg
-                    .anime_preset
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"))
-            {
-                target += 3000;
-            }
-            return target;
+            return 0;
         }
         if self.cutoff_format_score > 0
             && !self.format_scores.values().any(|&score| score > 0)
@@ -1117,17 +1086,17 @@ mod tests {
     }
 
     #[test]
-    fn simple_mode_effective_cutoff_ignores_stale_cf_cutoff_and_combines_anime_targets() {
+    fn simple_mode_effective_cutoff_ignores_stale_cf_cutoff_and_prefers_tier_cutoff() {
         use crate::quality::scorer::{is_upgrade, score_release_with_context, ScoreContext};
         use crate::quality::simple::SimpleProfileConfig;
-        use crate::quality::{CompiledRuleset, SeaDexMatch};
+        use crate::quality::CompiledRuleset;
 
-        let mut base = QualityProfile {
+        let base = QualityProfile {
             id: QualityProfileId::new(101),
             name: "TRaSH Seeded Simple".to_string(),
             media_type: "movie".to_string(),
             upgrade_allowed: true,
-            cutoff_quality: "Bluray-1080p".to_string(),
+            cutoff_quality: "WEBDL-1080p".to_string(),
             min_format_score: 0,
             cutoff_format_score: 10_000,
             min_upgrade_increment: 1,
@@ -1137,64 +1106,46 @@ mod tests {
             external_id: None,
             simple_config: Some(SimpleProfileConfig::default()),
         };
-        assert_eq!(base.effective_cutoff_format_score(), 300);
+        assert_eq!(base.effective_cutoff_format_score(), 0);
 
-        base.cutoff_format_score = 0;
         let ruleset = CompiledRuleset::default();
         let sdr = score_release_with_context(
-            "Movie.2024.1080p.BluRay.x264-GRP",
+            "Movie.2024.1080p.WEB-DL.x264-GRP",
             &base,
             &ruleset,
             &ScoreContext::default(),
         );
         let hdr = score_release_with_context(
-            "Movie.2024.1080p.BluRay.HDR10.x265-GRP",
+            "Movie.2024.1080p.WEB-DL.HDR10.x265-GRP",
             &base,
             &ruleset,
             &ScoreContext::default(),
         );
-        assert!(is_upgrade(&sdr, &hdr, &base).should_upgrade);
+        // Once target tier (WEBDL-1080p) is met with score >= 0, SDR is cutoff-met and won't trigger endless upgrades.
+        assert!(!is_upgrade(&sdr, &hdr, &base).should_upgrade);
         assert!(!is_upgrade(&hdr, &hdr, &base).should_upgrade);
 
         let dual_cfg = SimpleProfileConfig::for_anime_preset("dual_audio").unwrap();
         let anime_prof = QualityProfile {
+            cutoff_quality: "Bluray-1080p".to_string(),
             simple_config: Some(dual_cfg),
             ..base
         };
-        assert_eq!(anime_prof.effective_cutoff_format_score(), 5300);
+        assert_eq!(anime_prof.effective_cutoff_format_score(), 2000);
 
-        let seadex_subbed_match = SeaDexMatch {
-            is_best: true,
-            dual_audio: false,
-            release_group: Some("SubsPlease".to_string()),
-            matched_by: "group".to_string(),
-            notes: None,
-        };
-        let seadex_subbed = score_release_with_context(
+        let subbed = score_release_with_context(
             "[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv",
             &anime_prof,
             &ruleset,
-            &ScoreContext {
-                seadex_match: Some(&seadex_subbed_match),
-                ..Default::default()
-            },
+            &ScoreContext::default(),
         );
-        let seadex_dual_match = SeaDexMatch {
-            is_best: true,
-            dual_audio: true,
-            release_group: Some("Judas".to_string()),
-            matched_by: "group".to_string(),
-            notes: None,
-        };
-        let seadex_dual = score_release_with_context(
-            "[Judas] Frieren - 01 (1080p) [Dual Audio][HEVC].mkv",
+        let dual = score_release_with_context(
+            "[Judas] Frieren - 01 (1080p BluRay Dual Audio) [DEF67890].mkv",
             &anime_prof,
             &ruleset,
-            &ScoreContext {
-                seadex_match: Some(&seadex_dual_match),
-                ..Default::default()
-            },
+            &ScoreContext::default(),
         );
-        assert!(is_upgrade(&seadex_subbed, &seadex_dual, &anime_prof).should_upgrade);
+        assert!(is_upgrade(&subbed, &dual, &anime_prof).should_upgrade);
+        assert!(!is_upgrade(&dual, &dual, &anime_prof).should_upgrade);
     }
 }
