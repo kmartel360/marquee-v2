@@ -50,6 +50,7 @@ import {
   type AutomationSettingsDto,
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
+import { formatRelative } from '@/lib/format';
 
 const activeTab = ref<'indexers' | 'prowlarr' | 'release' | 'delay' | 'automation'>('indexers');
 const loading = ref(true);
@@ -63,6 +64,7 @@ const delayProfiles = ref<DelayProfileResponse[]>([]);
 
 // Prowlarr sync state
 const prowlarrConfig = ref<ProwlarrConfigResponse | null>(null);
+const prowlarrModalOpen = ref(false);
 const prowlarrForm = reactive({
   base_url: 'http://prowlarr:9696',
   api_key: '',
@@ -73,6 +75,26 @@ const prowlarrForm = reactive({
 const savingProwlarr = ref(false);
 const testingProwlarr = ref(false);
 const syncingProwlarr = ref(false);
+
+const prowlarrConfigured = computed(() =>
+  Boolean(prowlarrConfig.value?.has_api_key || prowlarrConfig.value?.base_url?.trim()),
+);
+
+function openProwlarrModal(): void {
+  if (prowlarrConfig.value) {
+    prowlarrForm.base_url = prowlarrConfig.value.base_url || 'http://prowlarr:9696';
+    prowlarrForm.sync_indexers = prowlarrConfig.value.sync_indexers;
+    prowlarrForm.sync_download_clients = prowlarrConfig.value.sync_download_clients;
+    prowlarrForm.tag_filter = prowlarrConfig.value.tag_filter || '';
+  } else {
+    prowlarrForm.base_url = 'http://prowlarr:9696';
+    prowlarrForm.sync_indexers = true;
+    prowlarrForm.sync_download_clients = false;
+    prowlarrForm.tag_filter = '';
+  }
+  prowlarrForm.api_key = '';
+  prowlarrModalOpen.value = true;
+}
 
 const testingId = ref<string | null>(null);
 const idxModalOpen = ref(false);
@@ -217,6 +239,7 @@ async function handleSaveProwlarr(): Promise<void> {
     });
     prowlarrConfig.value = saved;
     prowlarrForm.api_key = '';
+    prowlarrModalOpen.value = false;
     feedback.value = 'Saved Prowlarr configuration.';
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save Prowlarr configuration.';
@@ -225,15 +248,22 @@ async function handleSaveProwlarr(): Promise<void> {
   }
 }
 
-async function handleTestProwlarr(): Promise<void> {
+async function handleTestProwlarr(useDraft = false): Promise<void> {
   testingProwlarr.value = true;
   error.value = '';
   feedback.value = '';
   try {
-    const res = await testProwlarr({
-      base_url: prowlarrForm.base_url.trim() || null,
-      api_key: prowlarrForm.api_key.trim() || null,
-    });
+    const res = await testProwlarr(
+      useDraft
+        ? {
+            base_url: prowlarrForm.base_url.trim() || null,
+            api_key: prowlarrForm.api_key.trim() || null,
+          }
+        : {
+            base_url: prowlarrConfig.value?.base_url?.trim() || null,
+            api_key: null,
+          },
+    );
     feedback.value = `Connected to ${res.app_name || 'Prowlarr'} ${res.version || ''} (${res.indexer_count} indexers, ${res.download_client_count} download clients).`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Prowlarr connection test failed.';
@@ -248,10 +278,10 @@ async function handleSyncProwlarr(): Promise<void> {
   feedback.value = '';
   try {
     const res = await syncProwlarr({
-      base_url: prowlarrForm.base_url.trim() || null,
-      api_key: prowlarrForm.api_key.trim() || null,
-      sync_indexers: prowlarrForm.sync_indexers,
-      sync_download_clients: prowlarrForm.sync_download_clients,
+      base_url: prowlarrConfig.value?.base_url?.trim() || null,
+      api_key: null,
+      sync_indexers: prowlarrConfig.value?.sync_indexers ?? true,
+      sync_download_clients: prowlarrConfig.value?.sync_download_clients ?? false,
     });
     feedback.value = `Prowlarr synced: +${res.indexers_created} new / ${res.indexers_updated} updated indexers, +${res.download_clients_created} new / ${res.download_clients_updated} updated clients.`;
     await loadAll();
@@ -501,63 +531,94 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <section v-else-if="activeTab === 'prowlarr'" class="space-y-4">
-      <div class="plate">
-        <div class="plate-header">
-          <span class="micro-label">PROWLARR INTEGRATION &amp; ONE-CLICK SYNC</span>
-          <span v-if="prowlarrConfig?.has_api_key" class="chip text-ok">API KEY SAVED</span>
-        </div>
-        <div class="plate-body space-y-4">
-          <p class="text-xs text-muted">
-            Connect your Prowlarr instance to automatically import and keep your Torznab/Newznab indexers (and optionally download clients) synced into Marquee.
-          </p>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label class="block space-y-1">
-              <span class="micro-label">Prowlarr Base URL</span>
-              <input
-                v-model="prowlarrForm.base_url"
-                type="url"
-                placeholder="http://prowlarr:9696"
-                class="field font-mono text-base sm:text-sm"
-              />
-            </label>
-            <label class="block space-y-1">
-              <span class="micro-label">
-                API Key {{ prowlarrConfig?.has_api_key ? '(leave blank to keep saved)' : '' }}
+    <section v-else-if="activeTab === 'prowlarr'" class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="text-xs text-muted">
+          Connect Prowlarr to import and keep your Torznab/Newznab indexers (and optionally download clients) synced into Marquee.
+        </p>
+        <button type="button" class="btn btn-primary shrink-0" @click="openProwlarrModal">
+          <Pencil v-if="prowlarrConfigured" class="h-3.5 w-3.5" />
+          <Plus v-else class="h-3.5 w-3.5" />
+          <span>{{ prowlarrConfigured ? 'Edit Prowlarr' : 'Add Prowlarr' }}</span>
+        </button>
+      </div>
+
+      <div
+        v-if="!prowlarrConfigured"
+        class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted"
+      >
+        No Prowlarr service configured yet.
+      </div>
+
+      <div v-else class="border border-border rounded-ui bg-card">
+        <div class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-sm font-semibold text-fg">Prowlarr</span>
+              <span
+                v-if="prowlarrConfig?.has_api_key"
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-ok-soft text-ok rounded-chip"
+              >
+                API Key Saved
               </span>
-              <input
-                v-model="prowlarrForm.api_key"
-                type="password"
-                autocomplete="off"
-                class="field font-mono text-base sm:text-sm"
-              />
-            </label>
+              <span
+                v-else
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-warn-soft text-warn rounded-chip"
+              >
+                API Key Missing
+              </span>
+              <span
+                v-if="prowlarrConfig?.sync_indexers"
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip"
+              >
+                Indexers
+              </span>
+              <span
+                v-if="prowlarrConfig?.sync_download_clients"
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip"
+              >
+                Download Clients
+              </span>
+              <span
+                v-if="prowlarrConfig?.tag_filter"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
+              >
+                Tag: {{ prowlarrConfig.tag_filter }}
+              </span>
+            </div>
+            <div class="font-mono text-xs text-muted break-all">{{ prowlarrConfig?.base_url }}</div>
+            <div class="font-mono text-[11px] text-muted">
+              {{
+                prowlarrConfig?.last_synced_at
+                  ? `Last synced ${formatRelative(prowlarrConfig.last_synced_at)}`
+                  : 'Not synced yet'
+              }}
+            </div>
           </div>
-          <div class="flex flex-wrap gap-4">
-            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-              <input v-model="prowlarrForm.sync_indexers" type="checkbox" class="accent-[var(--accent)]" />
-              <span>Sync Indexers</span>
-            </label>
-            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-              <input v-model="prowlarrForm.sync_download_clients" type="checkbox" class="accent-[var(--accent)]" />
-              <span>Sync Download Clients</span>
-            </label>
-          </div>
-          <div class="flex flex-wrap items-center gap-2 pt-1">
-            <button type="button" class="btn btn-sm" :disabled="savingProwlarr" @click="handleSaveProwlarr">
-              <Loader2 v-if="savingProwlarr" class="h-3.5 w-3.5 animate-spin" />
-              <Save v-else class="h-3.5 w-3.5" />
-              <span>Save Config</span>
-            </button>
-            <button type="button" class="btn btn-sm" :disabled="testingProwlarr" @click="handleTestProwlarr">
+
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="testingProwlarr || syncingProwlarr"
+              @click="handleTestProwlarr(false)"
+            >
               <Loader2 v-if="testingProwlarr" class="h-3.5 w-3.5 animate-spin" />
               <FlaskConical v-else class="h-3.5 w-3.5" />
-              <span>Test Connection</span>
+              <span>Test</span>
             </button>
-            <button type="button" class="btn btn-sm btn-primary" :disabled="syncingProwlarr" @click="handleSyncProwlarr">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="syncingProwlarr || testingProwlarr || !prowlarrConfig?.has_api_key"
+              @click="handleSyncProwlarr"
+            >
               <Loader2 v-if="syncingProwlarr" class="h-3.5 w-3.5 animate-spin" />
               <RefreshCw v-else class="h-3.5 w-3.5" />
-              <span>Sync from Prowlarr</span>
+              <span>Sync Now</span>
+            </button>
+            <button type="button" class="btn btn-sm" title="Edit Prowlarr settings" @click="openProwlarrModal">
+              <Pencil class="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -758,6 +819,76 @@ onMounted(() => void loadAll());
       <template #footer>
         <button type="button" class="btn" @click="dpModalOpen = false">Cancel</button>
         <button type="button" class="btn btn-primary" :disabled="savingDp" @click="saveDp">Save</button>
+      </template>
+    </ArchitecturalModal>
+
+    <ArchitecturalModal
+      :open="prowlarrModalOpen"
+      :title="prowlarrConfigured ? 'Edit Prowlarr Sync' : 'Add Prowlarr Sync'"
+      size="md"
+      :busy="savingProwlarr"
+      @close="prowlarrModalOpen = false"
+    >
+      <form class="space-y-3" @submit.prevent="handleSaveProwlarr">
+        <label class="block space-y-1">
+          <span class="micro-label">Prowlarr Base URL</span>
+          <input
+            v-model="prowlarrForm.base_url"
+            type="url"
+            placeholder="http://prowlarr:9696"
+            class="field font-mono text-base sm:text-sm"
+            required
+          />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">
+            API Key {{ prowlarrConfig?.has_api_key ? '(leave blank to keep saved)' : '' }}
+          </span>
+          <input
+            v-model="prowlarrForm.api_key"
+            type="password"
+            autocomplete="off"
+            :placeholder="prowlarrConfig?.has_api_key ? '••••••••' : 'Enter Prowlarr API key'"
+            class="field font-mono text-base sm:text-sm"
+          />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">Tag Filter (optional)</span>
+          <input
+            v-model="prowlarrForm.tag_filter"
+            type="text"
+            placeholder="e.g. marquee"
+            class="field font-mono text-base sm:text-sm"
+          />
+        </label>
+        <div class="flex flex-wrap gap-4 pt-1">
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="prowlarrForm.sync_indexers" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Sync Indexers</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="prowlarrForm.sync_download_clients" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Sync Download Clients</span>
+          </label>
+        </div>
+      </form>
+      <template #footer>
+        <button
+          type="button"
+          class="btn mr-auto"
+          :disabled="testingProwlarr || savingProwlarr"
+          @click="handleTestProwlarr(true)"
+        >
+          <Loader2 v-if="testingProwlarr" class="h-3.5 w-3.5 animate-spin" />
+          <FlaskConical v-else class="h-3.5 w-3.5" />
+          <span>Test</span>
+        </button>
+        <button type="button" class="btn" @click="prowlarrModalOpen = false">Cancel</button>
+        <button type="button" class="btn btn-primary" :disabled="savingProwlarr" @click="handleSaveProwlarr">
+          <Loader2 v-if="savingProwlarr" class="h-3.5 w-3.5 animate-spin" />
+          <Save v-else class="h-3.5 w-3.5" />
+          <span>Save</span>
+        </button>
       </template>
     </ArchitecturalModal>
 

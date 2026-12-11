@@ -8,7 +8,6 @@ import {
   Menu,
   Moon,
   Palette,
-  Search,
   Sun,
   User,
 } from 'lucide-vue-next';
@@ -127,18 +126,8 @@ async function handleSignOut(): Promise<void> {
           <GlobalSearch variant="desktop" />
         </div>
 
-        <!-- Right: Mobile Search Toggle + Quick Dark/Light Toggle + User Menu -->
+        <!-- Right: Quick Dark/Light Toggle + User Menu -->
         <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button
-            type="button"
-            class="flex h-10 w-10 items-center justify-center border border-transparent text-muted hover:bg-obi hover:text-fg rounded-ui md:hidden cursor-pointer"
-            :aria-label="t('nav.openSearch')"
-            :aria-expanded="shell.mobileSearchOpen"
-            @click="shell.setMobileSearch(!shell.mobileSearchOpen)"
-          >
-            <Search class="h-4 w-4" />
-          </button>
-
           <button
             type="button"
             class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border border-border bg-bg text-muted hover:bg-obi hover:text-fg rounded-ui cursor-pointer"
@@ -239,16 +228,9 @@ async function handleSignOut(): Promise<void> {
         </div>
       </header>
 
-      <!-- Expandable Mobile Search Bar (16px font-size prevents iOS Safari zoom) -->
-      <div
-        v-if="shell.mobileSearchOpen"
-        class="border-b border-border bg-rail px-3 py-2 md:hidden shrink-0"
-      >
-        <GlobalSearch
-          variant="mobile"
-          :autofocus="shell.mobileSearchOpen"
-          @close="shell.setMobileSearch(false)"
-        />
+      <!-- Always-Visible Mobile Search Bar (16px font-size prevents iOS Safari zoom) -->
+      <div class="border-b border-border bg-rail px-3 py-2 md:hidden shrink-0">
+        <GlobalSearch variant="mobile" />
       </div>
 
       <!-- Global Read-Only Safe Mode Banner -->

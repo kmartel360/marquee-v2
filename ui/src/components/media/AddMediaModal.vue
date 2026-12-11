@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Check, Film, Loader2, Search, Sparkles, Tv } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { automaticSearch } from '@/api/acquisition';
@@ -103,9 +103,25 @@ async function loadOptions(): Promise<void> {
   }
 }
 
+let lookupTimer: ReturnType<typeof setTimeout> | null = null;
+let lookupSeq = 0;
+
+function clearLookupTimer(): void {
+  if (lookupTimer !== null) {
+    clearTimeout(lookupTimer);
+    lookupTimer = null;
+  }
+}
+
 async function runLookup(): Promise<void> {
+  clearLookupTimer();
   const term = searchTerm.value.trim();
-  if (!term && !props.initialTmdbId) return;
+  if (!term && !props.initialTmdbId) {
+    results.value = [];
+    searching.value = false;
+    return;
+  }
+  const seq = ++lookupSeq;
   searching.value = true;
   errorMsg.value = '';
   try {
@@ -114,16 +130,20 @@ async function runLookup(): Promise<void> {
       tmdb_id: !term && props.initialTmdbId ? props.initialTmdbId : undefined,
       media_type: activeType.value,
     });
+    if (seq !== lookupSeq) return;
     results.value = hits;
-    if (props.initialTmdbId) {
+    if (props.initialTmdbId && !term) {
       const exact = hits.find((h) => h.tmdb_id === props.initialTmdbId);
       if (exact) selectCandidate(exact);
     }
   } catch (err) {
+    if (seq !== lookupSeq) return;
     errorMsg.value =
       err instanceof ApiClientError ? err.message : 'Lookup failed. Check metadata settings.';
   } finally {
-    searching.value = false;
+    if (seq === lookupSeq) {
+      searching.value = false;
+    }
   }
 }
 
@@ -216,7 +236,12 @@ async function submitAdd(): Promise<void> {
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen) return;
+    clearLookupTimer();
+    if (!isOpen) {
+      lookupSeq += 1;
+      searching.value = false;
+      return;
+    }
     errorMsg.value = '';
     selected.value = null;
     results.value = [];
@@ -230,10 +255,39 @@ watch(
   },
 );
 
+watch(searchTerm, (raw) => {
+  if (!props.open) return;
+  clearLookupTimer();
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    lookupSeq += 1;
+    results.value = [];
+    selected.value = null;
+    searching.value = false;
+    errorMsg.value = '';
+    return;
+  }
+  if (trimmed.length < 2) {
+    return;
+  }
+  lookupTimer = setTimeout(() => {
+    lookupTimer = null;
+    void runLookup();
+  }, 300);
+});
+
 watch(activeType, () => {
   selected.value = null;
   results.value = [];
   syncDefaultsForLibrary();
+  if (props.open && searchTerm.value.trim().length >= 2) {
+    void runLookup();
+  }
+});
+
+onBeforeUnmount(() => {
+  clearLookupTimer();
+  lookupSeq += 1;
 });
 
 watch(chosenLibraryId, () => {
@@ -278,7 +332,11 @@ watch(chosenLibraryId, () => {
             v-model="searchTerm"
             type="text"
             placeholder="Search by title, tmdb:12345, or imdb:tt..."
-            class="h-10 sm:h-9 w-full border border-border bg-bg pl-9 pr-3 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+            class="h-10 sm:h-9 w-full border border-border bg-bg pl-9 pr-9 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
+          />
+          <Loader2
+            v-if="searching"
+            class="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 animate-spin text-muted"
           />
         </div>
         <button

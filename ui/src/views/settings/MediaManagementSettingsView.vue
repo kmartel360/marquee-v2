@@ -80,12 +80,81 @@ const showRecycleBrowser = ref(false);
 
 // Bulk Organize state
 const libraries = ref<LibraryResponse[]>([]);
-const selectedLibraryId = ref('');
+const selectedLibraryId = ref('all');
 const organizeTargets = ref<BrowseTargetCardResponse[]>([]);
 const loadingTargets = ref(false);
 const previewingTargetId = ref<string | null>(null);
 const applyingTargetId = ref<string | null>(null);
+const previewingAll = ref(false);
+const previewProgress = reactive({ done: 0, total: 0 });
+const applyingBulk = ref(false);
+const showOnlyChanged = ref(false);
+const selectedOrganizeIds = ref<string[]>([]);
 const organizePreviews = ref<Record<string, OrganizePreviewItemResponse[]>>({});
+
+function targetKey(item: BrowseTargetCardResponse): string {
+  return String(item.version_target_id);
+}
+
+function changedPreviewItems(targetId: string): OrganizePreviewItemResponse[] {
+  return (organizePreviews.value[targetId] ?? []).filter((p) => p.changed);
+}
+
+const organizeStats = computed(() => {
+  let scanned = 0;
+  let needingRename = 0;
+  let totalFiles = 0;
+  let alreadyClean = 0;
+  for (const item of organizeTargets.value) {
+    const key = targetKey(item);
+    const list = organizePreviews.value[key];
+    if (!list) continue;
+    scanned += 1;
+    const changed = list.filter((p) => p.changed).length;
+    if (changed > 0) {
+      needingRename += 1;
+      totalFiles += changed;
+    } else {
+      alreadyClean += 1;
+    }
+  }
+  return { scanned, needingRename, totalFiles, alreadyClean };
+});
+
+const changedTargetIds = computed(() =>
+  organizeTargets.value
+    .map((item) => targetKey(item))
+    .filter((id) => changedPreviewItems(id).length > 0),
+);
+
+const visibleOrganizeTargets = computed(() => {
+  if (!showOnlyChanged.value || organizeStats.value.scanned === 0) {
+    return organizeTargets.value;
+  }
+  return organizeTargets.value.filter((item) => changedPreviewItems(targetKey(item)).length > 0);
+});
+
+const allChangedSelected = computed(
+  () =>
+    changedTargetIds.value.length > 0 &&
+    changedTargetIds.value.every((id) => selectedOrganizeIds.value.includes(id)),
+);
+
+function toggleOrganizeSelect(targetId: string): void {
+  if (selectedOrganizeIds.value.includes(targetId)) {
+    selectedOrganizeIds.value = selectedOrganizeIds.value.filter((id) => id !== targetId);
+  } else {
+    selectedOrganizeIds.value = [...selectedOrganizeIds.value, targetId];
+  }
+}
+
+function toggleSelectAllChanged(): void {
+  if (allChangedSelected.value) {
+    selectedOrganizeIds.value = [];
+  } else {
+    selectedOrganizeIds.value = [...changedTargetIds.value];
+  }
+}
 
 // Add Exclusion modal
 const addExclusionOpen = ref(false);
@@ -126,9 +195,6 @@ async function loadAll(): Promise<void> {
     blockedExtText.value = hyg.blocked_extensions.join(', ');
     exclusions.value = exc.items;
     libraries.value = libs;
-    if (!selectedLibraryId.value && libs[0]) {
-      selectedLibraryId.value = String(libs[0].id);
-    }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load media management settings.';
   } finally {
@@ -143,12 +209,15 @@ async function loadOrganizeTargets(): Promise<void> {
   }
   loadingTargets.value = true;
   error.value = '';
+  organizePreviews.value = {};
+  selectedOrganizeIds.value = [];
+  showOnlyChanged.value = false;
   try {
     const res = await browseLibrary({
-      library_id: selectedLibraryId.value,
+      library_id: selectedLibraryId.value === 'all' ? undefined : selectedLibraryId.value,
       has_file: true,
       page: 1,
-      page_size: 100,
+      page_size: 200,
     });
     organizeTargets.value = res.items;
   } catch (err) {
@@ -164,10 +233,64 @@ async function handlePreviewOrganize(targetId: string): Promise<void> {
   try {
     const items = await previewOrganize(targetId);
     organizePreviews.value = { ...organizePreviews.value, [targetId]: items };
+    if (items.some((p) => p.changed) && !selectedOrganizeIds.value.includes(targetId)) {
+      selectedOrganizeIds.value = [...selectedOrganizeIds.value, targetId];
+    }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to preview renames.';
   } finally {
     previewingTargetId.value = null;
+  }
+}
+
+async function handlePreviewAll(): Promise<void> {
+  if (!organizeTargets.value.length) return;
+  previewingAll.value = true;
+  error.value = '';
+  feedback.value = '';
+  previewProgress.done = 0;
+  previewProgress.total = organizeTargets.value.length;
+
+  const nextPreviews: Record<string, OrganizePreviewItemResponse[]> = {};
+  const nextSelected: string[] = [];
+  let failed = 0;
+  const BATCH_SIZE = 6;
+
+  try {
+    for (let i = 0; i < organizeTargets.value.length; i += BATCH_SIZE) {
+      const batch = organizeTargets.value.slice(i, i + BATCH_SIZE);
+      const results = await Promise.allSettled(
+        batch.map(async (item) => {
+          const id = targetKey(item);
+          const items = await previewOrganize(id);
+          return { id, items };
+        }),
+      );
+      for (const res of results) {
+        previewProgress.done += 1;
+        if (res.status === 'fulfilled') {
+          nextPreviews[res.value.id] = res.value.items;
+          if (res.value.items.some((p) => p.changed)) {
+            nextSelected.push(res.value.id);
+          }
+        } else {
+          failed += 1;
+        }
+      }
+      organizePreviews.value = { ...nextPreviews };
+    }
+    selectedOrganizeIds.value = nextSelected;
+    if (nextSelected.length > 0) {
+      showOnlyChanged.value = true;
+      feedback.value = `Preview complete: ${nextSelected.length} title(s) have files to rename.`;
+    } else if (failed === 0) {
+      feedback.value = 'Preview complete: all scanned files already match your naming templates.';
+    }
+    if (failed > 0) {
+      error.value = `${failed} title(s) could not be previewed.`;
+    }
+  } finally {
+    previewingAll.value = false;
   }
 }
 
@@ -177,11 +300,43 @@ async function handleApplyOrganize(targetId: string, title: string): Promise<voi
   feedback.value = '';
   try {
     const job = await applyOrganize(targetId);
+    selectedOrganizeIds.value = selectedOrganizeIds.value.filter((id) => id !== targetId);
     feedback.value = `Rename job queued for "${title}" (job #${job.job_id}).`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to queue rename job.';
   } finally {
     applyingTargetId.value = null;
+  }
+}
+
+async function handleApplySelected(): Promise<void> {
+  const ids = [...selectedOrganizeIds.value];
+  if (!ids.length) return;
+  applyingBulk.value = true;
+  error.value = '';
+  feedback.value = '';
+  let queued = 0;
+  let failed = 0;
+  try {
+    const results = await Promise.allSettled(ids.map((id) => applyOrganize(id)));
+    const remaining: string[] = [];
+    results.forEach((res, idx) => {
+      if (res.status === 'fulfilled') {
+        queued += 1;
+      } else {
+        failed += 1;
+        remaining.push(ids[idx]!);
+      }
+    });
+    selectedOrganizeIds.value = remaining;
+    if (queued > 0) {
+      feedback.value = `Queued bulk rename jobs for ${queued} title(s).`;
+    }
+    if (failed > 0) {
+      error.value = `Failed to queue rename jobs for ${failed} title(s).`;
+    }
+  } finally {
+    applyingBulk.value = false;
   }
 }
 
@@ -591,12 +746,76 @@ onMounted(() => void loadAll());
           <FolderSync class="h-3.5 w-3.5 text-accent" />
           <span class="micro-label">BULK ORGANIZE &amp; RENAME</span>
         </div>
-        <select v-model="selectedLibraryId" class="field w-auto text-base sm:text-sm" aria-label="Select library">
-          <option v-for="lib in libraries" :key="String(lib.id)" :value="String(lib.id)">
-            {{ lib.name }} ({{ lib.media_type }})
-          </option>
-        </select>
+        <div class="flex flex-wrap items-center gap-2">
+          <select v-model="selectedLibraryId" class="field w-auto text-base sm:text-sm" aria-label="Select library">
+            <option value="all">All Libraries</option>
+            <option v-for="lib in libraries" :key="String(lib.id)" :value="String(lib.id)">
+              {{ lib.name }} ({{ lib.media_type }})
+            </option>
+          </select>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="loadingTargets || previewingAll || organizeTargets.length === 0"
+            @click="handlePreviewAll"
+          >
+            <Loader2 v-if="previewingAll" class="h-3.5 w-3.5 animate-spin" />
+            <Eye v-else class="h-3.5 w-3.5" />
+            <span>
+              {{ previewingAll ? `Scanning ${previewProgress.done}/${previewProgress.total}…` : 'Preview All' }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="applyingBulk || previewingAll || selectedOrganizeIds.length === 0 || Boolean(config?.read_only_mode)"
+            @click="handleApplySelected"
+          >
+            <Loader2 v-if="applyingBulk" class="h-3.5 w-3.5 animate-spin" />
+            <FolderSync v-else class="h-3.5 w-3.5" />
+            <span>Rename Selected ({{ selectedOrganizeIds.length }})</span>
+          </button>
+        </div>
       </header>
+
+      <div
+        v-if="config?.read_only_mode"
+        class="border-b border-warn/40 bg-warn-soft px-4 py-2 text-xs text-warn flex items-center gap-2"
+      >
+        <ShieldAlert class="h-4 w-4 shrink-0" />
+        <span>Read-Only Safe Mode is active. You can preview renames, but applying changes is blocked.</span>
+      </div>
+
+      <!-- Summary & Filter Bar -->
+      <div
+        v-if="organizeStats.scanned > 0"
+        class="border-b border-border bg-bg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-3 font-mono tabular-nums text-muted">
+          <span>Scanned <strong class="text-fg">{{ organizeStats.scanned }}</strong></span>
+          <span>Need rename <strong class="text-accent">{{ organizeStats.needingRename }}</strong></span>
+          <span>Files <strong class="text-fg">{{ organizeStats.totalFiles }}</strong></span>
+          <span>Clean <strong class="text-ok">{{ organizeStats.alreadyClean }}</strong></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-4">
+          <label
+            v-if="changedTargetIds.length > 0"
+            class="inline-flex items-center gap-1.5 text-fg cursor-pointer"
+          >
+            <input
+              type="checkbox"
+              :checked="allChangedSelected"
+              class="accent-[var(--accent)]"
+              @change="toggleSelectAllChanged"
+            />
+            <span>Select all needing rename ({{ changedTargetIds.length }})</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 text-fg cursor-pointer">
+            <input v-model="showOnlyChanged" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Only show titles needing rename</span>
+          </label>
+        </div>
+      </div>
 
       <div v-if="loadingTargets" class="py-10 text-center text-xs font-mono text-muted">
         Loading library items…
@@ -604,49 +823,77 @@ onMounted(() => void loadAll());
       <div v-else-if="organizeTargets.length === 0" class="py-10 text-center text-xs font-mono text-muted">
         No items with files found in this library.
       </div>
+      <div
+        v-else-if="visibleOrganizeTargets.length === 0"
+        class="py-10 text-center text-xs font-mono text-ok"
+      >
+        All scanned titles already match your naming templates.
+      </div>
       <div v-else class="divide-y divide-border">
-        <div v-for="item in organizeTargets" :key="String(item.target_id)" class="p-3.5 space-y-2">
+        <div v-for="item in visibleOrganizeTargets" :key="targetKey(item)" class="p-3.5 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="min-w-0">
-              <span class="text-sm font-semibold text-fg">{{ item.title }}</span>
-              <span v-if="item.year" class="font-mono text-xs text-muted ml-1.5">({{ item.year }})</span>
+            <div class="flex items-center gap-2.5 min-w-0">
+              <input
+                v-if="changedPreviewItems(targetKey(item)).length > 0"
+                type="checkbox"
+                :checked="selectedOrganizeIds.includes(targetKey(item))"
+                class="accent-[var(--accent)] shrink-0"
+                :aria-label="`Select ${item.title} for rename`"
+                @change="toggleOrganizeSelect(targetKey(item))"
+              />
+              <div class="min-w-0">
+                <span class="text-sm font-semibold text-fg">{{ item.title }}</span>
+                <span v-if="item.year" class="font-mono text-xs text-muted ml-1.5">({{ item.year }})</span>
+                <span
+                  v-if="organizePreviews[targetKey(item)] && changedPreviewItems(targetKey(item)).length > 0"
+                  class="ml-2 px-1.5 py-0.5 font-mono text-[10px] bg-accent/15 text-accent rounded-chip tabular-nums"
+                >
+                  {{ changedPreviewItems(targetKey(item)).length }} file(s)
+                </span>
+                <span
+                  v-else-if="organizePreviews[targetKey(item)]"
+                  class="ml-2 px-1.5 py-0.5 font-mono text-[10px] bg-ok-soft text-ok rounded-chip"
+                >
+                  Clean
+                </span>
+              </div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 class="btn btn-sm"
-                :disabled="previewingTargetId === String(item.target_id)"
-                @click="handlePreviewOrganize(String(item.target_id))"
+                :disabled="previewingTargetId === targetKey(item) || previewingAll"
+                @click="handlePreviewOrganize(targetKey(item))"
               >
-                <Loader2 v-if="previewingTargetId === String(item.target_id)" class="h-3.5 w-3.5 animate-spin" />
+                <Loader2 v-if="previewingTargetId === targetKey(item)" class="h-3.5 w-3.5 animate-spin" />
                 <Eye v-else class="h-3.5 w-3.5" />
                 <span>Preview</span>
               </button>
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
-                :disabled="applyingTargetId === String(item.target_id)"
-                @click="handleApplyOrganize(String(item.target_id), item.title)"
+                :disabled="applyingTargetId === targetKey(item) || applyingBulk || Boolean(config?.read_only_mode)"
+                @click="handleApplyOrganize(targetKey(item), item.title)"
               >
-                <Loader2 v-if="applyingTargetId === String(item.target_id)" class="h-3.5 w-3.5 animate-spin" />
+                <Loader2 v-if="applyingTargetId === targetKey(item)" class="h-3.5 w-3.5 animate-spin" />
                 <FolderSync v-else class="h-3.5 w-3.5" />
-                <span>Apply Rename</span>
+                <span>Apply</span>
               </button>
             </div>
           </div>
 
           <div
-            v-if="organizePreviews[String(item.target_id)]"
+            v-if="organizePreviews[targetKey(item)]"
             class="border border-border bg-bg rounded-ui p-2.5 space-y-1.5 font-mono text-[11px]"
           >
             <div
-              v-if="organizePreviews[String(item.target_id)]!.filter((p) => p.changed).length === 0"
+              v-if="changedPreviewItems(targetKey(item)).length === 0"
               class="text-ok"
             >
               All files already match your naming template.
             </div>
             <div
-              v-for="p in organizePreviews[String(item.target_id)]!.filter((x) => x.changed)"
+              v-for="p in changedPreviewItems(targetKey(item))"
               :key="String(p.media_file_id)"
               class="space-y-0.5"
             >
