@@ -107,3 +107,19 @@ export function initials(name: string | null | undefined): string {
   if (!trimmed) return 'MQ';
   return trimmed.slice(0, 2).toUpperCase();
 }
+
+/**
+ * Produces a cross-platform safe folder name from a title and optional year.
+ * Replaces `: ` with ` - ` and strips characters disallowed on common filesystems.
+ */
+export function sanitizeFolderName(title: string, year?: number | null): string {
+  const cleaned = title
+    .replace(/:\s+/g, ' - ')
+    .replace(/:/g, '-')
+    .replace(/[\\/*?"<>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '');
+  const base = cleaned || 'Untitled';
+  return year ? `${base} (${year})` : base;
+}

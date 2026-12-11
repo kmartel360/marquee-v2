@@ -26,7 +26,7 @@ import {
   type VersionTargetDetailResponse,
 } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
-import { formatBytes } from '@/lib/format';
+import { formatBytes, sanitizeFolderName } from '@/lib/format';
 
 const props = withDefaults(
   defineProps<{
@@ -163,7 +163,7 @@ function openCreateModal(): void {
   form.root_folder_id = defaultLib?.root_folders[0] ? String(defaultLib.root_folders[0].id) : '';
   form.label = props.targets.length === 0 ? 'Standard' : '4K';
   form.edition = '';
-  form.folder_path = props.mediaTitle;
+  form.folder_path = sanitizeFolderName(props.mediaTitle);
   form.quality_profile_id =
     defaultLib?.default_quality_profile_id
       ? String(defaultLib.default_quality_profile_id)

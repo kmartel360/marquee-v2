@@ -3187,6 +3187,8 @@ export interface components {
             monitored?: boolean;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id: components["schemas"]["RootFolderId"];
+            /** @description When true and the created target is monitored, enqueues a background `target_search` job. */
+            search_on_add?: boolean;
             source_kind?: components["schemas"]["SourceKind"];
             tag_ids?: components["schemas"]["TagId"][];
             use_season_folders?: boolean;

@@ -161,8 +161,29 @@ vi.mock('@/api/quality', () => ({
 }));
 
 vi.mock('@/api/libraries', () => ({
-  listLibraries: vi.fn().mockResolvedValue([]),
+  listLibraries: vi.fn().mockResolvedValue([
+    {
+      id: '1',
+      name: 'Movies',
+      media_type: 'movie',
+      enabled: true,
+      item_count: 0,
+      root_folders: [{ id: '10', library_id: '1', path: '/movies' }],
+      default_tags: [],
+      default_monitor_preset: 'all',
+      default_minimum_availability: 'released',
+      default_use_season_folders: false,
+      default_quality_profile_id: '2',
+      monitor_on_scan: true,
+      scan_quality_profile_mode: 'library_default',
+    },
+  ]),
   listVirtualLibraries: vi.fn().mockResolvedValue([]),
+}));
+
+const createTargetMock = vi.fn().mockResolvedValue({ summary: { id: '500' } });
+vi.mock('@/api/targets', () => ({
+  createTarget: (...args: unknown[]) => createTargetMock(...args),
 }));
 
 vi.mock('@/api/settings', () => ({
@@ -258,6 +279,59 @@ describe('Discover, Collections & Calendar views', () => {
 
     expect(mediaApi.syncCollections).toHaveBeenCalledTimes(1);
     expect(wrapper.text()).toContain('job #99');
+  });
+
+  it('AddMediaModal sanitizes colons in folder_path and passes search_on_add to createTarget', async () => {
+    const mediaApi = await import('@/api/media');
+    vi.mocked(mediaApi.upsertMovie).mockResolvedValueOnce({ id: '777' } as never);
+    createTargetMock.mockClear();
+
+    const { default: AddMediaModal } = await import('@/components/media/AddMediaModal.vue');
+    const wrapper = mount(AddMediaModal, {
+      attachTo: document.body,
+      props: {
+        open: false,
+        mediaType: 'movie',
+        initialSelection: {
+          media_type: 'movie',
+          title: 'Spider-Man: No Way Home',
+          year: 2021,
+          overview: null,
+          poster_url: null,
+          tmdb_id: 634649,
+          tvdb_id: null,
+          imdb_id: null,
+          local_media_item_id: null,
+        },
+      },
+      global: { plugins: [i18n] },
+    });
+
+    await wrapper.setProps({ open: true });
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const folderInput = dialog!.querySelector('input[type="text"]') as HTMLInputElement;
+    expect(folderInput.value).toBe('Spider-Man - No Way Home (2021)');
+
+    const addBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Add to Library'),
+    );
+    expect(addBtn).toBeDefined();
+    addBtn!.click();
+    await flushPromises();
+
+    expect(createTargetMock).toHaveBeenCalledWith(
+      '777',
+      expect.objectContaining({
+        folder_path: 'Spider-Man - No Way Home (2021)',
+        monitored: true,
+        search_on_add: true,
+      }),
+    );
+
+    wrapper.unmount();
   });
 
   it('renders CalendarView agenda events and switches to Month grid', async () => {

@@ -16,7 +16,6 @@ import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import type { LifecycleTone, ObiVersionChip } from '@/components/primitives/types';
-import { automaticSearch } from '@/api/acquisition';
 import {
   getCollection,
   listCollections,
@@ -32,6 +31,7 @@ import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality'
 import { createTarget, type MinimumAvailability } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
+import { sanitizeFolderName } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -258,7 +258,6 @@ async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void
   try {
     const missingParts = (col.parts ?? []).filter((p) => !p.media_item_id && !p.excluded);
     let added = 0;
-    const createdTargetIds: string[] = [];
     for (const part of missingParts) {
       const created = await upsertMovie({
         title: part.title,
@@ -269,15 +268,15 @@ async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void
         aliases: [],
         genres: [],
       });
-      const target = await createTarget(String(created.id), {
-        library_id: Number(lib.id),
-        root_folder_id: Number(rootFolder.id),
+      await createTarget(String(created.id), {
+        library_id: String(lib.id),
+        root_folder_id: String(rootFolder.id),
         label: 'Default',
-        folder_path: part.year ? `${part.title} (${part.year})` : part.title,
+        folder_path: sanitizeFolderName(part.title, part.year),
         quality_profile_id: col.quality_profile_id
-          ? Number(col.quality_profile_id)
+          ? String(col.quality_profile_id)
           : lib.default_quality_profile_id
-            ? Number(lib.default_quality_profile_id)
+            ? String(lib.default_quality_profile_id)
             : null,
         monitored: true,
         monitor_preset: 'all',
@@ -286,18 +285,13 @@ async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void
         source_kind: 'collection',
         tag_ids: [],
         inherit_library_defaults: !col.quality_profile_id,
+        search_on_add: col.search_on_add,
       });
-      createdTargetIds.push(String(target.summary.id));
       added += 1;
-    }
-    if (col.search_on_add && createdTargetIds.length > 0) {
-      await Promise.allSettled(
-        createdTargetIds.map((tid) => automaticSearch({ version_target_id: tid })),
-      );
     }
     const refreshed = await getCollection(id);
     collections.value = collections.value.map((x) => (String(x.id) === id ? refreshed.summary : x));
-    const suffix = col.search_on_add ? ' and triggered search.' : '.';
+    const suffix = col.search_on_add ? ' and queued background search.' : '.';
     notice.value = `Added ${added} missing movie(s) from "${col.title}"${suffix}`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to add missing collection movies.';

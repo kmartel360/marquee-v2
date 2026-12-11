@@ -2136,9 +2136,11 @@ fn ensure_folder_within_root(folder_path: &str, root_path: &str) -> Result<(), C
                 Some("folder_path"),
             ));
         }
-        if f_comps.first().is_some_and(|s| s.contains(':')) {
+        if f_comps.first().is_some_and(|s| {
+            s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+        }) {
             return Err(CoreError::validation(
-                "folder_path must not contain ':' in the first segment",
+                "folder_path must not start with a drive-relative prefix",
                 Some("folder_path"),
             ));
         }

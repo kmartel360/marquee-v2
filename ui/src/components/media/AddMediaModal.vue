@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Check, Film, Loader2, Search, Sparkles, Tv } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
-import { automaticSearch } from '@/api/acquisition';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import {
   lookupMedia,
@@ -18,6 +17,7 @@ import {
   type MonitorPreset,
 } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
+import { sanitizeFolderName } from '@/lib/format';
 
 const props = withDefaults(
   defineProps<{
@@ -156,7 +156,7 @@ async function runLookup(): Promise<void> {
 
 function selectCandidate(hit: MediaLookupResult): void {
   selected.value = hit;
-  folderName.value = hit.year ? `${hit.title} (${hit.year})` : hit.title;
+  folderName.value = sanitizeFolderName(hit.title, hit.year);
   syncDefaultsForLibrary();
 }
 
@@ -212,12 +212,12 @@ async function submitAdd(): Promise<void> {
       }
     }
 
-    const createdTarget = await createTarget(mediaItemId, {
-      library_id: Number(chosenLibraryId.value),
-      root_folder_id: Number(chosenRootFolderId.value),
+    await createTarget(mediaItemId, {
+      library_id: chosenLibraryId.value,
+      root_folder_id: chosenRootFolderId.value,
       label: 'Default',
-      folder_path: folderName.value.trim() || hit.title,
-      quality_profile_id: chosenProfileId.value ? Number(chosenProfileId.value) : null,
+      folder_path: folderName.value.trim() || sanitizeFolderName(hit.title, hit.year),
+      quality_profile_id: chosenProfileId.value || null,
       monitored: monitored.value,
       monitor_preset: monitorPreset.value,
       minimum_availability: minimumAvailability.value,
@@ -225,11 +225,8 @@ async function submitAdd(): Promise<void> {
       source_kind: 'manual',
       tag_ids: [],
       inherit_library_defaults: !chosenProfileId.value,
+      search_on_add: searchOnAdd.value && monitored.value,
     });
-
-    if (searchOnAdd.value && monitored.value && createdTarget?.summary?.id) {
-      void automaticSearch({ version_target_id: String(createdTarget.summary.id) }).catch(() => {});
-    }
 
     emit('added', mediaItemId);
     emit('close');

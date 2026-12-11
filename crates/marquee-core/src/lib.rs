@@ -26,14 +26,14 @@ pub mod targets;
 pub use marquee_db::{PageRequest, Paginated};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
-    BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary, DownloadClientView,
-    EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest, IndexerView,
+    AutoSearchOutcome, BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary,
+    DownloadClientView, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest, IndexerView,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
-    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, PendingDelayedGrabView, ProwlarrConfigView,
-    ProwlarrSyncSummary,
-    ProwlarrTestResult, QueueEntryView, RemotePathMappingView, RssSyncSummary,
+    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, PendingDelayedGrabView, ProwlarrConfigView,
+    ProwlarrSyncSummary, ProwlarrTestResult, QueueEntryView, RemotePathMappingView, RssSyncSummary,
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
-    SaveRemotePathMappingInput, SweepSummary, TargetSearchResult, TrackedDownloadView,
+    SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler, TargetSearchResult,
+    TrackedDownloadView,
 };
 pub use auth::{
     ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,

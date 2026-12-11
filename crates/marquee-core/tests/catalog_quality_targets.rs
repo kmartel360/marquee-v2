@@ -1654,6 +1654,47 @@ async fn quality_catalog_targets_hardening() {
         .unwrap();
 
     // Reject C: drive relative_path & upsert low-tier file (WEBDL-720p < Bluray-1080p cutoff)
+    let colon_title_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: pct_movie.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Colon Title".to_string(),
+            folder_path: "Spider-Man: No Way Home (2021)".to_string(),
+            quality_profile_id: Some(switched.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await;
+    assert!(colon_title_vt.is_ok(), "movie titles with colons should not be rejected as drive prefixes");
+
+    let drive_rel_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: pct_movie.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "BadDrive".to_string(),
+            folder_path: "C:Spider-Man (2021)".to_string(),
+            quality_profile_id: Some(switched.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await;
+    assert!(matches!(drive_rel_vt, Err(CoreError::Validation { .. })));
     let bad_rel = rt
         .targets
         .upsert_media_file(UpsertMediaFileInput {

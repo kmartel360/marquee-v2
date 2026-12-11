@@ -15,9 +15,9 @@ use marquee_core::{
     AnimeMappingQuery, AnimeMappingView, BulkUpdateTargetsInput, CollectionDetail,
     CollectionPartView, CollectionSummary, CreateVersionTargetInput, EnqueueJobRequest,
     EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, JOB_COLLECTION_SYNC,
-    JOB_LIBRARY_RESCAN, LookupResultView, MediaAliasView, MediaCatalogFilter, MediaFileView,
-    MediaItemDetail, MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
-    TargetEpisodeView, TargetListFilter, UnmatchedFileView, UnmatchedItemView,
+    JOB_LIBRARY_RESCAN, JOB_TARGET_SEARCH, LookupResultView, MediaAliasView, MediaCatalogFilter,
+    MediaFileView, MediaItemDetail, MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView,
+    SeriesDetailsView, TargetEpisodeView, TargetListFilter, UnmatchedFileView, UnmatchedItemView,
     UnmatchedSummaryView, UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput,
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
     UpsertSeasonInput, UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
@@ -569,6 +569,9 @@ pub struct CreateTargetBody {
     pub tag_ids: Vec<TagId>,
     #[serde(default)]
     pub inherit_library_defaults: bool,
+    /// When true and the created target is monitored, enqueues a background `target_search` job.
+    #[serde(default)]
+    pub search_on_add: bool,
 }
 
 fn default_target_label() -> String {
@@ -1295,6 +1298,31 @@ async fn create_target(
             inherit_library_defaults: body.inherit_library_defaults,
         })
         .await?;
+
+    if body.search_on_add && target.summary.monitored {
+        let target_id = target.summary.id;
+        if let Err(err) = state
+            .runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_TARGET_SEARCH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("target_search:{target_id}")),
+                priority: 10,
+                payload: json!({ "version_target_id": target_id.as_i64() }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await
+        {
+            tracing::warn!(
+                version_target_id = %target_id,
+                error = %err,
+                "failed enqueuing search_on_add target_search job"
+            );
+        }
+    }
+
     Ok((StatusCode::CREATED, Json(target.into())))
 }
 

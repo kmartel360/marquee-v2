@@ -91,6 +91,14 @@ pub struct RssSyncSummary {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoSearchOutcome {
+    pub search: TargetSearchResult,
+    pub grabbed: usize,
+    pub delayed: usize,
+    pub grab_errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SweepSummary {
     pub targets_checked: usize,
@@ -1077,8 +1085,23 @@ impl AcquisitionService {
         season: Option<i32>,
         episode: Option<i32>,
     ) -> Result<TargetSearchResult, CoreError> {
+        Ok(self
+            .auto_search_and_grab_detailed(target_id, season, episode)
+            .await?
+            .search)
+    }
+
+    pub async fn auto_search_and_grab_detailed(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+    ) -> Result<AutoSearchOutcome, CoreError> {
         let search_res = self.search_target(target_id, season, episode, false).await?;
         let mut covered_episodes: HashSet<EpisodeId> = HashSet::new();
+        let mut grabbed = 0usize;
+        let mut delayed = 0usize;
+        let mut grab_errors = Vec::new();
 
         for best in search_res.releases.iter().filter(|r| r.accepted) {
             // Skip single/multi-episode releases whose episodes were already covered by a season pack or earlier grab
@@ -1109,16 +1132,39 @@ impl AcquisitionService {
                 bypass_delay: false,
             };
 
-            if self.hold_or_grab_release(grab_req).await.is_ok() {
-                if best.matched_episode_ids.is_empty() {
-                    // Movie target: one grab or delayed hold is enough.
-                    break;
+            match self.hold_or_grab_release(grab_req).await {
+                Ok(GrabOutcome::Grabbed(_)) => {
+                    grabbed += 1;
+                    if best.matched_episode_ids.is_empty() {
+                        break;
+                    }
+                    covered_episodes.extend(best.matched_episode_ids.iter().copied());
                 }
-                covered_episodes.extend(best.matched_episode_ids.iter().copied());
+                Ok(GrabOutcome::Delayed(_)) => {
+                    delayed += 1;
+                    if best.matched_episode_ids.is_empty() {
+                        break;
+                    }
+                    covered_episodes.extend(best.matched_episode_ids.iter().copied());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        version_target_id = %target_id,
+                        release = %best.title,
+                        error = %err,
+                        "auto_search_and_grab failed to grab release"
+                    );
+                    grab_errors.push(format!("{}: {err}", best.title));
+                }
             }
         }
 
-        Ok(search_res)
+        Ok(AutoSearchOutcome {
+            search: search_res,
+            grabbed,
+            delayed,
+            grab_errors,
+        })
     }
 
     pub async fn missing_upgrade_sweep(

@@ -16,11 +16,11 @@ use marquee_integrations::resilience::HttpResilience;
 
 use crate::acquisition::cdh::{
     CdhJobHandler, MissingUpgradeSweepJobHandler, ProcessDelayedGrabsJobHandler,
-    ProwlarrSyncJobHandler, RssSyncJobHandler,
+    ProwlarrSyncJobHandler, RssSyncJobHandler, TargetSearchJobHandler,
 };
 use crate::acquisition::{
     AcquisitionService, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
+    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
 };
 use crate::auth::AuthService;
 use crate::catalog::{
@@ -238,6 +238,7 @@ impl AppRuntime {
             JOB_MISSING_UPGRADE_SWEEP,
             Arc::new(MissingUpgradeSweepJobHandler),
         );
+        jobs.register_handler_sync(JOB_TARGET_SEARCH, Arc::new(TargetSearchJobHandler));
         jobs.register_handler_sync(JOB_COMPLETED_DOWNLOAD_HANDLING, Arc::new(CdhJobHandler));
         jobs.register_handler_sync(
             JOB_PROCESS_DELAYED_GRABS,

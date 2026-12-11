@@ -38,6 +38,7 @@ use super::search::match_release_to_item_episodes;
 
 pub const JOB_RSS_SYNC: &str = "rss_sync";
 pub const JOB_MISSING_UPGRADE_SWEEP: &str = "missing_upgrade_sweep";
+pub const JOB_TARGET_SEARCH: &str = "target_search";
 pub const JOB_COMPLETED_DOWNLOAD_HANDLING: &str = "completed_download_handling";
 pub const JOB_PROCESS_DELAYED_GRABS: &str = "process_delayed_grabs";
 pub const JOB_PROWLARR_SYNC: &str = "prowlarr_sync";
@@ -1729,6 +1730,113 @@ impl JobHandler for RssSyncJobHandler {
         Ok(Some(json!({
             "summary": summary,
             "message": format!("RSS sync polled {} indexer(s)", summary.indexers_polled),
+        })))
+    }
+}
+
+pub struct TargetSearchJobHandler;
+#[async_trait]
+impl JobHandler for TargetSearchJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let raw_target_id = ctx
+            .payload
+            .get("version_target_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .ok_or_else(|| anyhow::anyhow!("target_search payload missing version_target_id"))?;
+        let target_id = VersionTargetId::new(raw_target_id);
+        let season = ctx
+            .payload
+            .get("season")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let episode = ctx
+            .payload
+            .get("episode")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+
+        let target = ctx.runtime.targets.get_target(target_id).await?;
+        let item = ctx
+            .runtime
+            .catalog
+            .get_item(target.summary.media_item_id)
+            .await?;
+
+        // Populate TMDB metadata (imdb_id, runtime, collection, TV seasons/episodes) if not synced yet.
+        if item.last_metadata_sync_at.is_none()
+            && let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await
+        {
+            let _ = ctx
+                .report_progress(
+                    0,
+                    2,
+                    Some(format!("Syncing TMDB metadata for {}", item.title)),
+                )
+                .await;
+            if let Err(err) = ctx
+                .runtime
+                .catalog
+                .refresh_metadata_with_tmdb(item.id, &tmdb, None)
+                .await
+            {
+                tracing::warn!(
+                    media_item_id = %item.id,
+                    version_target_id = %target_id,
+                    error = %err,
+                    "target_search metadata refresh failed; continuing with search"
+                );
+            }
+        }
+
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Target search cancelled");
+        }
+
+        let _ = ctx
+            .report_progress(1, 2, Some(format!("Searching indexers for {}", item.title)))
+            .await;
+
+        let outcome = ctx
+            .runtime
+            .acquisition
+            .auto_search_and_grab_detailed(target_id, season, episode)
+            .await?;
+        let acceptable = outcome.search.releases.iter().filter(|r| r.accepted).count();
+        let message = if outcome.grabbed > 0 {
+            format!(
+                "Grabbed {} release(s) for {} ({} acceptable of {})",
+                outcome.grabbed,
+                item.title,
+                acceptable,
+                outcome.search.releases.len()
+            )
+        } else if outcome.delayed > 0 {
+            format!(
+                "Held {} release(s) in delay profile for {}",
+                outcome.delayed, item.title
+            )
+        } else {
+            format!(
+                "Searched {} indexer(s) for {}: {} acceptable of {} release(s)",
+                outcome.search.indexers_queried,
+                item.title,
+                acceptable,
+                outcome.search.releases.len()
+            )
+        };
+
+        let _ = ctx.report_progress(2, 2, Some(message.clone())).await;
+
+        Ok(Some(json!({
+            "version_target_id": target_id,
+            "indexers_queried": outcome.search.indexers_queried,
+            "releases_found": outcome.search.releases.len(),
+            "acceptable_releases": acceptable,
+            "grabbed": outcome.grabbed,
+            "delayed": outcome.delayed,
+            "indexer_errors": outcome.search.indexer_errors,
+            "grab_errors": outcome.grab_errors,
+            "message": message,
         })))
     }
 }

@@ -4,14 +4,16 @@ pub mod search;
 
 pub use cdh::{
     CdhCycleSummary, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, ProwlarrSyncJobHandler,
-    QueueEntryView,
+    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
+    ProwlarrSyncJobHandler, QueueEntryView, TargetSearchJobHandler,
 };
 pub use grab::{
     DelayedProcessSummary, GrabOutcome, GrabReleaseRequest, PendingDelayedGrabView,
     TrackedDownloadView,
 };
-pub use search::{EvaluatedReleaseView, RssSyncSummary, SweepSummary, TargetSearchResult};
+pub use search::{
+    AutoSearchOutcome, EvaluatedReleaseView, RssSyncSummary, SweepSummary, TargetSearchResult,
+};
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;

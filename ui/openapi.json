@@ -12635,6 +12635,10 @@
           "root_folder_id": {
             "$ref": "#/components/schemas/RootFolderId"
           },
+          "search_on_add": {
+            "type": "boolean",
+            "description": "When true and the created target is monitored, enqueues a background `target_search` job."
+          },
           "source_kind": {
             "$ref": "#/components/schemas/SourceKind"
           },
