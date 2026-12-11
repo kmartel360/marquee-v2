@@ -397,7 +397,7 @@ async fn bad_groups_feed_supports_trash_dictionarry_both_custom_and_ssrf_block()
 }
 
 #[tokio::test]
-async fn phase_2h2c_regression_quality_sync_hardening() {
+async fn quality_sync_regression_hardening() {
     let server = MockServer::start().await;
     let fast_resilience = HttpResilience::with_retry_delays(
         Duration::from_millis(5),
@@ -610,7 +610,7 @@ async fn phase_2h2c_regression_quality_sync_hardening() {
 }
 
 #[tokio::test]
-async fn phase_2h3d_quality_sync_hardening() {
+async fn quality_sync_resilience_hardening() {
     let server = MockServer::start().await;
     let qs = QualitySyncClient::new(HttpClientFactory::new_default());
 

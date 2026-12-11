@@ -1103,7 +1103,7 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
 }
 
 #[tokio::test]
-async fn phase_3h_fs_scanner_importer_hardening() {
+async fn fs_scanner_importer_hardening() {
     use marquee_core::media_fs::{
         atomic_transfer_file, hash_dedup_key, move_to_recycle_bin_as, TransferMode,
     };

@@ -528,7 +528,7 @@ async fn anime_anilist_fribb_thexem_and_multi_cour_correlation() {
 }
 
 #[tokio::test]
-async fn phase_2h2b_regression_metadata_hardening() {
+async fn metadata_regression_hardening() {
     use futures::future::join_all;
     use std::time::Duration;
     use marquee_integrations::resilience::HttpResilience;
@@ -756,7 +756,7 @@ async fn phase_2h2b_regression_metadata_hardening() {
 }
 
 #[tokio::test]
-async fn phase_2h3d_metadata_and_anime_hardening() {
+async fn metadata_and_anime_hardening() {
     let server = MockServer::start().await;
 
     // 1. TvMazeClient blocks cross-origin redirects

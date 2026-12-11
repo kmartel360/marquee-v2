@@ -359,7 +359,7 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
 }
 
 #[tokio::test]
-async fn phase_2h2a_regression_indexer_and_prowlarr_hardening() {
+async fn indexer_and_prowlarr_regression_hardening() {
     // 1. Tag routing: untagged items must NOT match tag-restricted indexers; untagged indexers match all.
     assert!(!indexer_matches_tags(&[], &[(10, "anime"), (99, "prowlarr")]));
     assert!(indexer_matches_tags(&[], &[(99, "prowlarr")]));
@@ -518,7 +518,7 @@ async fn phase_2h2a_regression_indexer_and_prowlarr_hardening() {
 }
 
 #[tokio::test]
-async fn phase_2h3d_indexer_and_prowlarr_hardening() {
+async fn indexer_rate_limit_and_prowlarr_hardening() {
     let srv = MockServer::start().await;
 
     // 1. 429 with long Retry-After returns RateLimited immediately without inline retry/sleep

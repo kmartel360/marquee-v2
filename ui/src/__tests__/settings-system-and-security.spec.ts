@@ -222,7 +222,7 @@ vi.mock('@/api/system', () => ({
   tailLogs: vi.fn().mockResolvedValue({ lines: [], total_matched: 0 }),
 }));
 
-describe('Settings Batch B (Integrations, Access & System)', () => {
+describe('Settings — Integrations, Access & System', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
   });

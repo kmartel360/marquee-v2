@@ -746,10 +746,29 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
         GrabOutcome::Delayed(d) => d,
         GrabOutcome::Grabbed(_) => panic!("expected 1s delay remaining"),
     };
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // Move grab_after_at into the past so process_due_delayed_grabs runs immediately without sleeping.
+    {
+        use marquee_db::entities::pending_delayed_grabs;
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        let hold_id = short_hold.id.as_i64();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let row = pending_delayed_grabs::Entity::find_by_id(hold_id)
+                        .one(tx)
+                        .await?
+                        .expect("pending_delayed_grabs row");
+                    let mut active: pending_delayed_grabs::ActiveModel = row.into();
+                    active.grab_after_at = Set((Utc::now() - ChronoDuration::seconds(5)).into());
+                    active.update(tx).await?;
+                    Ok::<_, sea_orm::DbErr>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
     let due_summary = rt.acquisition.process_due_delayed_grabs().await.unwrap();
     assert_eq!(due_summary.grabbed, 1);
-    let _ = short_hold;
 
     // Test bypass_if_highest_quality grabs Remux-2160p immediately on a 3rd target + cancel on a hold!
     let item3 = rt
@@ -1335,7 +1354,7 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
 }
 
 #[tokio::test]
-async fn phase_3h_acquisition_security_recovery_and_pipeline_hardening() {
+async fn acquisition_security_recovery_and_pipeline_hardening() {
     let (dir, rt) = test_runtime().await;
     let (_lib, item, prof, target) = setup_movie_target(&rt, dir.path()).await;
 

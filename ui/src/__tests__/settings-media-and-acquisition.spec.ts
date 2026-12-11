@@ -2,6 +2,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { i18n } from '@/i18n';
+
+vi.mock('vue-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('vue-router')>();
+  return {
+    ...actual,
+    useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+    useRoute: () => ({ path: '/settings', query: {}, params: {} }),
+  };
+});
 import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import LibrariesSettingsView from '@/views/settings/LibrariesSettingsView.vue';
 import MediaManagementSettingsView from '@/views/settings/MediaManagementSettingsView.vue';
@@ -146,9 +155,38 @@ vi.mock('@/api/quality', () => ({
     },
   ]),
   listCustomFormats: vi.fn().mockResolvedValue([]),
-  listQualityDefinitions: vi.fn().mockResolvedValue([]),
+  listQualityDefinitions: vi.fn().mockResolvedValue([
+    {
+      id: '1',
+      quality_name: 'Bluray-1080p',
+      title: '1080p Blu-ray',
+      min_mb_per_min: 30,
+      max_mb_per_min: 200,
+      preferred_mb_per_min: 100,
+    },
+  ]),
   listAnimePresets: vi.fn().mockResolvedValue([]),
-  getBadGroupsFeed: vi.fn().mockResolvedValue({ enabled: true, source: 'seadex', groups: [], custom_groups: [], custom_url: null, last_synced_at: null, last_error: null }),
+  getBadGroupsFeed: vi.fn().mockResolvedValue({
+    source: 'trash',
+    groups: ['YTS', 'MeGusta'],
+    custom_url: null,
+    last_synced_at: null,
+    last_error: null,
+  }),
+  updateBadGroupsFeed: vi.fn(),
+  refreshBadGroupsFeed: vi.fn(),
+  simulateQualityProfile: vi.fn().mockResolvedValue({
+    summary: {
+      narrative: 'Grabs 4K Blu-ray and upgrades automatically.',
+      will_download: ['4K Blu-ray'],
+      will_block: ['CAM / Workprint'],
+      upgrade_story: 'Upgrades up to 4K Blu-ray.',
+    },
+    best_pick: null,
+    releases: [],
+    effective_cutoff_format_score: 0,
+  }),
+  updateQualityDefinition: vi.fn(),
   listQualityTiers: vi.fn().mockResolvedValue([]),
   listSyncSources: vi.fn().mockResolvedValue([]),
   listReleaseProfiles: vi.fn().mockResolvedValue([]),
@@ -161,8 +199,12 @@ vi.mock('@/api/quality', () => ({
   deleteCustomFormat: vi.fn(),
   applyQualitySizePreset: vi.fn().mockResolvedValue([]),
   createSyncSource: vi.fn(),
+  updateSyncSource: vi.fn(),
   deleteSyncSource: vi.fn(),
   runSyncSource: vi.fn(),
+  importRawQualityPayload: vi.fn(),
+  listQualityCatalog: vi.fn().mockResolvedValue([]),
+  importQualityCatalog: vi.fn(),
   evaluateRelease: vi.fn(),
   createReleaseProfile: vi.fn(),
   updateReleaseProfile: vi.fn(),
@@ -246,7 +288,7 @@ vi.mock('@/api/acquisition', () => ({
   deleteRemotePathMapping: vi.fn(),
 }));
 
-describe('Settings Batch A (Media & Acquisition)', () => {
+describe('Settings — Media & Acquisition', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
   });
@@ -259,7 +301,9 @@ describe('Settings Batch A (Media & Acquisition)', () => {
   });
 
   it('renders LibrariesSettingsView with libraries and root folders', async () => {
-    const wrapper = mount(LibrariesSettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(LibrariesSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Movies 4K');
     expect(wrapper.text()).toContain('/media/movies');
@@ -271,10 +315,12 @@ describe('Settings Batch A (Media & Acquisition)', () => {
     expect(wrapper.text()).toContain('NAMING TEMPLATES');
   });
 
-  it('renders QualitySettingsView profiles list', async () => {
+  it('renders QualitySettingsView with outcome banner, stances, and live simulator', async () => {
     const wrapper = mount(QualitySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('UHD Bluray + WEB');
+    expect(wrapper.text()).toContain('Grabs 4K Blu-ray and upgrades automatically.');
+    expect(wrapper.text()).toContain('LIVE RELEASE SIMULATOR');
   });
 
   it('renders IndexersSettingsView indexers list', async () => {

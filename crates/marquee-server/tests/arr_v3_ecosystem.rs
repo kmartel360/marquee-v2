@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 
 use axum::{
@@ -10,30 +12,14 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use marquee_core::{
-    AppRuntime, CreateLibraryInput, ImportFileRequest, ImportMode, SecretKey, SetupRequest,
+    AppRuntime, CreateLibraryInput, ImportFileRequest, ImportMode, SetupRequest,
     UpsertEpisodeInput, UpsertSeasonInput,
 };
-use marquee_db::DbPools;
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{MediaType, MinimumAvailability, MonitorPreset, ScanProfileMode, VersionTargetId};
-use marquee_integrations::HttpClientFactory;
-use marquee_server::{ProxyConfig, build_router};
 
 async fn boot_arr_env() -> (TempDir, Arc<AppRuntime>, axum::Router, String) {
-    let dir = TempDir::new().expect("tempdir");
-    let db_path = dir.path().join("phase4c.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect_and_migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    let runtime = Arc::new(AppRuntime::with_options(
-        db,
-        key.clone(),
-        key.source,
-        HttpClientFactory::new_default(),
-        dir.path().to_path_buf(),
-    ));
+    let (dir, runtime, app) = common::boot_test_env("arr_v3_ecosystem.sqlite").await;
     let mut cfg = MediaManagementConfig::preset_trash();
     cfg.use_ffprobe = false;
     runtime
@@ -61,7 +47,6 @@ async fn boot_arr_env() -> (TempDir, Arc<AppRuntime>, axum::Router, String) {
         .await
         .expect("create api key");
 
-    let app = build_router(runtime.clone(), ProxyConfig::default());
     (dir, runtime, app, api_key)
 }
 

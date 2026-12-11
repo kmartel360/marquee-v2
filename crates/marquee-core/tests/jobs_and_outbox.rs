@@ -575,7 +575,7 @@ async fn library_service_validates_paths_and_tags_list() {
 }
 
 #[tokio::test]
-async fn phase_2h3a_hardening_regression_tests() {
+async fn jobs_and_outbox_hardening_regressions() {
     use marquee_core::{
         CoreError, CreateLibraryInput, JobContext, JobHandler, SetupRequest, UpdateLibraryInput,
         error::{is_foreign_key_violation, is_unique_violation},

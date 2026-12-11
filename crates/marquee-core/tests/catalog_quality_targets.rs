@@ -1259,7 +1259,7 @@ async fn target_service_presets_multi_version_rollups_bulk_exclusions_and_recomp
 }
 
 #[tokio::test]
-async fn phase_3h_quality_catalog_targets_hardening() {
+async fn quality_catalog_targets_hardening() {
     let (_dir, rt) = test_runtime().await;
 
     // 1. Unknown size limit preset is rejected (not silently mapped to trash) + preferred clamping

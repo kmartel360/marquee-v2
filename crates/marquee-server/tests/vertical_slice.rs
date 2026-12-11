@@ -407,7 +407,7 @@ async fn server_rate_limit_proxy_headers_sse_shutdown_and_double_option() {
 }
 
 #[tokio::test]
-async fn phase_2h3b_rbac_sse_arr_v3_and_openapi_id_hardening() {
+async fn rbac_sse_arr_v3_and_openapi_id_hardening() {
     let (_dir, runtime, app) = test_env().await;
 
     // 1. Setup Admin and create minimally-scoped keys for RBAC/SSE boundary checks.

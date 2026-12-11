@@ -856,7 +856,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
 }
 
 #[tokio::test]
-async fn phase_2h3_session_caching_and_hardening_regression_tests() {
+async fn adapters_session_caching_and_hardening() {
     let http = HttpClientFactory::new_default();
 
     // 1. qBittorrent session SID caching across test() + list_queue() (auth/login hit ONCE)
@@ -1050,7 +1050,7 @@ async fn phase_2h3_session_caching_and_hardening_regression_tests() {
 }
 
 #[tokio::test]
-async fn phase_2h3c_hardening_regression_tests() {
+async fn adapters_security_and_edge_case_hardening() {
     let http = HttpClientFactory::new_default();
 
     // 1. validate_download_url blocks file://, local paths, metadata SSRF, magnets on Usenet, and newline injection.
