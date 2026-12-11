@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Plus,
   RefreshCw,
   Search,
   Settings2,
@@ -19,12 +20,13 @@ import {
   getCollection,
   listCollections,
   updateCollection,
+  upsertMovie,
   type CollectionDetailResponse,
   type CollectionPartResponse,
   type CollectionSummaryResponse,
 } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
-import type { MinimumAvailability } from '@/api/targets';
+import { createTarget, type MinimumAvailability } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -46,6 +48,8 @@ const loadingDetailId = ref<string | null>(null);
 const expandedIds = ref<Set<string>>(new Set());
 const settingsOpenId = ref<string | null>(null);
 const savingId = ref<string | null>(null);
+const addingMissingId = ref<string | null>(null);
+const notice = ref('');
 
 const filterMode = ref<'all' | 'monitored' | 'missing'>('all');
 const searchQuery = ref('');
@@ -179,6 +183,69 @@ async function saveSettings(c: CollectionSummaryResponse): Promise<void> {
   }
 }
 
+async function handleAddAllMissing(col: CollectionSummaryResponse): Promise<void> {
+  if (!canManage.value || addingMissingId.value) return;
+  const id = String(col.id);
+  const lib =
+    movieLibraries.value.find((l) => String(l.id) === String(col.library_id)) ??
+    movieLibraries.value[0];
+  const rootFolder =
+    lib?.root_folders.find((rf) => String(rf.id) === String(col.root_folder_id)) ??
+    lib?.root_folders[0];
+  if (!lib || !rootFolder) {
+    error.value = 'Configure a movie library with a root folder before adding missing collection movies.';
+    return;
+  }
+
+  addingMissingId.value = id;
+  error.value = '';
+  notice.value = '';
+  try {
+    const detail = detailsMap.value[id] ?? (await getCollection(id));
+    detailsMap.value = { ...detailsMap.value, [id]: detail };
+    const missingParts = detail.parts.filter((p) => !p.media_item_id);
+    let added = 0;
+    for (const part of missingParts) {
+      const created = await upsertMovie({
+        title: part.title,
+        year: part.year ?? undefined,
+        poster_url: part.poster_url ?? undefined,
+        collection_id: col.id,
+        external_ids: [{ provider: 'tmdb_movie', external_id: String(part.tmdb_movie_id) }],
+        aliases: [],
+        genres: [],
+      });
+      await createTarget(String(created.id), {
+        library_id: Number(lib.id),
+        root_folder_id: Number(rootFolder.id),
+        label: 'Default',
+        folder_path: part.year ? `${part.title} (${part.year})` : part.title,
+        quality_profile_id: col.quality_profile_id
+          ? Number(col.quality_profile_id)
+          : lib.default_quality_profile_id
+            ? Number(lib.default_quality_profile_id)
+            : null,
+        monitored: true,
+        monitor_preset: 'all',
+        minimum_availability: col.minimum_availability,
+        use_season_folders: false,
+        source_kind: 'collection',
+        tag_ids: [],
+        inherit_library_defaults: !col.quality_profile_id,
+      });
+      added += 1;
+    }
+    const refreshed = await getCollection(id);
+    detailsMap.value = { ...detailsMap.value, [id]: refreshed };
+    collections.value = collections.value.map((x) => (String(x.id) === id ? refreshed.summary : x));
+    notice.value = `Added ${added} missing movie(s) from "${col.title}".`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to add missing collection movies.';
+  } finally {
+    addingMissingId.value = null;
+  }
+}
+
 function handlePartClick(part: CollectionPartResponse, col: CollectionSummaryResponse): void {
   if (part.media_item_id) {
     void router.push(`/media/${part.media_item_id}`);
@@ -250,6 +317,7 @@ onMounted(() => {
       </template>
     </CommandBar>
 
+    <p v-if="notice" class="alert alert-ok font-mono text-xs" role="status">{{ notice }}</p>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
     <div
@@ -290,6 +358,18 @@ onMounted(() => {
           </button>
 
           <div v-if="canManage" class="flex items-center gap-1.5 shrink-0">
+            <button
+              v-if="col.part_count - col.available_count > 0"
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="addingMissingId === String(col.id)"
+              @click="handleAddAllMissing(col)"
+            >
+              <Loader2 v-if="addingMissingId === String(col.id)" class="h-3.5 w-3.5 animate-spin" />
+              <Plus v-else class="h-3.5 w-3.5" />
+              <span>Add Missing</span>
+            </button>
+
             <button
               type="button"
               class="btn btn-sm"

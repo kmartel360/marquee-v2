@@ -22,6 +22,7 @@ const canManage = computed(() => auth.hasPermission('library.manage') && auth.ca
 const activeTab = ref<'missing' | 'cutoff'>('missing');
 const mediaTypeFilter = ref<'all' | 'movie' | 'series' | 'anime'>('all');
 const libraryFilter = ref('all');
+const includeUnreleased = ref(false);
 const page = ref(1);
 const pageSize = 25;
 
@@ -70,6 +71,8 @@ async function loadPage(): Promise<void> {
       page: page.value,
       page_size: pageSize,
       library_id: libraryFilter.value !== 'all' ? libraryFilter.value : undefined,
+      media_type: mediaTypeFilter.value !== 'all' ? mediaTypeFilter.value : undefined,
+      include_unreleased: includeUnreleased.value || undefined,
     };
     const res =
       activeTab.value === 'missing'
@@ -87,7 +90,7 @@ async function loadPage(): Promise<void> {
   }
 }
 
-watch([activeTab, libraryFilter], () => {
+watch([activeTab, libraryFilter, mediaTypeFilter, includeUnreleased], () => {
   page.value = 1;
   void loadPage();
 });
@@ -213,16 +216,23 @@ async function searchSelected(): Promise<void> {
         </button>
       </div>
 
-      <select
-        v-model="libraryFilter"
-        class="field w-auto text-base sm:text-sm"
-        aria-label="Filter by library"
-      >
-        <option value="all">All Libraries</option>
-        <option v-for="lib in shell.libraries" :key="String(lib.id)" :value="String(lib.id)">
-          {{ lib.name }}
-        </option>
-      </select>
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+          <input v-model="includeUnreleased" type="checkbox" class="accent-[var(--accent)]" />
+          <span>Include Unreleased</span>
+        </label>
+
+        <select
+          v-model="libraryFilter"
+          class="field w-auto text-base sm:text-sm"
+          aria-label="Filter by library"
+        >
+          <option value="all">All Libraries</option>
+          <option v-for="lib in shell.libraries" :key="String(lib.id)" :value="String(lib.id)">
+            {{ lib.name }}
+          </option>
+        </select>
+      </div>
     </div>
 
     <p v-if="feedback" class="alert alert-ok font-mono text-xs" role="status">{{ feedback }}</p>

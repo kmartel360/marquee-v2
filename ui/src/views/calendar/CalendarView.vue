@@ -11,16 +11,21 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  Zap,
 } from 'lucide-vue-next';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
 import { type LifecycleTone, toneColorVar } from '@/components/primitives/types';
+import { automaticSearch } from '@/api/acquisition';
 import { calendarFeedUrl, getCalendar, type CalendarEntryResponse } from '@/api/dashboard';
 import { ApiClientError } from '@/lib/api';
 import { episodeCode, formatDate } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
+const auth = useAuthStore();
 const shell = useShellStore();
+const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 
 type ViewMode = 'month' | 'week' | 'agenda';
 const viewMode = ref<ViewMode>('agenda');
@@ -35,6 +40,8 @@ const error = ref('');
 const entries = ref<CalendarEntryResponse[]>([]);
 const inspected = ref<CalendarEntryResponse | null>(null);
 const copiedIcal = ref(false);
+const searchingEvent = ref(false);
+const searchFeedback = ref('');
 
 function toIsoDate(d: Date): string {
   const y = d.getFullYear();
@@ -171,6 +178,30 @@ async function copyIcalUrl(): Promise<void> {
     // Fallback ignored in non-secure contexts
   }
 }
+
+async function handleSearchInspected(): Promise<void> {
+  if (!inspected.value || !canManage.value || searchingEvent.value) return;
+  searchingEvent.value = true;
+  searchFeedback.value = '';
+  try {
+    const ev = inspected.value;
+    const res = await automaticSearch({
+      version_target_id: String(ev.version_target_id),
+      season: ev.season_number ?? undefined,
+      episode: ev.episode_number ?? undefined,
+    });
+    const accepted = res.releases.filter((r) => r.accepted).length;
+    searchFeedback.value = `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable release(s).`;
+  } catch (err) {
+    searchFeedback.value = err instanceof ApiClientError ? err.message : 'Search failed.';
+  } finally {
+    searchingEvent.value = false;
+  }
+}
+
+watch(inspected, () => {
+  searchFeedback.value = '';
+});
 
 watch([range, includeUnmonitored], () => void loadCalendar());
 onMounted(() => void loadCalendar());
@@ -393,13 +424,31 @@ onMounted(() => void loadCalendar());
           </div>
         </div>
 
-        <RouterLink
-          :to="`/media/${inspected.media_item_id}?target=${inspected.version_target_id}`"
-          class="btn btn-primary w-full justify-center"
-        >
-          <span>Open in Library</span>
-          <ArrowUpRight class="h-3.5 w-3.5" />
-        </RouterLink>
+        <p v-if="searchFeedback" class="font-mono text-xs text-muted border border-border bg-bg rounded-ui px-3 py-2">
+          {{ searchFeedback }}
+        </p>
+
+        <div class="space-y-2">
+          <button
+            v-if="canManage && !inspected.has_file"
+            type="button"
+            class="btn w-full justify-center"
+            :disabled="searchingEvent"
+            @click="handleSearchInspected"
+          >
+            <Loader2 v-if="searchingEvent" class="h-3.5 w-3.5 animate-spin" />
+            <Zap v-else class="h-3.5 w-3.5" />
+            <span>Search Now</span>
+          </button>
+
+          <RouterLink
+            :to="`/media/${inspected.media_item_id}?target=${inspected.version_target_id}`"
+            class="btn btn-primary w-full justify-center"
+          >
+            <span>Open in Library</span>
+            <ArrowUpRight class="h-3.5 w-3.5" />
+          </RouterLink>
+        </div>
       </div>
     </SlideOverInspector>
   </div>
