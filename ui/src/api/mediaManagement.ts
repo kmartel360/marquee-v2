@@ -10,6 +10,9 @@ export type MultiEpisodeStyle = Schema<'MultiEpisodeStyle'>;
 export type ImportModeDto = Schema<'ImportModeDto'>;
 export type HygienePolicy = Schema<'HygienePolicy'>;
 export type NamingPreviewSet = Schema<'NamingPreviewSet'>;
+export type TokenDoc = Schema<'TokenDoc'>;
+export type NamingPresetsResponse = Schema<'NamingPresetsResponse'>;
+export type NamingReferenceResponse = Schema<'NamingReferenceResponse'>;
 export type OrganizePreviewItemResponse = Schema<'OrganizePreviewItemResponse'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 export type ImportFileBody = Schema<'ImportFileBody'>;
@@ -34,6 +37,11 @@ export function getHygienePolicy(): Promise<HygienePolicy> {
 
 export function putHygienePolicy(body: HygienePolicy): Promise<HygienePolicy> {
   return api.put('/api/v1/media-management/hygiene', { body });
+}
+
+/** Returns all available naming template tokens and recommended presets (TRaSH, Plex, Jellyfin). */
+export function getNamingReference(): Promise<NamingReferenceResponse> {
+  return api.get('/api/v1/media-management/naming/reference');
 }
 
 /** Renders sample file/folder names for an unsaved naming config. */

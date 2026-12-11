@@ -695,7 +695,7 @@ onMounted(() => {
           v-model="newTagName"
           type="text"
           class="field text-base sm:text-sm flex-1"
-          placeholder="New tag name (e.g. 4k, anime-bd)"
+          placeholder="New tag name (e.g. 4k, kid tv shows, anime-bd)"
         />
         <button type="submit" class="btn btn-primary" :disabled="savingTag">
           <Plus class="h-3.5 w-3.5" />

@@ -77,6 +77,20 @@ pub struct ExtractedFileMetadata {
     pub media_info_json: Option<String>,
 }
 
+/// Returns `true` when `MARQUEE_READ_ONLY` is set in the process environment,
+/// hard-locking Read-Only Safe Mode on across all services.
+pub fn is_read_only_env_locked() -> bool {
+    std::env::var("MARQUEE_READ_ONLY")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 pub async fn load_media_management_config(
     config_store: &ConfigStore,
 ) -> Result<MediaManagementConfig, CoreError> {
@@ -88,6 +102,9 @@ pub async fn load_media_management_config(
         None => MediaManagementConfig::default(),
     };
     cfg.normalize();
+    if is_read_only_env_locked() {
+        cfg.read_only_mode = true;
+    }
     Ok(cfg)
 }
 
@@ -95,7 +112,24 @@ pub async fn save_media_management_config(
     config_store: &ConfigStore,
     mut cfg: MediaManagementConfig,
 ) -> Result<MediaManagementConfig, CoreError> {
+    if cfg.set_permissions {
+        if parse_safe_unix_mode(&cfg.chmod_folder).is_none() {
+            return Err(CoreError::validation(
+                "Folder permissions (chmod) must be a valid 3- or 4-digit octal mode (e.g. 755 or 0755)",
+                Some("chmod_folder"),
+            ));
+        }
+        if parse_safe_unix_mode(&cfg.chmod_file).is_none() {
+            return Err(CoreError::validation(
+                "File permissions (chmod) must be a valid 3- or 4-digit octal mode (e.g. 644 or 0644)",
+                Some("chmod_file"),
+            ));
+        }
+    }
     cfg.normalize();
+    if is_read_only_env_locked() {
+        cfg.read_only_mode = true;
+    }
     if let Some(ref bin) = cfg.recycle_bin_path {
         validate_recycle_bin_path(Path::new(bin))?;
     }
@@ -585,7 +619,7 @@ fn parse_safe_unix_mode(raw: &str) -> Option<u32> {
     }
 }
 
-fn create_dir_all_with_perms(dir: &Path, dir_mode: Option<&str>) -> Result<(), CoreError> {
+pub(crate) fn create_dir_all_with_perms(dir: &Path, dir_mode: Option<&str>) -> Result<(), CoreError> {
     let mut to_create = Vec::new();
     let mut cur = dir.to_path_buf();
     while !cur.exists() {

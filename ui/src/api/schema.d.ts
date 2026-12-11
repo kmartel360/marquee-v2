@@ -1284,6 +1284,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media-management/naming/reference": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["naming_reference"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media-management/organize/apply/{target_id}": {
         parameters: {
             query?: never;
@@ -4051,6 +4067,11 @@ export interface components {
         };
         /** @enum {string} */
         MultiEpisodeStyle: "extend" | "duplicate" | "repeat" | "scene" | "range" | "prefixed_range";
+        NamingPresetsResponse: {
+            jellyfin: components["schemas"]["MediaManagementConfig"];
+            plex: components["schemas"]["MediaManagementConfig"];
+            trash: components["schemas"]["MediaManagementConfig"];
+        };
         NamingPreviewSet: {
             anime_episode: string;
             daily_episode: string;
@@ -4061,6 +4082,12 @@ export interface components {
             series_folder: string;
             specials_folder: string;
             standard_episode: string;
+        };
+        NamingReferenceResponse: {
+            ffprobe_available: boolean;
+            presets: components["schemas"]["NamingPresetsResponse"];
+            read_only_env_locked: boolean;
+            tokens: components["schemas"]["TokenDoc"][];
         };
         /** @example 1 */
         NotificationChannelId: string;
@@ -5183,6 +5210,12 @@ export interface components {
             latency_ms: number;
             ok: boolean;
             token_type: string;
+        };
+        TokenDoc: {
+            category: string;
+            description: string;
+            example: string;
+            token: string;
         };
         /** @example 1 */
         TrackedDownloadId: string;
@@ -8569,6 +8602,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NamingPreviewSet"];
+                };
+            };
+        };
+    };
+    naming_reference: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available naming template tokens, recommended presets, and media handling runtime flags */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NamingReferenceResponse"];
                 };
             };
         };

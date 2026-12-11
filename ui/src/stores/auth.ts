@@ -77,8 +77,12 @@ export const useAuthStore = defineStore('auth', () => {
   async function refreshReadOnlyMode(): Promise<void> {
     if (!hasPermission('system.settings')) return;
     try {
-      const cfg = await apiFetch<{ read_only_mode?: boolean }>('/api/v1/media-management/config');
-      readOnlyMode.value = Boolean(cfg.read_only_mode);
+      const [cfg, refInfo] = await Promise.all([
+        apiFetch<{ read_only_mode?: boolean }>('/api/v1/media-management/config'),
+        apiFetch<{ read_only_env_locked?: boolean }>('/api/v1/media-management/naming/reference').catch(() => null),
+      ]);
+      readOnlyEnvLocked.value = Boolean(refInfo?.read_only_env_locked);
+      readOnlyMode.value = Boolean(refInfo?.read_only_env_locked || cfg.read_only_mode);
     } catch {
       // keep previous value
     }

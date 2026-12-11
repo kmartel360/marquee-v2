@@ -4,8 +4,8 @@
     "title": "Marquee v2 API",
     "description": "Self-contained media management API (v2.0)",
     "license": {
-      "name": "MIT",
-      "identifier": "MIT"
+      "name": "AGPL-3.0-or-later",
+      "identifier": "AGPL-3.0-or-later"
     },
     "version": "2.0.0-alpha.1"
   },
@@ -5233,6 +5233,37 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NamingPreviewSet"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media-management/naming/reference": {
+      "get": {
+        "tags": [
+          "MediaManagement"
+        ],
+        "operationId": "naming_reference",
+        "responses": {
+          "200": {
+            "description": "Available naming template tokens, recommended presets, and media handling runtime flags",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamingReferenceResponse"
                 }
               }
             }
@@ -15841,6 +15872,25 @@
           "prefixed_range"
         ]
       },
+      "NamingPresetsResponse": {
+        "type": "object",
+        "required": [
+          "trash",
+          "plex",
+          "jellyfin"
+        ],
+        "properties": {
+          "jellyfin": {
+            "$ref": "#/components/schemas/MediaManagementConfig"
+          },
+          "plex": {
+            "$ref": "#/components/schemas/MediaManagementConfig"
+          },
+          "trash": {
+            "$ref": "#/components/schemas/MediaManagementConfig"
+          }
+        }
+      },
       "NamingPreviewSet": {
         "type": "object",
         "required": [
@@ -15881,6 +15931,32 @@
           },
           "standard_episode": {
             "type": "string"
+          }
+        }
+      },
+      "NamingReferenceResponse": {
+        "type": "object",
+        "required": [
+          "tokens",
+          "presets",
+          "ffprobe_available",
+          "read_only_env_locked"
+        ],
+        "properties": {
+          "ffprobe_available": {
+            "type": "boolean"
+          },
+          "presets": {
+            "$ref": "#/components/schemas/NamingPresetsResponse"
+          },
+          "read_only_env_locked": {
+            "type": "boolean"
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenDoc"
+            }
           }
         }
       },
@@ -20133,6 +20209,29 @@
           }
         }
       },
+      "TokenDoc": {
+        "type": "object",
+        "required": [
+          "token",
+          "category",
+          "description",
+          "example"
+        ],
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "example": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        }
+      },
       "TrackedDownloadId": {
         "type": "string",
         "example": "1"
@@ -21838,7 +21937,7 @@
       "CookieAuth": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "marquee_session"
+        "name": "marquee_v2_session"
       }
     }
   },

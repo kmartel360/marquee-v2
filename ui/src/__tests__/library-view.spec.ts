@@ -81,11 +81,33 @@ const sampleBrowse = {
 };
 
 describe('LibraryView', () => {
+  function mockMatchMedia(width: number): void {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => {
+        const match = query.match(/min-width:\s*(\d+)px/);
+        const minWidth = match ? Number(match[1]) : 0;
+        return {
+          matches: width >= minWidth,
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        };
+      }),
+    });
+  }
+
   beforeEach(() => {
     setActivePinia(createPinia());
     localStorage.clear();
     browseMock.mockReset();
     browseMock.mockResolvedValue(sampleBrowse);
+    mockMatchMedia(1280);
   });
 
   it('renders Obi Shelf, switches to Ledger, and triggers quick status filter', async () => {
@@ -135,5 +157,61 @@ describe('LibraryView', () => {
       monitored: true,
       has_file: false,
     });
+  });
+
+  it('navigates directly to full details on desktop when clicking a media title', async () => {
+    mockMatchMedia(1280);
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/library/:libraryId', component: LibraryView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/library/1');
+    await router.isReady();
+
+    const wrapper = mount(LibraryView, {
+      props: { libraryId: '1', virtualLibraryId: null },
+      global: { plugins: [i18n, router] },
+    });
+
+    await flushPromises();
+    await wrapper.find('article[role="button"]').trigger('click');
+    await flushPromises();
+
+    expect(router.currentRoute.value.path).toBe('/media/10');
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    wrapper.unmount();
+  });
+
+  it('opens the bottom quick-inspector card on mobile when clicking a media title', async () => {
+    mockMatchMedia(390);
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/library/:libraryId', component: LibraryView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/library/1');
+    await router.isReady();
+
+    const wrapper = mount(LibraryView, {
+      props: { libraryId: '1', virtualLibraryId: null },
+      global: { plugins: [i18n, router] },
+    });
+
+    await flushPromises();
+    await wrapper.find('article[role="button"]').trigger('click');
+    await flushPromises();
+
+    expect(router.currentRoute.value.path).toBe('/library/1');
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Open Full Details');
+    wrapper.unmount();
   });
 });

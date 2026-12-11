@@ -118,6 +118,7 @@ async fn openapi_spec_covers_all_v1_route_groups() {
         "/api/v1/downloads/blocklist",
         "/api/v1/media-management/config",
         "/api/v1/media-management/hygiene",
+        "/api/v1/media-management/naming/reference",
         "/api/v1/media-management/naming/preview",
         "/api/v1/media-management/exclusions",
         "/api/v1/media-servers",
@@ -454,6 +455,22 @@ async fn api_v1_rbac_csrf_secret_redaction_and_core_workflows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _, ref_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-management/naming/reference",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ref_json["tokens"].as_array().is_some_and(|arr| arr.len() >= 25));
+    assert!(ref_json["presets"]["trash"]["movie_file_format"].as_str().is_some());
+    assert!(ref_json["presets"]["plex"]["movie_file_format"].as_str().is_some());
+    assert!(ref_json["presets"]["jellyfin"]["movie_folder_format"].as_str().is_some());
+    assert!(ref_json["ffprobe_available"].is_boolean());
+    assert!(ref_json["read_only_env_locked"].is_boolean());
 
     let (status, _, _, preview_json) = send(
         &app,

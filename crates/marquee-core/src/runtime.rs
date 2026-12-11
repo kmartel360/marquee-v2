@@ -161,7 +161,12 @@ impl AppRuntime {
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone());
         let catalog = CatalogService::new(db.clone(), events.clone());
-        let targets = TargetService::new(db.clone(), quality.clone(), events.clone());
+        let targets = TargetService::new(
+            db.clone(),
+            quality.clone(),
+            config_store.clone(),
+            events.clone(),
+        );
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let http_resilience = HttpResilience::new();

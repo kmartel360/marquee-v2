@@ -19,7 +19,9 @@ use marquee_core::{
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::hygiene::HygienePolicy;
-use marquee_domain::naming::{MediaManagementConfig, NamingPreviewSet, generate_previews};
+use marquee_domain::naming::{
+    MediaManagementConfig, NamingPreviewSet, TokenDoc, generate_previews, token_reference,
+};
 use marquee_domain::{
     ActivityHistoryId, DownloadProtocol, EpisodeId, ImportExclusionId, MediaFileId, MediaType,
     QueueClass, TrackedDownloadId, VersionTargetId,
@@ -210,12 +212,12 @@ async fn update_config(
     Json(cfg): Json<MediaManagementConfig>,
 ) -> Result<Json<MediaManagementConfig>, ApiError> {
     principal.require_permission("system.settings")?;
-    state
+    let saved = state
         .runtime
         .importer
-        .update_media_management_config(cfg.clone())
+        .update_media_management_config(cfg)
         .await?;
-    Ok(Json(cfg))
+    Ok(Json(saved))
 }
 
 #[utoipa::path(
@@ -254,6 +256,45 @@ async fn update_hygiene(
         .update_hygiene_policy(pol.clone())
         .await?;
     Ok(Json(pol))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NamingPresetsResponse {
+    pub trash: MediaManagementConfig,
+    pub plex: MediaManagementConfig,
+    pub jellyfin: MediaManagementConfig,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NamingReferenceResponse {
+    pub tokens: Vec<TokenDoc>,
+    pub presets: NamingPresetsResponse,
+    pub ffprobe_available: bool,
+    pub read_only_env_locked: bool,
+}
+
+#[utoipa::path(
+    get,
+    path = "/media-management/naming/reference",
+    tag = "MediaManagement",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Available naming template tokens, recommended presets, and media handling runtime flags", body = NamingReferenceResponse))
+)]
+async fn naming_reference(
+    AuthUser(principal): AuthUser,
+) -> Result<Json<NamingReferenceResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let ffprobe_available = marquee_integrations::mediainfo::ffprobe_available().await;
+    Ok(Json(NamingReferenceResponse {
+        tokens: token_reference(),
+        presets: NamingPresetsResponse {
+            trash: MediaManagementConfig::preset_trash(),
+            plex: MediaManagementConfig::preset_plex(),
+            jellyfin: MediaManagementConfig::preset_jellyfin(),
+        },
+        ffprobe_available,
+        read_only_env_locked: marquee_core::is_read_only_env_locked(),
+    }))
 }
 
 #[utoipa::path(
@@ -468,6 +509,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_config, update_config))
         .routes(routes!(get_hygiene, update_hygiene))
+        .routes(routes!(naming_reference))
         .routes(routes!(naming_preview))
         .routes(routes!(organize_preview))
         .routes(routes!(organize_apply))

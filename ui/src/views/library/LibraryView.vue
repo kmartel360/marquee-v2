@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
+import { RouterLink, useRouter } from 'vue-router';
 import { onKeyStroke, useDebounceFn, useMediaQuery, useStorage } from '@vueuse/core';
 import {
   ArrowDown,
@@ -47,10 +48,11 @@ const props = withDefaults(
   { libraryId: null, virtualLibraryId: null },
 );
 
+const router = useRouter();
 const auth = useAuthStore();
 const shell = useShellStore();
+const isDesktopViewport = useMediaQuery('(min-width: 768px)');
 const isLgViewport = useMediaQuery('(min-width: 1024px)');
-const isXlViewport = useMediaQuery('(min-width: 1280px)');
 
 type ViewMode = 'shelf' | 'overview' | 'ledger' | 'compact' | 'split';
 type QuickStatus = 'all' | 'available' | 'upgrades' | 'missing' | 'unmonitored';
@@ -119,13 +121,24 @@ function setViewMode(mode: ViewMode): void {
   }
 }
 
+function openCard(card: BrowseTargetCardResponse): void {
+  if (isDesktopViewport.value) {
+    void router.push(`/media/${card.media_item_id}`);
+    return;
+  }
+  inspectedCard.value = card;
+}
+
+watch(isDesktopViewport, (desktop) => {
+  if (desktop && viewMode.value !== 'split') {
+    inspectedCard.value = null;
+  }
+});
+
 const showOverlayInspector = computed(() => {
   if (!inspectedCard.value) return false;
-  if (viewMode.value === 'ledger' || viewMode.value === 'overview' || viewMode.value === 'compact') {
-    return true;
-  }
   if (viewMode.value === 'split') return !isLgViewport.value;
-  return !isXlViewport.value;
+  return !isDesktopViewport.value;
 });
 
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
@@ -845,7 +858,7 @@ onMounted(async () => {
             :selectable="selectMode"
             :checked="selectedIds.has(String(card.version_target_id))"
             :selected="String(inspectedCard?.version_target_id) === String(card.version_target_id)"
-            @select="inspectedCard = card"
+            @select="openCard(card)"
             @toggle-check="toggleSelectCard(String(card.version_target_id))"
           />
         </div>
@@ -857,17 +870,6 @@ onMounted(async () => {
         :active-letter="startsWith"
         @pick="startsWith = $event"
       />
-
-      <div v-if="inspectedCard" class="hidden xl:block w-[380px] shrink-0 sticky top-16">
-        <LibraryQuickInspector
-          :open="true"
-          :card="inspectedCard"
-          mode="docked"
-          :profile-names="profileNames"
-          @close="inspectedCard = null"
-          @updated="fetchBrowse(false)"
-        />
-      </div>
     </div>
 
     <!-- VIEW MODE 2: OVERVIEW CARDS (v1 parity) -->
@@ -881,7 +883,7 @@ onMounted(async () => {
             ? 'border-accent bg-accent-soft'
             : ''
         "
-        @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : (inspectedCard = card)"
+        @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : openCard(card)"
       >
         <div class="relative aspect-[2/3] w-20 sm:w-24 shrink-0 overflow-hidden bg-obi border border-border rounded-ui">
           <img
@@ -965,7 +967,7 @@ onMounted(async () => {
         :key="String(card.version_target_id)"
         class="flex min-h-11 sm:min-h-0 items-center justify-between gap-2.5 px-3 py-2 sm:py-1.5 text-xs cursor-pointer transition-colors hover:bg-obi"
         :class="selectedIds.has(String(card.version_target_id)) ? 'bg-accent-soft' : ''"
-        @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : (inspectedCard = card)"
+        @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : openCard(card)"
       >
         <div class="flex min-w-0 flex-1 items-center gap-2">
           <input
@@ -1096,9 +1098,10 @@ onMounted(async () => {
             <tr
               v-for="card in items"
               :key="String(card.version_target_id)"
-              class="hover:bg-obi/50"
+              class="hover:bg-obi/50 cursor-pointer"
+              @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : openCard(card)"
             >
-              <td v-if="selectMode" class="px-3 py-2">
+              <td v-if="selectMode" class="px-3 py-2" @click.stop>
                 <input
                   type="checkbox"
                   :checked="selectedIds.has(String(card.version_target_id))"
@@ -1144,14 +1147,13 @@ onMounted(async () => {
                   {{ cardStatusLabel(card) }}
                 </span>
               </td>
-              <td class="px-3.5 py-2 text-right">
-                <button
-                  type="button"
-                  class="h-7 border border-border bg-bg px-2.5 text-[11px] font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer"
-                  @click="inspectedCard = card"
+              <td class="px-3.5 py-2 text-right" @click.stop>
+                <RouterLink
+                  :to="`/media/${card.media_item_id}`"
+                  class="inline-flex h-7 items-center border border-border bg-bg px-2.5 text-[11px] font-medium text-fg hover:border-border-strong rounded-ui"
                 >
-                  Inspect
-                </button>
+                  Details
+                </RouterLink>
               </td>
             </tr>
           </tbody>
@@ -1163,7 +1165,8 @@ onMounted(async () => {
         <div
           v-for="card in items"
           :key="String(card.version_target_id)"
-          class="flex items-center justify-between gap-3 p-3"
+          class="flex items-center justify-between gap-3 p-3 cursor-pointer"
+          @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : openCard(card)"
         >
           <div class="min-w-0 flex-1 space-y-0.5">
             <div class="truncate text-xs font-semibold text-fg">{{ card.title }}</div>
@@ -1175,7 +1178,7 @@ onMounted(async () => {
           <button
             type="button"
             class="h-9 shrink-0 border border-border bg-bg px-3 text-xs font-medium text-fg rounded-ui cursor-pointer"
-            @click="inspectedCard = card"
+            @click.stop="openCard(card)"
           >
             Inspect
           </button>

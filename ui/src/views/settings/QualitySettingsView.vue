@@ -344,6 +344,8 @@ onMounted(() => void loadAll());
       :initial-profile-id="focusProfileId"
       @reload="loadAll"
       @open-sync="activeTab = 'sync'"
+      @open-size-limits="activeTab = 'definitions'"
+      @definitions-updated="(defs) => { definitions = defs }"
       @notify="showNotice"
       @error="showError"
     />

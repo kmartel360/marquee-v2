@@ -77,7 +77,7 @@ pub use libraries::{
 pub use media_fs::{
     CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    RecycleBinCleanupSummary, TransferMode, TransferOutcome,
+    RecycleBinCleanupSummary, TransferMode, TransferOutcome, is_read_only_env_locked,
 };
 pub use media_servers::{
     MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,

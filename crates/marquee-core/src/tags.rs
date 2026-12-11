@@ -33,15 +33,26 @@ pub struct TagSummary {
 }
 
 pub fn normalize_tag_name(raw: &str) -> Result<String, CoreError> {
-    let clean = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(CoreError::validation(
+            "Tag name must be 1..64 characters using only a-z, 0-9, spaces, '-', '_', or '.'",
+            Some("name"),
+        ));
+    }
+    let clean: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     if clean.is_empty()
         || clean.len() > 64
-        || !clean
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+        || !clean.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ' ' | '-' | '_' | '.')
+        })
     {
         return Err(CoreError::validation(
-            "Tag name must be 1..64 characters using only a-z, 0-9, '-', '_', or '.'",
+            "Tag name must be 1..64 characters using only a-z, 0-9, spaces, '-', '_', or '.'",
             Some("name"),
         ));
     }
@@ -293,4 +304,35 @@ async fn single_tag_usage(
         total_usages,
         created_at: tag_row.created_at.with_timezone(&Utc),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_tag_name;
+
+    #[test]
+    fn normalize_tag_name_allows_spaces_and_normalizes() {
+        assert_eq!(normalize_tag_name("Kid TV Shows").unwrap(), "kid tv shows");
+        assert_eq!(
+            normalize_tag_name("  Kid   TV   Shows  ").unwrap(),
+            "kid tv shows"
+        );
+        assert_eq!(normalize_tag_name("Anime-4K").unwrap(), "anime-4k");
+        assert_eq!(normalize_tag_name("v2.0_hd").unwrap(), "v2.0_hd");
+        assert_eq!(
+            normalize_tag_name(&"a".repeat(64)).unwrap(),
+            "a".repeat(64)
+        );
+    }
+
+    #[test]
+    fn normalize_tag_name_rejects_invalid_inputs() {
+        assert!(normalize_tag_name("").is_err());
+        assert!(normalize_tag_name("   ").is_err());
+        assert!(normalize_tag_name(&"a".repeat(65)).is_err());
+        assert!(normalize_tag_name("kid,tv").is_err());
+        assert!(normalize_tag_name("kid/tv").is_err());
+        assert!(normalize_tag_name("kid\ntv").is_err());
+        assert!(normalize_tag_name("kid\ttv").is_err());
+    }
 }

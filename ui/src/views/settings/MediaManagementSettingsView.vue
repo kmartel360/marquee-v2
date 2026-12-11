@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   FolderOpen,
   FolderSync,
+  HardDrive,
   Loader2,
   Plus,
   Save,
   ShieldAlert,
+  Sparkles,
   Trash2,
 } from 'lucide-vue-next';
 import FolderBrowser from '@/components/common/FolderBrowser.vue';
@@ -26,6 +30,7 @@ import {
   cleanupRecycleBin,
   getHygienePolicy,
   getMediaManagementConfig,
+  getNamingReference,
   listImportExclusions,
   previewNaming,
   previewOrganize,
@@ -35,8 +40,10 @@ import {
   type HygienePolicy,
   type ImportExclusionResponse,
   type MediaManagementConfig,
+  type NamingPresetsResponse,
   type NamingPreviewSet,
   type OrganizePreviewItemResponse,
+  type TokenDoc,
 } from '@/api/mediaManagement';
 import {
   getAutomationSettings,
@@ -46,18 +53,57 @@ import {
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
-const NAMING_TOKENS = [
+const COMMON_TOKENS = [
   '{Movie Title}',
   '{Release Year}',
+  '{tmdb-{TmdbId}}',
+  '{edition-{Edition}}',
   '{Series Title}',
-  '{season:00}',
-  '{episode:00}',
+  '{Season:00}',
+  '{Episode:00}',
   '{Episode Title}',
-  '{Quality Title}',
+  '{Quality Full}',
   '{MediaInfo VideoCodec}',
   '{MediaInfo AudioCodec}',
   '{Release Group}',
 ];
+
+type TemplateFieldKey =
+  | 'movie_folder_format'
+  | 'movie_file_format'
+  | 'series_folder_format'
+  | 'season_folder_format'
+  | 'specials_folder_format'
+  | 'standard_episode_format'
+  | 'daily_episode_format'
+  | 'anime_episode_format';
+
+const TEMPLATE_FIELD_LABELS: Record<TemplateFieldKey, string> = {
+  movie_folder_format: 'Movie Folder Format',
+  movie_file_format: 'Movie File Format',
+  series_folder_format: 'Series Folder Format',
+  season_folder_format: 'Season Folder Format',
+  specials_folder_format: 'Specials Folder Format',
+  standard_episode_format: 'Standard Episode Format',
+  daily_episode_format: 'Daily Episode Format',
+  anime_episode_format: 'Anime Episode Format',
+};
+
+const PRESET_LABELS: Record<'trash' | 'plex' | 'jellyfin', string> = {
+  trash: 'TRaSH Recommended',
+  plex: 'Plex Standard',
+  jellyfin: 'Jellyfin / Emby',
+};
+
+const TOKEN_CATEGORIES = [
+  { id: 'all', label: 'All' },
+  { id: 'movie', label: 'Movie' },
+  { id: 'tv', label: 'TV & Anime' },
+  { id: 'media', label: 'Media' },
+  { id: 'common', label: 'Common' },
+] as const;
+
+type TokenCategoryFilter = (typeof TOKEN_CATEGORIES)[number]['id'];
 
 const auth = useAuthStore();
 const activeTab = ref<'naming' | 'importing' | 'hygiene' | 'organize' | 'exclusions'>('naming');
@@ -67,13 +113,64 @@ const error = ref('');
 const feedback = ref('');
 
 const config = ref<MediaManagementConfig | null>(null);
+const savedConfigSnapshot = ref('');
 const automationBase = ref<AutomationSettingsDto | null>(null);
 const warnOnCopyFallback = ref(true);
 const hygiene = ref<HygienePolicy | null>(null);
 const blockedExtText = ref('');
 const extraExtText = ref('');
 const preview = ref<NamingPreviewSet | null>(null);
+const tokens = ref<TokenDoc[]>([]);
+const presets = ref<NamingPresetsResponse | null>(null);
+const ffprobeAvailable = ref(false);
+const readOnlyEnvLocked = ref(false);
+const showAllTokens = ref(false);
+const tokenCategory = ref<TokenCategoryFilter>('all');
+const activeTemplateField = ref<TemplateFieldKey>('movie_file_format');
 const exclusions = ref<ImportExclusionResponse[]>([]);
+
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
+
+const filteredTokens = computed(() => {
+  if (tokenCategory.value === 'all') return tokens.value;
+  return tokens.value.filter((t) => t.category === tokenCategory.value);
+});
+
+const hasRecycleBin = computed(() => Boolean(config.value?.recycle_bin_path?.trim()));
+
+const isReadOnlyEffective = computed(() =>
+  Boolean(readOnlyEnvLocked.value || config.value?.read_only_mode),
+);
+
+const isNamingDirty = computed(() => {
+  if (!config.value || !savedConfigSnapshot.value) return false;
+  return JSON.stringify(config.value) !== savedConfigSnapshot.value;
+});
+
+const isImportingDirty = computed(() => {
+  if (!config.value || !savedConfigSnapshot.value) return false;
+  const savedExtra = config.value.extra_file_extensions.join(', ');
+  const warnChanged =
+    automationBase.value !== null &&
+    warnOnCopyFallback.value !== automationBase.value.warn_on_copy_fallback;
+  return (
+    JSON.stringify(config.value) !== savedConfigSnapshot.value ||
+    extraExtText.value !== savedExtra ||
+    warnChanged
+  );
+});
+
+const movieMultiVersionHint = computed(() => {
+  const fmt = config.value?.movie_file_format?.toLowerCase() ?? '';
+  if (!fmt.trim()) return null;
+  const hasQuality = fmt.includes('{quality') || fmt.includes('{mediainfo');
+  const hasEdition = fmt.includes('{edition');
+  if (hasQuality && hasEdition) return null;
+  const missing: string[] = [];
+  if (!hasQuality) missing.push('{Quality Full}');
+  if (!hasEdition) missing.push('{edition-{Edition}}');
+  return `Tip: Including ${missing.join(' and ')} helps prevent filename collisions when storing multiple versions or editions of the same movie.`;
+});
 
 // Recycle Bin folder browser
 const showRecycleBrowser = ref(false);
@@ -178,23 +275,32 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [cfg, hyg, exc, libs, auto] = await Promise.all([
+    const [cfg, hyg, exc, libs, auto, namingRef] = await Promise.all([
       getMediaManagementConfig(),
       getHygienePolicy(),
       listImportExclusions({ page: 1, page_size: 100 }),
       listLibraries(),
       getAutomationSettings().catch(() => null),
+      getNamingReference().catch(() => null),
     ]);
     config.value = cfg;
+    savedConfigSnapshot.value = JSON.stringify(cfg);
     extraExtText.value = cfg.extra_file_extensions.join(', ');
     if (auto) {
       automationBase.value = auto;
       warnOnCopyFallback.value = auto.warn_on_copy_fallback;
     }
+    if (namingRef) {
+      tokens.value = namingRef.tokens;
+      presets.value = namingRef.presets;
+      ffprobeAvailable.value = namingRef.ffprobe_available;
+      readOnlyEnvLocked.value = namingRef.read_only_env_locked;
+    }
     hygiene.value = hyg;
     blockedExtText.value = hyg.blocked_extensions.join(', ');
     exclusions.value = exc.items;
     libraries.value = libs;
+    preview.value = await previewNaming(cfg).catch(() => null);
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load media management settings.';
   } finally {
@@ -350,10 +456,13 @@ async function saveConfig(): Promise<void> {
       ...config.value,
       extra_file_extensions: extraExtText.value
         .split(',')
-        .map((s) => s.trim())
+        .map((s) => s.trim().replace(/^\./, '').toLowerCase())
         .filter(Boolean),
+      recycle_bin_path: config.value.recycle_bin_path?.trim() || null,
     };
     config.value = await putMediaManagementConfig(body);
+    extraExtText.value = config.value.extra_file_extensions.join(', ');
+    savedConfigSnapshot.value = JSON.stringify(config.value);
     if (automationBase.value && warnOnCopyFallback.value !== automationBase.value.warn_on_copy_fallback) {
       automationBase.value = await putAutomationSettings({
         ...automationBase.value,
@@ -451,14 +560,55 @@ async function handleRemoveExclusion(id: string): Promise<void> {
   }
 }
 
-async function copyToken(token: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(token);
-    feedback.value = `Copied token ${token}`;
-  } catch {
-    // Ignore clipboard errors
-  }
+function applyPreset(name: 'trash' | 'plex' | 'jellyfin'): void {
+  if (!presets.value || !config.value) return;
+  const p = presets.value[name];
+  config.value = {
+    ...config.value,
+    colon_replacement: p.colon_replacement,
+    multi_episode_style: p.multi_episode_style,
+    movie_folder_format: p.movie_folder_format,
+    movie_file_format: p.movie_file_format,
+    series_folder_format: p.series_folder_format,
+    season_folder_format: p.season_folder_format,
+    specials_folder_format: p.specials_folder_format,
+    standard_episode_format: p.standard_episode_format,
+    daily_episode_format: p.daily_episode_format,
+    anime_episode_format: p.anime_episode_format,
+  };
+  feedback.value = `Applied ${PRESET_LABELS[name]} preset. Save settings to persist.`;
 }
+
+function insertToken(token: string): void {
+  if (!config.value) return;
+  const key = activeTemplateField.value;
+  const current = config.value[key] ?? '';
+  const sep =
+    current.length > 0 && !current.endsWith(' ') && !current.endsWith('[') && !current.endsWith('-')
+      ? ' '
+      : '';
+  config.value[key] = `${current}${sep}${token}`;
+  feedback.value = `Inserted ${token} into ${TEMPLATE_FIELD_LABELS[key]}.`;
+}
+
+watch(
+  config,
+  (val) => {
+    if (!val || loading.value) return;
+    if (previewTimer) clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => {
+      if (!config.value) return;
+      void previewNaming(config.value)
+        .then((res) => {
+          preview.value = res;
+        })
+        .catch(() => {
+          // Ignore transient preview errors while typing
+        });
+    }, 220);
+  },
+  { deep: true },
+);
 
 watch([activeTab, selectedLibraryId], ([tab]) => {
   if (tab === 'organize') {
@@ -467,6 +617,10 @@ watch([activeTab, selectedLibraryId], ([tab]) => {
 });
 
 onMounted(() => void loadAll());
+
+onBeforeUnmount(() => {
+  if (previewTimer) clearTimeout(previewTimer);
+});
 </script>
 
 <template>
@@ -495,28 +649,55 @@ onMounted(() => void loadAll());
       class="border border-border bg-card rounded-ui overflow-hidden"
       @submit.prevent="saveConfig"
     >
-      <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
-        <span class="micro-label">NAMING TEMPLATES</span>
-        <button type="button" class="btn btn-sm" @click="runNamingPreview">
-          <Eye class="h-3.5 w-3.5" />
-          <span>Preview Output</span>
-        </button>
+      <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
+        <div class="flex items-center gap-2">
+          <span class="micro-label">NAMING TEMPLATES</span>
+          <span
+            v-if="isNamingDirty"
+            class="px-2 py-0.5 text-[10px] font-mono border border-warn/40 bg-warn-soft text-warn rounded-chip"
+          >
+            Unsaved changes
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <template v-if="presets">
+            <button type="button" class="btn btn-sm" @click="applyPreset('trash')">
+              <Sparkles class="h-3.5 w-3.5" />
+              <span>TRaSH Recommended</span>
+            </button>
+            <button type="button" class="btn btn-sm" @click="applyPreset('plex')">
+              <span>Plex Standard</span>
+            </button>
+            <button type="button" class="btn btn-sm" @click="applyPreset('jellyfin')">
+              <span>Jellyfin / Emby</span>
+            </button>
+          </template>
+          <button type="button" class="btn btn-sm" @click="runNamingPreview">
+            <Eye class="h-3.5 w-3.5" />
+            <span>Preview Output</span>
+          </button>
+        </div>
       </header>
 
-      <div class="p-4 space-y-4">
-        <div class="flex flex-wrap gap-4">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.rename_movies" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Rename Movies</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.rename_episodes" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Rename Episodes</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.replace_illegal_characters" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Replace Illegal Characters</span>
-          </label>
+      <div class="p-4 space-y-5">
+        <div class="space-y-2">
+          <div class="flex flex-wrap gap-4">
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="config.rename_movies" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Rename Movies</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="config.rename_episodes" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Rename Episodes</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="config.replace_illegal_characters" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Replace Illegal Characters</span>
+            </label>
+          </div>
+          <p class="text-xs text-muted">
+            Folder formats are always used when organizing or importing new items.
+          </p>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -524,10 +705,10 @@ onMounted(() => void loadAll());
             <span class="micro-label">Colon Replacement</span>
             <select v-model="config.colon_replacement" class="field text-base sm:text-sm">
               <option value="smart">Smart</option>
-              <option value="delete">Delete</option>
-              <option value="dash">Dash (-)</option>
-              <option value="space_dash">Space Dash ( -)</option>
               <option value="space_dash_space">Space Dash Space ( - )</option>
+              <option value="space_dash">Space Dash ( -)</option>
+              <option value="dash">Dash (-)</option>
+              <option value="delete">Delete</option>
             </select>
           </label>
           <label class="block space-y-1">
@@ -536,62 +717,209 @@ onMounted(() => void loadAll());
               <option value="prefixed_range">Prefixed Range (S01E01-E03)</option>
               <option value="range">Range (S01E01-03)</option>
               <option value="extend">Extend (S01E01-02-03)</option>
-              <option value="duplicate">Duplicate (S01E01.S01E02)</option>
+              <option value="scene">Scene (S01E01-E02-E03)</option>
               <option value="repeat">Repeat (S01E01E02)</option>
-              <option value="scene">Scene</option>
+              <option value="duplicate">Duplicate (S01E01.S01E02)</option>
             </select>
           </label>
         </div>
 
-        <div class="space-y-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Movie File Format</span>
-            <input v-model="config.movie_file_format" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
+        <!-- Movies -->
+        <div class="space-y-3 border-t border-border pt-4">
+          <h3 class="micro-label">MOVIES</h3>
           <label class="block space-y-1">
             <span class="micro-label">Movie Folder Format</span>
-            <input v-model="config.movie_folder_format" type="text" class="field font-mono text-base sm:text-sm" />
+            <input
+              v-model="config.movie_folder_format"
+              type="text"
+              class="field font-mono text-base sm:text-sm"
+              @focus="activeTemplateField = 'movie_folder_format'"
+            />
           </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Standard Episode Format</span>
-            <input v-model="config.standard_episode_format" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Anime Episode Format</span>
-            <input v-model="config.anime_episode_format" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="space-y-1.5">
             <label class="block space-y-1">
-              <span class="micro-label">Series Folder Format</span>
-              <input v-model="config.series_folder_format" type="text" class="field font-mono text-base sm:text-sm" />
+              <span class="micro-label">Movie File Format</span>
+              <input
+                v-model="config.movie_file_format"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                @focus="activeTemplateField = 'movie_file_format'"
+              />
             </label>
-            <label class="block space-y-1">
-              <span class="micro-label">Season Folder Format</span>
-              <input v-model="config.season_folder_format" type="text" class="field font-mono text-base sm:text-sm" />
-            </label>
+            <p
+              v-if="movieMultiVersionHint"
+              class="border border-warn/40 bg-warn-soft text-warn rounded-ui px-3 py-2 text-xs"
+            >
+              {{ movieMultiVersionHint }}
+            </p>
           </div>
         </div>
 
-        <div class="space-y-1.5">
-          <span class="micro-label">COMMON TOKENS (CLICK TO COPY)</span>
+        <!-- TV & Anime -->
+        <div class="space-y-3 border-t border-border pt-4">
+          <h3 class="micro-label">TV &amp; ANIME</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <label class="block space-y-1">
+              <span class="micro-label">Series Folder Format</span>
+              <input
+                v-model="config.series_folder_format"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                @focus="activeTemplateField = 'series_folder_format'"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Season Folder Format</span>
+              <input
+                v-model="config.season_folder_format"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                @focus="activeTemplateField = 'season_folder_format'"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Specials Folder Format</span>
+              <input
+                v-model="config.specials_folder_format"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                @focus="activeTemplateField = 'specials_folder_format'"
+              />
+            </label>
+          </div>
+          <label class="block space-y-1">
+            <span class="micro-label">Standard Episode Format</span>
+            <input
+              v-model="config.standard_episode_format"
+              type="text"
+              class="field font-mono text-base sm:text-sm"
+              @focus="activeTemplateField = 'standard_episode_format'"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Daily Episode Format</span>
+            <input
+              v-model="config.daily_episode_format"
+              type="text"
+              class="field font-mono text-base sm:text-sm"
+              @focus="activeTemplateField = 'daily_episode_format'"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Anime Episode Format</span>
+            <input
+              v-model="config.anime_episode_format"
+              type="text"
+              class="field font-mono text-base sm:text-sm"
+              @focus="activeTemplateField = 'anime_episode_format'"
+            />
+          </label>
+        </div>
+
+        <!-- Live Preview -->
+        <div v-if="preview" class="border border-border bg-bg rounded-ui p-3.5 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="micro-label text-[10px]">LIVE PREVIEW</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              @click="showAllTokens = !showAllTokens"
+            >
+              <ChevronUp v-if="showAllTokens" class="h-3.5 w-3.5" />
+              <ChevronDown v-else class="h-3.5 w-3.5" />
+              <span>{{ showAllTokens ? 'Hide All Tokens' : `Show All Tokens (${tokens.length})` }}</span>
+            </button>
+          </div>
+          <div class="grid gap-1.5 font-mono text-xs">
+            <div class="min-w-0 break-all">
+              <span class="text-muted">Movie:</span> {{ preview.movie_folder }}/{{ preview.movie_file }}
+            </div>
+            <div class="min-w-0 break-all">
+              <span class="text-muted">TV Standard:</span> {{ preview.series_folder }}/{{ preview.season_folder }}/{{ preview.standard_episode }}
+            </div>
+            <div class="min-w-0 break-all">
+              <span class="text-muted">TV Multi-Ep:</span> {{ preview.multi_episode }}
+            </div>
+            <div class="min-w-0 break-all">
+              <span class="text-muted">TV Daily:</span> {{ preview.daily_episode }}
+            </div>
+            <div class="min-w-0 break-all">
+              <span class="text-muted">Anime:</span> {{ preview.anime_episode }}
+            </div>
+          </div>
+        </div>
+
+        <!-- Common Tokens Strip + Full Token Reference Drawer -->
+        <div class="space-y-2.5 border-t border-border pt-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="micro-label">
+              COMMON TOKENS — CLICK TO INSERT INTO {{ TEMPLATE_FIELD_LABELS[activeTemplateField].toUpperCase() }}
+            </span>
+            <button
+              v-if="!preview"
+              type="button"
+              class="btn btn-sm"
+              @click="showAllTokens = !showAllTokens"
+            >
+              <ChevronUp v-if="showAllTokens" class="h-3.5 w-3.5" />
+              <ChevronDown v-else class="h-3.5 w-3.5" />
+              <span>{{ showAllTokens ? 'Hide All Tokens' : `Show All Tokens (${tokens.length})` }}</span>
+            </button>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
-              v-for="tok in NAMING_TOKENS"
+              v-for="tok in COMMON_TOKENS"
               :key="tok"
               type="button"
               class="px-2 py-0.5 font-mono text-[11px] border border-border bg-bg hover:border-accent text-muted hover:text-fg rounded-chip cursor-pointer"
-              @click="copyToken(tok)"
+              @click="insertToken(tok)"
             >
               {{ tok }}
             </button>
           </div>
-        </div>
 
-        <div v-if="preview" class="border border-border bg-bg rounded-ui p-3 space-y-1.5 font-mono text-xs">
-          <div class="micro-label text-[10px]">LIVE PREVIEW</div>
-          <div class="break-all"><span class="text-muted">Movie:</span> {{ preview.movie_folder }}/{{ preview.movie_file }}</div>
-          <div class="break-all"><span class="text-muted">Series:</span> {{ preview.series_folder }}/{{ preview.season_folder }}/{{ preview.standard_episode }}</div>
-          <div class="break-all"><span class="text-muted">Anime:</span> {{ preview.anime_episode }}</div>
+          <!-- Full Token Reference Drawer -->
+          <div v-if="showAllTokens" class="space-y-3 border border-border bg-bg rounded-ui p-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-xs text-muted">
+                Click any token to insert into
+                <span class="font-mono text-fg">{{ TEMPLATE_FIELD_LABELS[activeTemplateField] }}</span>
+                ({{ filteredTokens.length }} shown):
+              </p>
+              <div class="flex flex-wrap gap-1" role="tablist" aria-label="Filter naming tokens by category">
+                <button
+                  v-for="cat in TOKEN_CATEGORIES"
+                  :key="cat.id"
+                  type="button"
+                  role="tab"
+                  :aria-selected="tokenCategory === cat.id"
+                  class="px-2 py-0.5 text-[11px] font-mono rounded-chip border cursor-pointer transition-colors"
+                  :class="
+                    tokenCategory === cat.id
+                      ? 'border-accent bg-accent/15 text-fg'
+                      : 'border-border bg-card text-muted hover:text-fg hover:border-accent/50'
+                  "
+                  @click="tokenCategory = cat.id"
+                >
+                  {{ cat.label }}
+                </button>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 text-xs">
+              <button
+                v-for="tok in filteredTokens"
+                :key="tok.token"
+                type="button"
+                class="min-w-0 break-words rounded-ui border border-border bg-card px-2.5 py-2 text-left transition-colors hover:border-accent cursor-pointer"
+                @click="insertToken(tok.token)"
+              >
+                <div class="font-mono text-[11px] font-medium text-fg break-all">{{ tok.token }}</div>
+                <div class="text-[11px] text-muted mt-0.5">
+                  {{ tok.description }} <span class="font-mono text-[10px] opacity-80">({{ tok.example }})</span>
+                </div>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -610,97 +938,270 @@ onMounted(() => void loadAll());
       class="border border-border bg-card rounded-ui overflow-hidden"
       @submit.prevent="saveConfig"
     >
-      <header class="border-b border-border bg-obi px-4 py-2.5">
-        <span class="micro-label">IMPORTING, RECYCLE BIN &amp; SAFE MODE</span>
+      <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
+        <div class="flex items-center gap-2">
+          <HardDrive class="h-3.5 w-3.5 text-muted" />
+          <span class="micro-label">FILE HANDLING, HARDLINKS &amp; IMPORT SAFETY</span>
+          <span
+            v-if="isImportingDirty"
+            class="px-2 py-0.5 text-[10px] font-mono border border-warn/40 bg-warn-soft text-warn rounded-chip"
+          >
+            Unsaved changes
+          </span>
+        </div>
       </header>
 
-      <div class="p-4 space-y-4">
-        <div class="border border-warn/40 bg-warn-soft p-3.5 rounded-ui flex items-start gap-3">
-          <ShieldAlert class="h-4 w-4 text-warn shrink-0 mt-0.5" />
-          <label class="flex-1 space-y-1 cursor-pointer">
-            <div class="flex items-center gap-2 text-xs font-semibold text-warn">
-              <input v-model="config.read_only_mode" type="checkbox" class="accent-[var(--warn)]" />
-              <span>Enable Read-Only Safe Mode</span>
-            </div>
-            <p class="text-xs text-muted">
-              Blocks all disk writes, moves, renames, imports, and file deletions across Marquee while keeping inspection and search active.
-            </p>
-          </label>
-        </div>
+      <div class="p-4 space-y-5">
+        <p class="text-xs text-muted">
+          Control how completed downloads are hardlinked or moved into your library, sidecar subtitle handling, MediaInfo verification, Unix permissions, and Recycle Bin safety.
+        </p>
 
+        <!-- Toggle Cards Grid -->
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div class="space-y-1">
-            <span class="micro-label">Recycle Bin Path (optional)</span>
-            <div class="flex gap-2">
-              <input
-                v-model="config.recycle_bin_path"
-                type="text"
-                class="field font-mono text-base sm:text-sm flex-1 min-w-0"
-                placeholder="/media/.recycle"
-              />
-              <button
-                type="button"
-                class="btn btn-sm shrink-0"
-                @click="showRecycleBrowser = !showRecycleBrowser"
-              >
-                <FolderOpen class="h-3.5 w-3.5" />
-                <span>Browse</span>
-              </button>
+          <label class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 cursor-pointer transition-colors hover:border-accent/50">
+            <input v-model="config.use_hardlinks" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Use Hardlinks instead of Copy</div>
+              <p class="text-xs text-muted">
+                Zero duplicate disk space while seeding torrents on the same filesystem; automatically falls back to atomic copy across mounts.
+              </p>
             </div>
-            <FolderBrowser
-              v-if="showRecycleBrowser"
-              :initial-path="config.recycle_bin_path || '/'"
-              @select="(p) => { if (config) config.recycle_bin_path = p; showRecycleBrowser = false; }"
-              @cancel="showRecycleBrowser = false"
+          </label>
+
+          <label class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 cursor-pointer transition-colors hover:border-accent/50">
+            <input v-model="config.use_ffprobe" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2 text-xs font-semibold text-fg">
+                <span>Inspect Files with ffprobe</span>
+                <span
+                  class="px-1.5 py-0.5 font-mono text-[10px] rounded-chip border"
+                  :class="
+                    ffprobeAvailable
+                      ? 'border-ok/40 bg-ok-soft text-ok'
+                      : 'border-border bg-chip text-muted'
+                  "
+                >
+                  {{ ffprobeAvailable ? 'Installed' : 'Not Detected' }}
+                </span>
+              </div>
+              <p class="text-xs text-muted">
+                Verify actual resolution, HEVC/AV1 codec, Dolby Vision/HDR10, and audio channels from the file itself.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 cursor-pointer transition-colors hover:border-accent/50">
+            <input v-model="config.import_extra_files" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Import Sidecar / Extra Files</div>
+              <p class="text-xs text-muted">
+                Automatically import and rename matching subtitles (.srt, .ass) and metadata files alongside the video.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 cursor-pointer transition-colors hover:border-accent/50">
+            <input v-model="config.delete_empty_folders" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Delete Empty Folders</div>
+              <p class="text-xs text-muted">
+                Clean up empty old movie/season directories after organizing or deleting files.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 cursor-pointer transition-colors hover:border-accent/50">
+            <input v-model="config.create_empty_folders" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Create Empty Media Folders</div>
+              <p class="text-xs text-muted">
+                Pre-create the target movie/series folder on disk when adding a new title to a library.
+              </p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 cursor-pointer transition-colors hover:border-accent/50">
+            <input v-model="config.unmonitor_deleted_media" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Unmonitor Deleted Media</div>
+              <p class="text-xs text-muted">
+                Automatically unmonitor movies or episodes when their files are removed from disk and pruned on scan.
+              </p>
+            </div>
+          </label>
+
+          <label
+            v-if="automationBase"
+            class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3.5 sm:col-span-2 cursor-pointer transition-colors hover:border-accent/50"
+          >
+            <input v-model="warnOnCopyFallback" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="text-xs font-semibold text-fg">Warn When Hardlink Falls Back to Copy</div>
+              <p class="text-xs text-muted">
+                Surface a health warning when a completed download cannot be hardlinked across filesystems and must be copied instead.
+              </p>
+            </div>
+          </label>
+
+          <!-- Read-Only Safe Mode Callout -->
+          <label
+            class="flex items-start gap-2.5 border rounded-ui p-3.5 sm:col-span-2 transition-colors"
+            :class="[
+              isReadOnlyEffective
+                ? 'border-warn/50 border-l-2 border-l-[var(--warn)] bg-warn-soft'
+                : 'border-border bg-bg hover:border-warn/50',
+              readOnlyEnvLocked ? 'cursor-not-allowed' : 'cursor-pointer',
+            ]"
+          >
+            <input
+              :checked="isReadOnlyEffective"
+              type="checkbox"
+              :disabled="readOnlyEnvLocked"
+              class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--warn)]"
+              @change="config.read_only_mode = ($event.target as HTMLInputElement).checked"
             />
-          </div>
-          <label class="block space-y-1">
-            <span class="micro-label">Recycle Bin Retention (days)</span>
-            <input v-model.number="config.recycle_bin_cleanup_days" type="number" min="0" class="field font-mono text-base sm:text-sm" />
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2 text-xs font-semibold" :class="isReadOnlyEffective ? 'text-warn' : 'text-fg'">
+                <ShieldAlert class="h-4 w-4 shrink-0 text-warn" />
+                <span>Read-Only Safe Mode</span>
+                <span
+                  v-if="readOnlyEnvLocked"
+                  class="px-1.5 py-0.5 font-mono text-[10px] rounded-chip border border-warn/50 bg-warn-soft text-warn"
+                >
+                  Locked via MARQUEE_READ_ONLY
+                </span>
+              </div>
+              <p class="text-xs text-muted">
+                Blocks all disk writes, imports, renames, recycle bin purges, and file deletions across Marquee while still allowing read-only library scanning and UI browsing. Ideal when testing against a large library.
+              </p>
+            </div>
           </label>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <!-- Sidecar Extensions & Minimum Free Space -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-border pt-4">
+          <label class="block space-y-1">
+            <span class="micro-label">Sidecar Extensions (comma-separated)</span>
+            <input
+              v-model="extraExtText"
+              type="text"
+              :disabled="!config.import_extra_files"
+              placeholder="srt, ass, ssa, sub, idx, vtt, nfo"
+              class="field font-mono text-base sm:text-sm disabled:opacity-50"
+            />
+          </label>
           <label class="block space-y-1">
             <span class="micro-label">Minimum Free Space (MB)</span>
-            <input v-model.number="config.minimum_free_space_mb" type="number" min="0" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Extra File Extensions (comma-separated)</span>
-            <input v-model="extraExtText" type="text" class="field font-mono text-base sm:text-sm" />
+            <input
+              v-model.number="config.minimum_free_space_mb"
+              type="number"
+              min="0"
+              placeholder="100"
+              class="field font-mono text-base sm:text-sm"
+            />
+            <span class="block text-[11px] text-muted">
+              Prevent imports when the destination drive has less free space than this threshold (0 disables).
+            </span>
           </label>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.use_hardlinks" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Use Hardlinks instead of Copy when possible</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="warnOnCopyFallback" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Warn when hardlink falls back to copy</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.use_ffprobe" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Analyze media files with ffprobe</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.import_extra_files" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Import sidecar/extra files (subtitles, NFO)</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.unmonitor_deleted_media" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Unmonitor items deleted from disk</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="config.delete_empty_folders" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Delete empty folders during cleanup</span>
-          </label>
+        <!-- Recycle Bin -->
+        <div class="space-y-3 border-t border-border pt-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div class="space-y-1.5 lg:col-span-2">
+              <span class="micro-label">Recycle Bin Path (optional)</span>
+              <div class="flex gap-2">
+                <input
+                  v-model="config.recycle_bin_path"
+                  type="text"
+                  class="field font-mono text-base sm:text-sm flex-1 min-w-0"
+                  placeholder="/media/.recycle"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm shrink-0"
+                  @click="showRecycleBrowser = !showRecycleBrowser"
+                >
+                  <FolderOpen class="h-3.5 w-3.5" />
+                  <span>Browse</span>
+                </button>
+              </div>
+              <div
+                v-if="!hasRecycleBin"
+                role="status"
+                class="flex items-start gap-2 border border-warn/40 border-l-2 border-l-[var(--warn)] bg-warn-soft text-warn rounded-ui px-3 py-2 text-xs"
+              >
+                <ShieldAlert class="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                <span>
+                  <strong class="font-semibold">Recycle Bin is not configured.</strong>
+                  Quality upgrades and disk deletions will permanently delete files with no recovery. Set a dedicated folder outside your library roots to enable safe recycling.
+                </span>
+              </div>
+            </div>
+
+            <label class="block space-y-1.5">
+              <span class="micro-label">Recycle Bin Cleanup (Days)</span>
+              <input
+                v-model.number="config.recycle_bin_cleanup_days"
+                type="number"
+                min="0"
+                :disabled="!hasRecycleBin"
+                placeholder="7"
+                class="field font-mono text-base sm:text-sm disabled:opacity-50"
+              />
+              <span class="block text-[11px] text-muted">
+                0 keeps recycled files indefinitely.
+              </span>
+            </label>
+          </div>
+
+          <FolderBrowser
+            v-if="showRecycleBrowser"
+            :initial-path="config.recycle_bin_path || '/'"
+            @select="(p) => { if (config) config.recycle_bin_path = p; showRecycleBrowser = false; }"
+            @cancel="showRecycleBrowser = false"
+          />
+        </div>
+
+        <!-- Unix Permissions (chmod) -->
+        <div class="space-y-3 border-t border-border pt-4">
+          <h3 class="micro-label">UNIX PERMISSIONS (CHMOD)</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 items-end">
+            <label class="flex min-h-10 sm:min-h-9 items-center gap-2 text-xs font-medium text-fg cursor-pointer">
+              <input v-model="config.set_permissions" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
+              <span>Set Unix Permissions (chmod)</span>
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Folder chmod</span>
+              <input
+                v-model="config.chmod_folder"
+                type="text"
+                :disabled="!config.set_permissions"
+                placeholder="755"
+                class="field font-mono text-base sm:text-sm disabled:opacity-50"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">File chmod</span>
+              <input
+                v-model="config.chmod_file"
+                type="text"
+                :disabled="!config.set_permissions"
+                placeholder="644"
+                class="field font-mono text-base sm:text-sm disabled:opacity-50"
+              />
+            </label>
+          </div>
         </div>
       </div>
 
       <footer class="border-t border-border bg-obi px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <button type="button" class="btn btn-sm" @click="handleCleanupRecycleBin">
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="!hasRecycleBin || isReadOnlyEffective"
+          @click="handleCleanupRecycleBin"
+        >
           <Trash2 class="h-3.5 w-3.5" />
           <span>Run Recycle Bin Cleanup</span>
         </button>

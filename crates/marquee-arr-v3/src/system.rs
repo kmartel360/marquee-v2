@@ -224,10 +224,7 @@ pub async fn create_tag(
     Json(body): Json<ArrTagBody>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("library.manage")?;
-    let label = body.label.trim().to_string();
-    if label.is_empty() {
-        return Err(ArrError::bad_request("Tag label must not be empty"));
-    }
+    let label = marquee_core::tags::normalize_tag_name(&body.label)?;
     // Radarr/Sonarr treat POST /tag idempotently if label already exists.
     let existing = runtime.tags.list().await?;
     if let Some(found) = existing

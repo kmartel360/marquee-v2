@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -27,8 +28,10 @@ use marquee_db::rollups::{
 use marquee_db::{DbPools, PageRequest, Paginated};
 
 use crate::catalog::evaluate_monitor_preset;
+use crate::config_store::ConfigStore;
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
+use crate::media_fs::{create_dir_all_with_perms, load_media_management_config};
 use crate::quality::QualityService;
 
 const MAX_BATCH_INPUT: usize = 500;
@@ -203,14 +206,21 @@ pub struct AddImportExclusionInput {
 pub struct TargetService {
     db: DbPools,
     quality: QualityService,
+    config_store: ConfigStore,
     events: EventBus,
 }
 
 impl TargetService {
-    pub fn new(db: DbPools, quality: QualityService, events: EventBus) -> Self {
+    pub fn new(
+        db: DbPools,
+        quality: QualityService,
+        config_store: ConfigStore,
+        events: EventBus,
+    ) -> Self {
         Self {
             db,
             quality,
+            config_store,
             events,
         }
     }
@@ -435,6 +445,36 @@ impl TargetService {
                 })
             })
             .await?;
+
+        if input.source_kind != SourceKind::Scan
+            && let Ok(mm_cfg) = load_media_management_config(&self.config_store).await
+            && mm_cfg.create_empty_folders
+            && !mm_cfg.read_only_mode
+        {
+            let dir_path = PathBuf::from(&folder_path);
+            let dir_mode = mm_cfg.set_permissions.then(|| mm_cfg.chmod_folder.clone());
+            let create_res = tokio::task::spawn_blocking(move || {
+                create_dir_all_with_perms(&dir_path, dir_mode.as_deref())
+            })
+            .await;
+            match create_res {
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        folder = %folder_path,
+                        error = %err,
+                        "Failed to pre-create empty media folder"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        folder = %folder_path,
+                        error = %err,
+                        "Task panicked while pre-creating empty media folder"
+                    );
+                }
+                Ok(Ok(())) => {}
+            }
+        }
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: input.media_item_id,

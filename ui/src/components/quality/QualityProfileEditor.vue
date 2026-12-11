@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FlaskConical,
+  HardDrive,
   Loader2,
   Plus,
   RefreshCw,
@@ -19,6 +20,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import {
+  applyQualitySizePreset,
   createCustomFormat,
   createQualityProfile,
   deleteQualityProfile,
@@ -61,9 +63,103 @@ const props = defineProps<{
 const emit = defineEmits<{
   reload: [];
   openSync: [];
+  openSizeLimits: [];
+  definitionsUpdated: [definitions: QualityDefinitionResponse[]];
   notify: [message: string];
   error: [message: string];
 }>();
+
+const SIZE_STRATEGY_PRESETS = [
+  {
+    key: 'trash' as const,
+    name: 'TRaSH Guides',
+    badge: 'Recommended',
+    tagline: 'Community-tested floors & ceilings that block micro-encodes without clipping high-bitrate discs.',
+    signature: { remuxMin: 187.4, remuxMax: null as number | null, bluray1080Min: 50.8, bluray1080Max: 255.0 },
+  },
+  {
+    key: 'balanced' as const,
+    name: 'Balanced',
+    badge: 'Everyday',
+    tagline: 'Moderate caps for mixed 1080p/4K libraries with predictable disk usage.',
+    signature: { remuxMin: 180.0, remuxMax: 520.0 as number | null, bluray1080Min: 35.0, bluray1080Max: 150.0 },
+  },
+  {
+    key: 'compact' as const,
+    name: 'Compact',
+    badge: 'Space Saver',
+    tagline: 'Tighter ceilings tuned for x265 / smaller NAS pools.',
+    signature: { remuxMin: 150.0, remuxMax: 400.0 as number | null, bluray1080Min: 15.0, bluray1080Max: 85.0 },
+  },
+  {
+    key: 'relaxed' as const,
+    name: 'Relaxed',
+    badge: 'Permissive',
+    tagline: 'Safety floors only — unlimited maximums so Remux & IMAX releases never get rejected.',
+    signature: { remuxMin: 60.0, remuxMax: null as number | null, bluray1080Min: 5.0, bluray1080Max: null as number | null },
+  },
+];
+
+const applyingSizePreset = ref<string | null>(null);
+
+function approxEq(a: number | null | undefined, b: number | null | undefined): boolean {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  return Math.abs(a - b) < 0.2;
+}
+
+const activeSizeStrategy = computed<'trash' | 'balanced' | 'compact' | 'relaxed' | 'custom'>(() => {
+  const remux = props.definitions.find((d) => d.quality_name.toLowerCase() === 'remux-2160p');
+  const bd1080 = props.definitions.find((d) => d.quality_name.toLowerCase() === 'bluray-1080p');
+  if (!remux || !bd1080) return 'custom';
+  for (const preset of SIZE_STRATEGY_PRESETS) {
+    if (
+      approxEq(remux.min_mb_per_min, preset.signature.remuxMin) &&
+      approxEq(remux.max_mb_per_min, preset.signature.remuxMax) &&
+      approxEq(bd1080.min_mb_per_min, preset.signature.bluray1080Min) &&
+      approxEq(bd1080.max_mb_per_min, preset.signature.bluray1080Max)
+    ) {
+      return preset.key;
+    }
+  }
+  return 'custom';
+});
+
+async function handleApplySizeStrategy(presetKey: 'trash' | 'balanced' | 'compact' | 'relaxed'): Promise<void> {
+  if (applyingSizePreset.value) return;
+  applyingSizePreset.value = presetKey;
+  try {
+    const updated = await applyQualitySizePreset(presetKey);
+    emit('definitionsUpdated', updated);
+    const label = SIZE_STRATEGY_PRESETS.find((p) => p.key === presetKey)?.name ?? presetKey;
+    emit('notify', `Applied "${label}" global size strategy.`);
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to apply size strategy.');
+  } finally {
+    applyingSizePreset.value = null;
+  }
+}
+
+const lifecycleRuntimeBasis = computed(() => {
+  const mt = draft.value?.media_type ?? 'movie';
+  if (mt === 'anime') return { mins: 24, label: '24m anime episode' };
+  if (mt === 'series') return { mins: 45, label: '45m episode' };
+  return { mins: 120, label: '2h movie' };
+});
+
+function stageSizeRange(stage: LifecycleStage): string | null {
+  const def = props.definitions.find(
+    (d) => d.quality_name.toLowerCase() === stage.canonical.toLowerCase(),
+  );
+  if (!def) return null;
+  const { mins } = lifecycleRuntimeBasis.value;
+  const minStr = formatSizeFromMbMin(def.min_mb_per_min, mins);
+  if (def.max_mb_per_min === null || def.max_mb_per_min === undefined) {
+    return `${minStr}+`;
+  }
+  const maxStr = formatSizeFromMbMin(def.max_mb_per_min, mins);
+  return `${minStr} – ${maxStr}`;
+}
 
 const CANONICAL_ORDER = [
   'Remux-2160p',
@@ -1164,11 +1260,75 @@ onMounted(() => {
         <div class="min-w-0 lg:col-span-7 space-y-4">
           <!-- ==================== SIMPLE LIFECYCLE MODE ==================== -->
           <template v-if="mode === 'simple'">
-            <!-- Step 1: Lifecycle Timeline -->
+            <!-- Step 1: Global Size Strategy -->
             <div class="plate">
               <div class="plate-header flex-wrap gap-2">
                 <div class="flex items-center gap-2">
                   <span class="chip">STEP 1</span>
+                  <HardDrive class="h-3.5 w-3.5 text-muted" />
+                  <span class="micro-label">GLOBAL SIZE STRATEGY</span>
+                  <span v-if="activeSizeStrategy === 'custom'" class="chip text-warn">CUSTOM</span>
+                </div>
+                <button
+                  type="button"
+                  class="text-[11px] font-mono text-muted hover:text-fg underline-offset-2 hover:underline cursor-pointer"
+                  @click="emit('openSizeLimits')"
+                >
+                  Fine-tune in Size Limits →
+                </button>
+              </div>
+              <div class="plate-body space-y-3">
+                <p class="text-xs text-muted">
+                  Choose your default file size floors and ceilings across all quality tiers. Approximate file sizes update immediately in Step 2 below.
+                </p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    v-for="preset in SIZE_STRATEGY_PRESETS"
+                    :key="preset.key"
+                    type="button"
+                    :disabled="applyingSizePreset !== null"
+                    class="rounded-ui border p-2.5 text-left transition-colors cursor-pointer disabled:opacity-60"
+                    :class="
+                      activeSizeStrategy === preset.key
+                        ? 'border-accent border-l-2 border-l-[var(--accent)] bg-accent/10'
+                        : 'border-border bg-bg hover:border-accent/50'
+                    "
+                    @click="handleApplySizeStrategy(preset.key)"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-semibold text-fg flex items-center gap-1.5">
+                        <Loader2
+                          v-if="applyingSizePreset === preset.key"
+                          class="h-3 w-3 animate-spin text-accent"
+                        />
+                        <Check
+                          v-else-if="activeSizeStrategy === preset.key"
+                          class="h-3 w-3 text-accent"
+                        />
+                        <span>{{ preset.name }}</span>
+                      </span>
+                      <span
+                        class="font-mono text-[10px] px-1.5 py-0.5 rounded-chip border"
+                        :class="
+                          activeSizeStrategy === preset.key
+                            ? 'border-accent/50 bg-accent/15 text-fg'
+                            : 'border-border bg-chip text-muted'
+                        "
+                      >
+                        {{ preset.badge }}
+                      </span>
+                    </div>
+                    <p class="mt-1 text-[11px] text-muted leading-snug">{{ preset.tagline }}</p>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 2: Lifecycle Timeline -->
+            <div class="plate">
+              <div class="plate-header flex-wrap gap-2">
+                <div class="flex items-center gap-2">
+                  <span class="chip">STEP 2</span>
                   <span class="micro-label">
                     {{ isTvProfile ? 'TV / ANIME QUALITY LIFECYCLE' : 'MOVIE QUALITY LIFECYCLE' }}
                   </span>
@@ -1207,9 +1367,12 @@ onMounted(() => {
                   </div>
                 </div>
 
-                <p class="text-xs text-muted">
-                  Click any quality below to allow or skip it individually, then choose your upgrade cutoff.
-                </p>
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                  <span>Click any quality below to allow or skip it individually, then choose your upgrade cutoff.</span>
+                  <span class="font-mono text-[10px] tabular-nums">
+                    Est. size per {{ lifecycleRuntimeBasis.label }}
+                  </span>
+                </div>
 
                 <!-- Individual Quality Stage Toggles -->
                 <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
@@ -1252,6 +1415,12 @@ onMounted(() => {
                       </span>
                     </div>
                     <div class="mt-0.5 text-[10px] text-muted truncate">{{ stage.hint }}</div>
+                    <div
+                      v-if="stageSizeRange(stage)"
+                      class="mt-1 font-mono text-[10px] tabular-nums text-fg/80 truncate"
+                    >
+                      ≈ {{ stageSizeRange(stage) }}
+                    </div>
                   </button>
                 </div>
 
@@ -1272,11 +1441,11 @@ onMounted(() => {
               </div>
             </div>
 
-            <!-- Step 2: Video Format, Language & Compatibility -->
+            <!-- Step 3: Video Format, Language & Compatibility -->
             <div class="plate">
               <div class="plate-header">
                 <div class="flex items-center gap-2">
-                  <span class="chip">STEP 2</span>
+                  <span class="chip">STEP 3</span>
                   <span class="micro-label">VIDEO FORMAT, AUDIO &amp; COMPATIBILITY</span>
                 </div>
               </div>
@@ -1349,11 +1518,11 @@ onMounted(() => {
               </div>
             </div>
 
-            <!-- Step 3: Release Groups & Auto-Updating Community Blocklist -->
+            <!-- Step 4: Release Groups & Auto-Updating Community Blocklist -->
             <div class="plate">
               <div class="plate-header">
                 <div class="flex items-center gap-2">
-                  <span class="chip">STEP 3</span>
+                  <span class="chip">STEP 4</span>
                   <span class="micro-label">RELEASE GROUPS &amp; COMMUNITY BLOCKLIST</span>
                 </div>
               </div>
