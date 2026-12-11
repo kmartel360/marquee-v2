@@ -22,7 +22,7 @@ use marquee_domain::UserId;
 use crate::error::ApiError;
 use crate::proxy::{ProxyConfig, RequestContext};
 
-pub const SESSION_COOKIE_NAME: &str = "marquee_session";
+pub const SESSION_COOKIE_NAME: &str = "marquee_v2_session";
 pub const CSRF_HEADER_NAME: &str = "x-requested-with";
 pub const CSRF_HEADER_VALUE: &str = "Marquee";
 pub const API_KEY_HEADER_NAME: &str = "x-api-key";
@@ -272,7 +272,7 @@ pub async fn csrf_guard_middleware(
 }
 
 /// Authenticated principal extractor checking `X-Api-Key`, `Authorization: Bearer`,
-/// and finally the `marquee_session` cookie.
+/// and finally the `marquee_v2_session` cookie.
 pub struct AuthUser(pub AuthPrincipal);
 
 impl FromRequestParts<Arc<ServerState>> for AuthUser {

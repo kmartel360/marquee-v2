@@ -7,6 +7,8 @@ import {
   CheckSquare,
   Columns2,
   Grid3x3,
+  LayoutList,
+  List,
   Loader2,
   Plus,
   RefreshCw,
@@ -50,7 +52,7 @@ const shell = useShellStore();
 const isLgViewport = useMediaQuery('(min-width: 1024px)');
 const isXlViewport = useMediaQuery('(min-width: 1280px)');
 
-type ViewMode = 'shelf' | 'split' | 'ledger';
+type ViewMode = 'shelf' | 'overview' | 'ledger' | 'compact' | 'split';
 type QuickStatus = 'all' | 'available' | 'upgrades' | 'missing' | 'unmonitored';
 
 const viewMode = useStorage<ViewMode>('marquee.v2.library.viewMode', 'shelf');
@@ -101,9 +103,27 @@ const scanNotice = ref('');
 
 let activeAbort: AbortController | null = null;
 
+function setViewMode(mode: ViewMode): void {
+  viewMode.value = mode;
+  if (mode === 'split') {
+    if (isLgViewport.value) {
+      if (!inspectedCard.value && items.value.length > 0) {
+        inspectedCard.value = items.value[0] ?? null;
+      }
+    } else {
+      inspectedCard.value = null;
+    }
+  } else {
+    // Never pop open the slide-up overlay modal just from switching views.
+    inspectedCard.value = null;
+  }
+}
+
 const showOverlayInspector = computed(() => {
   if (!inspectedCard.value) return false;
-  if (viewMode.value === 'ledger') return true;
+  if (viewMode.value === 'ledger' || viewMode.value === 'overview' || viewMode.value === 'compact') {
+    return true;
+  }
   if (viewMode.value === 'split') return !isLgViewport.value;
   return !isXlViewport.value;
 });
@@ -165,12 +185,12 @@ const commandMetrics = computed<CommandMetric[]>(() => {
 
 const shelfGridClass = computed(() => {
   if (density.value === 1) {
-    return 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8 gap-2.5';
+    return 'grid-cols-4 gap-1.5 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 sm:gap-2.5';
   }
   if (density.value === 3) {
-    return 'grid-cols-2 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4';
+    return 'grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 sm:gap-4';
   }
-  return 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3';
+  return 'grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 sm:gap-3';
 });
 
 function cardTone(c: BrowseTargetCardResponse): LifecycleTone {
@@ -273,7 +293,7 @@ async function fetchBrowse(append = false): Promise<void> {
       items.value = res.items;
       facets.value = res.facets ?? null;
       scrubber.value = res.scrubber ?? [];
-      if (viewMode.value === 'split' && res.items.length > 0 && !inspectedCard.value) {
+      if (viewMode.value === 'split' && isLgViewport.value && res.items.length > 0 && !inspectedCard.value) {
         inspectedCard.value = res.items[0] ?? null;
       }
     }
@@ -480,37 +500,79 @@ onMounted(async () => {
           </button>
         </div>
 
-        <!-- 3-Way View Mode Switcher -->
+        <!-- Poster Size Slider (visible on mobile & desktop in Poster Grid view) -->
+        <div
+          v-if="viewMode === 'shelf'"
+          class="inline-flex h-10 sm:h-8 items-center gap-2 border border-border bg-card px-2.5 text-xs rounded-ui"
+        >
+          <span class="font-mono text-[10px] uppercase text-muted">Size</span>
+          <input
+            v-model.number="density"
+            type="range"
+            min="1"
+            max="3"
+            step="1"
+            class="w-16 sm:w-20 cursor-pointer accent-accent"
+            aria-label="Poster size"
+          />
+        </div>
+
+        <!-- View Mode Switcher (v1 4-way: Poster, Overview, Table, Compact + Desktop Split) -->
         <div class="inline-flex border border-border bg-card rounded-ui overflow-hidden" role="group" aria-label="View mode">
           <button
             type="button"
-            title="Obi Shelf"
+            title="Poster Grid"
+            aria-label="Poster Grid"
+            :aria-pressed="viewMode === 'shelf'"
             class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center cursor-pointer"
             :class="viewMode === 'shelf' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
-            @click="viewMode = 'shelf'"
+            @click="setViewMode('shelf')"
           >
             <Grid3x3 class="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
-            title="Split Studio"
+            title="Overview Cards"
+            aria-label="Overview Cards"
+            :aria-pressed="viewMode === 'overview'"
             class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border-l border-border cursor-pointer"
-            :class="viewMode === 'split' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
-            @click="
-              viewMode = 'split';
-              if (!inspectedCard && items.length) inspectedCard = items[0] ?? null;
-            "
+            :class="viewMode === 'overview' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
+            @click="setViewMode('overview')"
           >
-            <Columns2 class="h-3.5 w-3.5" />
+            <LayoutList class="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
             title="Ledger Table"
+            aria-label="Ledger Table"
+            :aria-pressed="viewMode === 'ledger'"
             class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border-l border-border cursor-pointer"
             :class="viewMode === 'ledger' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
-            @click="viewMode = 'ledger'"
+            @click="setViewMode('ledger')"
           >
             <Table2 class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Compact List"
+            aria-label="Compact List"
+            :aria-pressed="viewMode === 'compact'"
+            class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border-l border-border cursor-pointer"
+            :class="viewMode === 'compact' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
+            @click="setViewMode('compact')"
+          >
+            <List class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Split Studio"
+            aria-label="Split Studio"
+            :aria-pressed="viewMode === 'split'"
+            class="hidden lg:flex h-8 w-8 items-center justify-center border-l border-border cursor-pointer"
+            :class="viewMode === 'split' ? 'bg-obi text-fg' : 'text-muted hover:text-fg'"
+            @click="setViewMode('split')"
+          >
+            <Columns2 class="h-3.5 w-3.5" />
           </button>
         </div>
 
@@ -619,35 +681,19 @@ onMounted(async () => {
           </div>
 
           <div class="space-y-1">
-            <label class="block micro-label">Density / Scrubber</label>
-            <div class="flex items-center gap-1.5">
-              <button
-                v-for="d in [1, 2, 3] as const"
-                :key="d"
-                type="button"
-                class="h-8 w-8 border font-mono text-xs rounded-ui cursor-pointer"
-                :class="
-                  density === d
-                    ? 'border-accent bg-accent text-accent-fg'
-                    : 'border-border bg-bg text-muted hover:text-fg'
-                "
-                @click="density = d"
-              >
-                {{ d }}
-              </button>
-              <button
-                type="button"
-                class="h-8 border px-2 font-mono text-[10px] uppercase rounded-ui cursor-pointer"
-                :class="
-                  showScrubber
-                    ? 'border-border-strong bg-obi text-fg'
-                    : 'border-border bg-bg text-muted'
-                "
-                @click="showScrubber = !showScrubber"
-              >
-                A–Z
-              </button>
-            </div>
+            <label class="block micro-label">A–Z Scrubber</label>
+            <button
+              type="button"
+              class="h-10 sm:h-8 w-full border px-2.5 font-mono text-xs uppercase rounded-ui cursor-pointer"
+              :class="
+                showScrubber
+                  ? 'border-border-strong bg-obi text-fg'
+                  : 'border-border bg-bg text-muted'
+              "
+              @click="showScrubber = !showScrubber"
+            >
+              {{ showScrubber ? 'Scrubber: On' : 'Scrubber: Off' }}
+            </button>
           </div>
         </div>
 
@@ -824,7 +870,144 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- VIEW MODE 2: SPLIT STUDIO -->
+    <!-- VIEW MODE 2: OVERVIEW CARDS (v1 parity) -->
+    <div v-else-if="viewMode === 'overview'" class="grid grid-cols-1 gap-3 xl:grid-cols-2 2xl:grid-cols-3">
+      <article
+        v-for="card in items"
+        :key="String(card.version_target_id)"
+        class="flex gap-3.5 border border-border bg-card p-3 rounded-ui cursor-pointer transition-colors hover:border-border-strong"
+        :class="
+          selectedIds.has(String(card.version_target_id))
+            ? 'border-accent bg-accent-soft'
+            : ''
+        "
+        @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : (inspectedCard = card)"
+      >
+        <div class="relative aspect-[2/3] w-20 sm:w-24 shrink-0 overflow-hidden bg-obi border border-border rounded-ui">
+          <img
+            v-if="card.poster_url"
+            :src="card.poster_url"
+            :alt="card.title"
+            class="h-full w-full object-cover"
+            loading="lazy"
+            decoding="async"
+          />
+          <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] font-mono text-muted">
+            {{ card.title }}
+          </div>
+          <input
+            v-if="selectMode"
+            type="checkbox"
+            :checked="selectedIds.has(String(card.version_target_id))"
+            class="absolute left-1.5 top-1.5 h-4 w-4 accent-accent cursor-pointer"
+            @click.stop="toggleSelectCard(String(card.version_target_id))"
+          />
+        </div>
+        <div class="flex min-w-0 flex-1 flex-col justify-between gap-2">
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <div class="flex min-w-0 items-baseline gap-1.5">
+                <h3 class="truncate text-sm font-semibold text-fg">{{ card.title }}</h3>
+                <span v-if="card.year" class="shrink-0 font-mono text-xs text-muted">({{ card.year }})</span>
+              </div>
+              <span
+                class="shrink-0 px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-chip"
+                :class="{
+                  'border-ok/40 bg-ok-soft text-ok': cardTone(card) === 'ok',
+                  'border-warn/40 bg-warn-soft text-warn': cardTone(card) === 'warn',
+                  'border-err/40 bg-err-soft text-err': cardTone(card) === 'err',
+                  'border-border bg-chip text-muted': cardTone(card) === 'muted',
+                }"
+              >
+                {{ cardStatusLabel(card) }}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
+              <span class="px-1.5 py-0.5 border border-border bg-bg rounded-chip uppercase">
+                {{ card.media_type }}
+              </span>
+              <span v-if="card.label" class="px-1.5 py-0.5 border border-border bg-bg rounded-chip">
+                {{ card.label }}
+              </span>
+              <span
+                v-if="card.quality_profile_id && profileNames[String(card.quality_profile_id)]"
+                class="px-1.5 py-0.5 border border-border bg-bg rounded-chip truncate max-w-[160px]"
+              >
+                {{ profileNames[String(card.quality_profile_id)] }}
+              </span>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2 font-mono text-[11px]">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-if="card.best_resolution"
+                class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip text-[10px]"
+              >
+                {{ card.best_resolution }}{{ card.best_hdr ? ` ${card.best_hdr}` : '' }}
+              </span>
+              <span v-if="card.monitored_episode_count > 0" class="text-muted tabular-nums">
+                {{ card.available_episode_count }}/{{ card.monitored_episode_count }} eps
+              </span>
+            </div>
+            <span class="text-muted tabular-nums">
+              {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : 'Missing' }}
+            </span>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <!-- VIEW MODE 3: COMPACT LIST (v1 parity) -->
+    <div v-else-if="viewMode === 'compact'" class="border border-border bg-card rounded-ui divide-y divide-border">
+      <div
+        v-for="card in items"
+        :key="String(card.version_target_id)"
+        class="flex min-h-11 sm:min-h-0 items-center justify-between gap-2.5 px-3 py-2 sm:py-1.5 text-xs cursor-pointer transition-colors hover:bg-obi"
+        :class="selectedIds.has(String(card.version_target_id)) ? 'bg-accent-soft' : ''"
+        @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : (inspectedCard = card)"
+      >
+        <div class="flex min-w-0 flex-1 items-center gap-2">
+          <input
+            v-if="selectMode"
+            type="checkbox"
+            :checked="selectedIds.has(String(card.version_target_id))"
+            class="h-4 w-4 shrink-0 accent-accent cursor-pointer"
+            @click.stop="toggleSelectCard(String(card.version_target_id))"
+          />
+          <span
+            class="inline-block h-2 w-2 shrink-0 rounded-full"
+            :class="{
+              'bg-ok': cardTone(card) === 'ok',
+              'bg-warn': cardTone(card) === 'warn',
+              'bg-err': cardTone(card) === 'err',
+              'bg-muted': cardTone(card) === 'muted',
+            }"
+            :title="cardStatusLabel(card)"
+          />
+          <span class="truncate font-medium text-fg">{{ card.title }}</span>
+          <span v-if="card.year" class="shrink-0 font-mono text-[11px] text-muted tabular-nums">
+            {{ card.year }}
+          </span>
+        </div>
+        <div class="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+          <span
+            v-if="card.best_resolution"
+            class="hidden sm:inline px-1.5 py-0.5 border border-border bg-bg text-fg rounded-chip text-[10px]"
+          >
+            {{ card.best_resolution }}{{ card.best_hdr ? ` ${card.best_hdr}` : '' }}
+          </span>
+          <span v-if="card.monitored_episode_count > 0" class="text-muted">
+            {{ card.available_episode_count }}/{{ card.monitored_episode_count }}
+          </span>
+          <span class="w-16 text-right text-muted">
+            {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : '—' }}
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- VIEW MODE 4: SPLIT STUDIO (Desktop) -->
     <div v-else-if="viewMode === 'split'" class="grid gap-4 lg:grid-cols-12 items-start">
       <div class="lg:col-span-7 xl:col-span-7 divide-y divide-border border border-border bg-card rounded-ui">
         <button
