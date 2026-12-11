@@ -349,7 +349,7 @@ function activityIcon(icon: ActivityIconName) {
         </template>
 
         <!-- Virtual Libraries (omitted when empty) -->
-        <template v-if="shell.virtualLibraries.length > 0">
+        <template v-if="shell.virtualLibraries.some((v) => v.enabled)">
           <div
             v-if="isCollapsed"
             class="my-2 mx-3 border-t border-rail-border"
@@ -359,7 +359,7 @@ function activityIcon(icon: ActivityIconName) {
           </div>
 
           <button
-            v-for="vlib in shell.virtualLibraries"
+            v-for="vlib in shell.virtualLibraries.filter((v) => v.enabled)"
             :key="`vlib-${vlib.id}`"
             type="button"
             :aria-label="vlib.name"
