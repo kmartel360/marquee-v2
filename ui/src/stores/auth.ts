@@ -13,7 +13,9 @@ import {
 import { ApiClientError, apiFetch } from '@/lib/api';
 import type { components } from '@/api/schema';
 import { useAppearanceStore } from './appearance';
+import { useJobsStore } from './jobs';
 import { usePreferencesStore } from './preferences';
+import { useShellStore } from './shell';
 
 type AuthProvidersResponse = components['schemas']['AuthProvidersResponse'];
 
@@ -163,6 +165,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout(): Promise<void> {
+    useShellStore().teardownShellTelemetry();
     if (!demoPreview.value) {
       await logoutSession().catch(() => undefined);
     }
@@ -170,6 +173,7 @@ export const useAuthStore = defineStore('auth', () => {
     demoPreview.value = false;
     readOnlyMode.value = false;
     usePreferencesStore().reset();
+    useJobsStore().reset();
   }
 
   /** Called when any API call returns 401 (expired/revoked session). */
@@ -177,6 +181,7 @@ export const useAuthStore = defineStore('auth', () => {
     if (!principal.value || demoPreview.value) return;
     principal.value = null;
     usePreferencesStore().reset();
+    useJobsStore().reset();
   }
 
   function toggleDemoReadOnly(): void {

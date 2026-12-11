@@ -12,7 +12,7 @@ import {
   startPlexLogin,
   type AuthProvidersResponse,
 } from '@/api/auth';
-import { ApiClientError } from '@/lib/api';
+import { ApiClientError, apiUrl } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -140,7 +140,7 @@ async function beginOidcLogin(): Promise<void> {
   errorMsg.value = '';
   oidcStarting.value = true;
   try {
-    const callbackUrl = `${window.location.origin}/auth/oidc/callback`;
+    const callbackUrl = new URL(apiUrl('/auth/oidc/callback'), window.location.origin).toString();
     const res = await startOidcLogin(callbackUrl);
     window.location.href = res.authorize_url;
   } catch (err) {

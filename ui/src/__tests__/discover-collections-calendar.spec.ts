@@ -58,7 +58,29 @@ vi.mock('@/api/media', () => ({
         title: 'Dune Collection',
         monitored: true,
         available_count: 1,
+        owned_count: 1,
+        missing_count: 1,
         part_count: 2,
+        parts: [
+          {
+            tmdb_movie_id: 438631,
+            title: 'Dune',
+            year: 2021,
+            media_item_id: '42',
+            has_file: true,
+            excluded: false,
+            poster_url: null,
+          },
+          {
+            tmdb_movie_id: 693134,
+            title: 'Dune: Part Two',
+            year: 2024,
+            media_item_id: null,
+            has_file: false,
+            excluded: false,
+            poster_url: null,
+          },
+        ],
         minimum_availability: 'released',
         search_on_add: false,
         created_at: '2026-01-01T00:00:00Z',
@@ -77,17 +99,57 @@ vi.mock('@/api/media', () => ({
       title: 'Dune Collection',
       monitored: true,
       available_count: 1,
+      owned_count: 1,
+      missing_count: 1,
       part_count: 2,
+      parts: [
+        {
+          tmdb_movie_id: 438631,
+          title: 'Dune',
+          year: 2021,
+          media_item_id: '42',
+          has_file: true,
+          excluded: false,
+          poster_url: null,
+        },
+        {
+          tmdb_movie_id: 693134,
+          title: 'Dune: Part Two',
+          year: 2024,
+          media_item_id: null,
+          has_file: false,
+          excluded: false,
+          poster_url: null,
+        },
+      ],
       minimum_availability: 'released',
       search_on_add: false,
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
     parts: [
-      { tmdb_movie_id: 438631, title: 'Dune', year: 2021, media_item_id: '42', poster_url: null },
-      { tmdb_movie_id: 693134, title: 'Dune: Part Two', year: 2024, media_item_id: null, poster_url: null },
+      {
+        tmdb_movie_id: 438631,
+        title: 'Dune',
+        year: 2021,
+        media_item_id: '42',
+        has_file: true,
+        excluded: false,
+        poster_url: null,
+      },
+      {
+        tmdb_movie_id: 693134,
+        title: 'Dune: Part Two',
+        year: 2024,
+        media_item_id: null,
+        has_file: false,
+        excluded: false,
+        poster_url: null,
+      },
     ],
   }),
+  syncCollections: vi.fn().mockResolvedValue({ job_id: '99' }),
+  syncCollection: vi.fn(),
   updateCollection: vi.fn(),
   lookupMedia: vi.fn().mockResolvedValue([]),
   upsertMovie: vi.fn(),
@@ -171,7 +233,10 @@ describe('Discover, Collections & Calendar views', () => {
     wrapper.unmount();
   });
 
-  it('renders CollectionsView and expands collection parts rail', async () => {
+  it('renders CollectionsView with always-visible poster strip, progress, and Sync Collections trigger', async () => {
+    const mediaApi = await import('@/api/media');
+    vi.mocked(mediaApi.syncCollections).mockClear();
+
     const router = makeRouter();
     await router.push('/collections');
     await router.isReady();
@@ -181,13 +246,18 @@ describe('Discover, Collections & Calendar views', () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain('Dune Collection');
-    expect(wrapper.text()).toContain('1 / 2');
+    expect(wrapper.text()).toContain('1/2 on disk');
+    expect(wrapper.text()).toContain('50%');
+    expect(wrapper.text()).toContain('On Disk');
+    expect(wrapper.text()).toContain('Dune: Part Two');
 
-    const expandBtn = wrapper.findAll('button').find((b) => b.text().includes('Dune Collection'));
-    await expandBtn!.trigger('click');
+    const syncBtn = wrapper.findAll('button').find((b) => b.text().includes('Sync Collections'));
+    expect(syncBtn).toBeDefined();
+    await syncBtn!.trigger('click');
     await flushPromises();
 
-    expect(wrapper.text()).toContain('Dune: Part Two');
+    expect(mediaApi.syncCollections).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('job #99');
   });
 
   it('renders CalendarView agenda events and switches to Month grid', async () => {

@@ -77,7 +77,7 @@ async fn run_server() -> Result<()> {
         db,
         secret_key.clone(),
         secret_key.source,
-        HttpClientFactory::new_default(),
+        HttpClientFactory::from_config_dir(&config_dir),
         config_dir.clone(),
     ));
 

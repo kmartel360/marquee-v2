@@ -869,6 +869,47 @@
         ]
       }
     },
+    "/api/v1/collections/sync": {
+      "post": {
+        "tags": [
+          "Collections"
+        ],
+        "operationId": "sync_collections",
+        "responses": {
+          "202": {
+            "description": "Collection discovery and sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/collections/{id}": {
       "get": {
         "tags": [
@@ -949,6 +990,58 @@
         "responses": {
           "200": {
             "description": "Collection updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/collections/{id}/sync": {
+      "post": {
+        "tags": [
+          "Collections"
+        ],
+        "operationId": "sync_collection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Collection ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CollectionId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Collection refreshed from TMDB",
             "content": {
               "application/json": {
                 "schema": {
@@ -3003,12 +3096,12 @@
           "required": true
         },
         "responses": {
-          "200": {
-            "description": "Prowlarr sync summary",
+          "202": {
+            "description": "Prowlarr sync job queued",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProwlarrSyncResponse"
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
                 }
               }
             }
@@ -12164,9 +12257,17 @@
         "type": "object",
         "required": [
           "tmdb_movie_id",
-          "title"
+          "title",
+          "has_file",
+          "excluded"
         ],
         "properties": {
+          "excluded": {
+            "type": "boolean"
+          },
+          "has_file": {
+            "type": "boolean"
+          },
           "media_item_id": {
             "oneOf": [
               {
@@ -12216,6 +12317,9 @@
           "search_on_add",
           "part_count",
           "available_count",
+          "owned_count",
+          "missing_count",
+          "parts",
           "created_at",
           "updated_at"
         ],
@@ -12257,6 +12361,10 @@
           "minimum_availability": {
             "$ref": "#/components/schemas/MinimumAvailability"
           },
+          "missing_count": {
+            "type": "integer",
+            "minimum": 0
+          },
           "monitored": {
             "type": "boolean"
           },
@@ -12266,9 +12374,19 @@
               "null"
             ]
           },
+          "owned_count": {
+            "type": "integer",
+            "minimum": 0
+          },
           "part_count": {
             "type": "integer",
             "minimum": 0
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CollectionPartResponse"
+            }
           },
           "poster_url": {
             "type": [
@@ -16556,6 +16674,9 @@
                 "search_on_add",
                 "part_count",
                 "available_count",
+                "owned_count",
+                "missing_count",
+                "parts",
                 "created_at",
                 "updated_at"
               ],
@@ -16597,6 +16718,10 @@
                 "minimum_availability": {
                   "$ref": "#/components/schemas/MinimumAvailability"
                 },
+                "missing_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
                 "monitored": {
                   "type": "boolean"
                 },
@@ -16606,9 +16731,19 @@
                     "null"
                   ]
                 },
+                "owned_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
                 "part_count": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "parts": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CollectionPartResponse"
+                  }
                 },
                 "poster_url": {
                   "type": [
@@ -17940,40 +18075,6 @@
           },
           "tag_filter": {
             "type": "string"
-          }
-        }
-      },
-      "ProwlarrSyncResponse": {
-        "type": "object",
-        "required": [
-          "indexers_created",
-          "indexers_updated",
-          "download_clients_created",
-          "download_clients_updated",
-          "warnings"
-        ],
-        "properties": {
-          "download_clients_created": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "download_clients_updated": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "indexers_created": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "indexers_updated": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "warnings": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
           }
         }
       },

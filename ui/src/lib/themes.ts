@@ -196,7 +196,14 @@ export const CORNER_RADII: CornerRadiusDefinition[] = [
 ];
 
 export function isThemePresetId(value: unknown): value is ThemePresetId {
-  return value === 'indigo' || value === 'cobalt' || value === 'gallery' || value === 'brass' || value === 'teal';
+  return (
+    value === 'ink' ||
+    value === 'indigo' ||
+    value === 'cobalt' ||
+    value === 'gallery' ||
+    value === 'brass' ||
+    value === 'teal'
+  );
 }
 
 export function isColorMode(value: unknown): value is ColorMode {

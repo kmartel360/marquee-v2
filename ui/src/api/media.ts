@@ -142,3 +142,13 @@ export function upsertCollection(body: UpsertCollectionBody): Promise<Collection
 export function updateCollection(id: string, body: UpdateCollectionBody): Promise<CollectionDetailResponse> {
   return api.patch('/api/v1/collections/{id}', { path: { id }, body });
 }
+
+/** Enqueues TMDB collection discovery & sync across all library movies. 202 → `{ job_id }`. */
+export function syncCollections(): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/collections/sync');
+}
+
+/** Refreshes a single collection and its parts directly from TMDB. */
+export function syncCollection(id: string): Promise<CollectionDetailResponse> {
+  return api.post('/api/v1/collections/{id}/sync', { path: { id }, timeoutMs: 60_000 });
+}

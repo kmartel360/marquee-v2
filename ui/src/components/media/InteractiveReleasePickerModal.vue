@@ -178,6 +178,18 @@ async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): P
     grabbingGuid.value = null;
   }
 }
+function safeExternalUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject malformed or non-HTTP(S) URLs
+  }
+  return null;
+}
 </script>
 
 <template>
@@ -353,8 +365,8 @@ async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): P
                       {{ rel.title }}
                     </span>
                     <a
-                      v-if="rel.info_url"
-                      :href="rel.info_url"
+                      v-if="safeExternalUrl(rel.info_url)"
+                      :href="safeExternalUrl(rel.info_url)!"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="shrink-0 text-subtle hover:text-fg mt-0.5"

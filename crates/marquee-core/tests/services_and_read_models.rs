@@ -1199,3 +1199,91 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
         .expect("login with recovered password");
     assert_eq!(recovered_admin.user_id, admin.user_id);
 }
+
+#[tokio::test]
+async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // AUD-B6-001: Storing TMDB/TVDB keys and testing against a different override_base_url
+    // without providing an explicit override_api_key must be rejected.
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: marquee_core::MetadataSettings {
+                tmdb_base_url: mock.uri(),
+                tvdb_base_url: mock.uri(),
+                ..Default::default()
+            },
+            tmdb_api_key: Some("stored-tmdb-secret".to_string()),
+            tvdb_api_key: Some("stored-tvdb-secret".to_string()),
+            tvdb_pin: Some("1234-pin".to_string()),
+        })
+        .await
+        .expect("save metadata settings");
+
+    let tmdb_exfil = runtime
+        .settings
+        .test_tmdb_with_url(None, Some("https://evil.example/3"))
+        .await
+        .expect_err("must refuse sending stored TMDB key to a different origin");
+    assert!(matches!(
+        tmdb_exfil,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    let tvdb_exfil = runtime
+        .settings
+        .test_tvdb_with_url(None, None, Some("https://evil.example/v4"))
+        .await
+        .expect_err("must refuse sending stored TVDB credentials to a different origin");
+    assert!(matches!(
+        tvdb_exfil,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    // AUD-B6-002: Jellyfin media server created with per-row AAD decrypts cleanly in list_jellyfin_auth_users.
+    Mock::given(method("GET"))
+        .and(path("/Users"))
+        .and(wiremock::matchers::header("X-Emby-Token", "jf-row-aad-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "Id": "jf-user-1",
+                "Name": "Alice",
+                "Policy": { "IsAdministrator": true, "IsDisabled": false }
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    let jf_server = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Living Room Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: mock.uri(),
+                api_token: Some("jf-row-aad-secret".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: false,
+                notify_on_delete: false,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("create jellyfin media server");
+
+    let jf_users = runtime
+        .external_auth
+        .list_jellyfin_auth_users(Some(jf_server.id), &runtime.secret_key)
+        .await
+        .expect("list_jellyfin_auth_users must decrypt per-row AAD token");
+    assert_eq!(jf_users.server_users.len(), 1);
+    assert_eq!(jf_users.server_users[0].username, "Alice");
+}

@@ -299,13 +299,10 @@ async function handleSyncProwlarr(): Promise<void> {
   feedback.value = '';
   try {
     const res = await syncProwlarr({
-      base_url: prowlarrConfig.value?.base_url?.trim() || null,
-      api_key: null,
       sync_indexers: prowlarrConfig.value?.sync_indexers ?? true,
       sync_download_clients: prowlarrConfig.value?.sync_download_clients ?? false,
     });
-    feedback.value = `Prowlarr synced: +${res.indexers_created} new / ${res.indexers_updated} updated indexers, +${res.download_clients_created} new / ${res.download_clients_updated} updated clients.`;
-    await loadAll();
+    feedback.value = `Prowlarr sync queued (job #${res.job_id}).`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Prowlarr sync failed.';
   } finally {

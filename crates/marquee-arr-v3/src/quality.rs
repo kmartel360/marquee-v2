@@ -707,17 +707,44 @@ fn parse_quality_profile_input(
     })
 }
 
+async fn profile_matches_scope(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    profile_media_type: marquee_domain::VirtualMediaType,
+) -> Result<bool, ArrError> {
+    use marquee_domain::{MediaType, VirtualMediaType as Vmt};
+    if profile_media_type == Vmt::Any {
+        return Ok(true);
+    }
+    match scope {
+        ArrScope::Unified => Ok(true),
+        ArrScope::Radarr => Ok(profile_media_type == Vmt::Movie),
+        ArrScope::Sonarr => Ok(matches!(profile_media_type, Vmt::Series | Vmt::Anime)),
+        ArrScope::Library(lib_id) => {
+            let lib = runtime.libraries.get(lib_id).await?;
+            Ok(match lib.media_type {
+                MediaType::Movie => profile_media_type == Vmt::Movie,
+                MediaType::Series => profile_media_type == Vmt::Series,
+                MediaType::Anime => matches!(profile_media_type, Vmt::Anime | Vmt::Series),
+            })
+        }
+    }
+}
+
 pub async fn list_quality_profiles(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let profiles = runtime.quality.list_profiles().await?;
     let cfs = runtime.quality.list_custom_formats().await?;
-    let out: Vec<Value> = profiles
-        .iter()
-        .map(|p| profile_to_arr_json(p, &cfs))
-        .collect();
+    let mut out = Vec::with_capacity(profiles.len());
+    for p in &profiles {
+        if profile_matches_scope(&runtime, scope, p.media_type).await? {
+            out.push(profile_to_arr_json(p, &cfs));
+        }
+    }
     Ok(Json(Value::Array(out)))
 }
 
@@ -763,6 +790,7 @@ pub async fn quality_profile_schema(
 
 pub async fn get_quality_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
@@ -771,6 +799,11 @@ pub async fn get_quality_profile(
         .quality
         .get_profile(QualityProfileId::new(id))
         .await?;
+    if !profile_matches_scope(&runtime, scope, p.media_type).await? {
+        return Err(ArrError::not_found(format!(
+            "Quality profile {id} not found in scope"
+        )));
+    }
     let cfs = runtime.quality.list_custom_formats().await?;
     Ok(Json(profile_to_arr_json(&p, &cfs)))
 }
@@ -796,6 +829,15 @@ pub async fn update_quality_profile(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
+    let existing = runtime
+        .quality
+        .get_profile(QualityProfileId::new(id))
+        .await?;
+    if !profile_matches_scope(&runtime, scope, existing.media_type).await? {
+        return Err(ArrError::not_found(format!(
+            "Quality profile {id} not found in scope"
+        )));
+    }
     let input = parse_quality_profile_input(&body, scope)?;
     let updated = runtime
         .quality
@@ -807,10 +849,20 @@ pub async fn update_quality_profile(
 
 pub async fn delete_quality_profile(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("system.settings")?;
+    let existing = runtime
+        .quality
+        .get_profile(QualityProfileId::new(id))
+        .await?;
+    if !profile_matches_scope(&runtime, scope, existing.media_type).await? {
+        return Err(ArrError::not_found(format!(
+            "Quality profile {id} not found in scope"
+        )));
+    }
     runtime
         .quality
         .delete_profile(QualityProfileId::new(id))

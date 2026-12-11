@@ -23,9 +23,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use marquee_db::entities::{
-    anime_id_mappings, collection_parts, collections, episodes, genres, libraries, media_aliases,
-    media_external_ids, media_file_episodes, media_files, media_item_genres, media_items,
-    movie_details, root_folders, seasons, series_details, version_target_episodes, version_targets,
+    anime_id_mappings, collection_parts, collections, episodes, genres, import_exclusions,
+    libraries, media_aliases, media_external_ids, media_file_episodes, media_files,
+    media_item_genres, media_items, movie_details, root_folders, seasons, series_details,
+    version_target_episodes, version_targets,
 };
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
 use marquee_db::{DbPools, PageRequest, Paginated};
@@ -286,6 +287,8 @@ pub struct CollectionPartView {
     pub poster_url: Option<String>,
     pub release_date: Option<String>,
     pub media_item_id: Option<MediaItemId>,
+    pub has_file: bool,
+    pub excluded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -304,6 +307,9 @@ pub struct CollectionSummary {
     pub search_on_add: bool,
     pub part_count: usize,
     pub available_count: usize,
+    pub owned_count: usize,
+    pub missing_count: usize,
+    pub parts: Vec<CollectionPartView>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1358,6 +1364,25 @@ impl CatalogService {
                                 .exec(tx)
                                 .await?;
                         }
+
+                        // Inherit default library / root folder / profile from the first matched
+                        // movie's version target when the collection has no library assigned yet.
+                        if let Some(col_row) = collections::Entity::find_by_id(cid).one(tx).await?
+                            && col_row.library_id.is_none()
+                            && let Some(vt) = version_targets::Entity::find()
+                                .filter(version_targets::Column::MediaItemId.is_in(matched_vec))
+                                .order_by_asc(version_targets::Column::Id)
+                                .one(tx)
+                                .await?
+                        {
+                            let mut active_col: collections::ActiveModel = col_row.into();
+                            active_col.library_id = Set(Some(vt.library_id));
+                            active_col.root_folder_id = Set(Some(vt.root_folder_id));
+                            if active_col.quality_profile_id.as_ref().is_none() {
+                                active_col.quality_profile_id = Set(vt.quality_profile_id);
+                            }
+                            active_col.update(tx).await?;
+                        }
                     }
 
                     Ok::<_, CoreError>(CollectionId::new(cid))
@@ -1366,6 +1391,119 @@ impl CatalogService {
             .await?;
 
         self.get_collection(cid).await
+    }
+
+    /// Fetches collection details from TMDB and upserts the collection + parts + movie links.
+    pub async fn sync_collection_from_tmdb(
+        &self,
+        tmdb: &TmdbClient,
+        collection_tmdb_id: i32,
+    ) -> Result<CollectionDetail, CoreError> {
+        let details = tmdb
+            .collection_details(collection_tmdb_id)
+            .await
+            .map_err(|e| CoreError::External(e.to_string()))?;
+        let parts: Vec<UpsertCollectionPartInput> = details
+            .parts
+            .into_iter()
+            .map(|p| UpsertCollectionPartInput {
+                tmdb_movie_id: p.tmdb_id,
+                title: p.title,
+                year: p.year,
+                poster_url: p.poster_url,
+                release_date: p.release_date,
+            })
+            .collect();
+        self.upsert_collection(UpsertCollectionInput {
+            tmdb_id: details.tmdb_id,
+            title: details.title,
+            overview: details.overview,
+            poster_url: details.poster_url,
+            backdrop_url: details.backdrop_url,
+            parts,
+        })
+        .await
+    }
+
+    /// Ensures a TMDB collection exists locally (fetching from TMDB only if not yet synced).
+    pub async fn ensure_collection_from_tmdb(
+        &self,
+        tmdb: &TmdbClient,
+        collection_tmdb_id: i32,
+    ) -> Result<CollectionId, CoreError> {
+        let existing = {
+            let conn = self.db.read().conn();
+            collections::Entity::find()
+                .filter(collections::Column::TmdbId.eq(collection_tmdb_id))
+                .one(conn)
+                .await?
+        };
+        if let Some(col) = existing
+            && col.last_synced_at.is_some()
+        {
+            return Ok(CollectionId::new(col.id));
+        }
+        let detail = self
+            .sync_collection_from_tmdb(tmdb, collection_tmdb_id)
+            .await?;
+        Ok(detail.summary.id)
+    }
+
+    /// Refreshes a single local collection from TMDB by its local `CollectionId`.
+    pub async fn sync_collection_by_id(
+        &self,
+        tmdb: &TmdbClient,
+        id: CollectionId,
+    ) -> Result<CollectionDetail, CoreError> {
+        let tmdb_id = {
+            let conn = self.db.read().conn();
+            let Some(row) = collections::Entity::find_by_id(id.as_i64())
+                .one(conn)
+                .await?
+            else {
+                return Err(CoreError::NotFound(format!(
+                    "Collection {} not found",
+                    id.as_i64()
+                )));
+            };
+            row.tmdb_id
+        };
+        self.sync_collection_from_tmdb(tmdb, tmdb_id).await
+    }
+
+    /// Returns TMDB IDs of movies in the library that are not yet linked to a collection.
+    pub async fn list_unlinked_movie_tmdb_ids(&self) -> Result<Vec<i32>, CoreError> {
+        let conn = self.db.read().conn();
+        let unlinked_ids: Vec<i64> = media_items::Entity::find()
+            .select_only()
+            .column(media_items::Column::Id)
+            .filter(media_items::Column::MediaType.eq(MediaType::Movie.as_str()))
+            .filter(media_items::Column::CollectionId.is_null())
+            .into_tuple()
+            .all(conn)
+            .await?;
+        if unlinked_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tmdb_ids = BTreeSet::new();
+        for chunk in unlinked_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            let rows = media_external_ids::Entity::find()
+                .filter(
+                    media_external_ids::Column::Provider
+                        .eq(ExternalIdProvider::TmdbMovie.as_str()),
+                )
+                .filter(media_external_ids::Column::MediaItemId.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?;
+            for row in rows {
+                if let Ok(tid) = row.external_id.parse::<i32>()
+                    && tid > 0
+                {
+                    tmdb_ids.insert(tid);
+                }
+            }
+        }
+        Ok(tmdb_ids.into_iter().collect())
     }
 
     pub async fn list_collections(
@@ -1383,11 +1521,11 @@ impl CatalogService {
             .all(conn)
             .await?;
 
-        let parts_by_col = load_collection_parts_map(conn, &rows).await?;
+        let mut parts_by_col = load_enriched_collection_parts_map(conn, &rows).await?;
         let items = rows
             .into_iter()
             .map(|c| {
-                let parts = parts_by_col.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+                let parts = parts_by_col.remove(&c.id).unwrap_or_default();
                 build_collection_summary(c, parts)
             })
             .collect();
@@ -1405,26 +1543,11 @@ impl CatalogService {
                 id.as_i64()
             )));
         };
-        let parts = collection_parts::Entity::find()
-            .filter(collection_parts::Column::CollectionId.eq(row.id))
-            .order_by_asc(collection_parts::Column::ReleaseDate)
-            .order_by_asc(collection_parts::Column::TmdbMovieId)
-            .all(conn)
-            .await?;
-        Ok(CollectionDetail {
-            summary: build_collection_summary(row, &parts),
-            parts: parts
-                .into_iter()
-                .map(|p| CollectionPartView {
-                    tmdb_movie_id: p.tmdb_movie_id,
-                    title: p.title,
-                    year: p.year,
-                    poster_url: p.poster_url,
-                    release_date: p.release_date,
-                    media_item_id: p.media_item_id.map(MediaItemId::new),
-                })
-                .collect(),
-        })
+        let mut parts_by_col =
+            load_enriched_collection_parts_map(conn, std::slice::from_ref(&row)).await?;
+        let parts = parts_by_col.remove(&row.id).unwrap_or_default();
+        let summary = build_collection_summary(row, parts.clone());
+        Ok(CollectionDetail { summary, parts })
     }
 
     pub async fn update_collection(
@@ -1660,7 +1783,7 @@ impl CatalogService {
                 total_size_bytes: total_size,
             });
         }
-        unmatched_items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        unmatched_items.sort_by_cached_key(|a| a.title.to_lowercase());
 
         // 2. Unmatched episode files (series/anime files not linked to any episode)
         let target_map: HashMap<i64, &version_targets::Model> =
@@ -1942,6 +2065,17 @@ impl CatalogService {
                     })
                 })
                 .await?;
+
+            if let Some(col_tmdb_id) = details.collection_tmdb_id
+                && let Err(err) = self.sync_collection_from_tmdb(tmdb, col_tmdb_id).await
+            {
+                tracing::warn!(
+                    media_item_id = %id,
+                    collection_tmdb_id = col_tmdb_id,
+                    error = %err,
+                    "failed syncing movie collection during metadata refresh"
+                );
+            }
         } else {
             let details = tmdb
                 .tv_details(tmdb_id)
@@ -2635,30 +2769,92 @@ async fn hydrate_media_item_detail(
     })
 }
 
-async fn load_collection_parts_map(
+async fn load_enriched_collection_parts_map(
     conn: &DatabaseConnection,
     cols: &[collections::Model],
-) -> Result<HashMap<i64, Vec<collection_parts::Model>>, CoreError> {
+) -> Result<HashMap<i64, Vec<CollectionPartView>>, CoreError> {
     if cols.is_empty() {
         return Ok(HashMap::new());
     }
     let ids: Vec<i64> = cols.iter().map(|c| c.id).collect();
     let rows = collection_parts::Entity::find()
         .filter(collection_parts::Column::CollectionId.is_in(ids))
+        .order_by_asc(collection_parts::Column::ReleaseDate)
+        .order_by_asc(collection_parts::Column::TmdbMovieId)
         .all(conn)
         .await?;
-    let mut map: HashMap<i64, Vec<collection_parts::Model>> = HashMap::new();
+
+    let media_item_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.media_item_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut items_with_files: BTreeSet<i64> = BTreeSet::new();
+    for chunk in media_item_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+        let owned: Vec<i64> = version_targets::Entity::find()
+            .select_only()
+            .column(version_targets::Column::MediaItemId)
+            .filter(version_targets::Column::MediaItemId.is_in(chunk.to_vec()))
+            .filter(version_targets::Column::FileCount.gt(0))
+            .into_tuple()
+            .all(conn)
+            .await?;
+        items_with_files.extend(owned);
+    }
+
+    let tmdb_ids: Vec<i32> = rows
+        .iter()
+        .map(|r| r.tmdb_movie_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut excluded_tmdb_ids: BTreeSet<i32> = BTreeSet::new();
+    for chunk in tmdb_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+        let ex: Vec<i32> = import_exclusions::Entity::find()
+            .select_only()
+            .column(import_exclusions::Column::TmdbId)
+            .filter(import_exclusions::Column::MediaType.eq(MediaType::Movie.as_str()))
+            .filter(import_exclusions::Column::TmdbId.is_in(chunk.to_vec()))
+            .into_tuple()
+            .all(conn)
+            .await?;
+        excluded_tmdb_ids.extend(ex);
+    }
+
+    let mut map: HashMap<i64, Vec<CollectionPartView>> = HashMap::new();
     for r in rows {
-        map.entry(r.collection_id).or_default().push(r);
+        let has_file = r
+            .media_item_id
+            .is_some_and(|mid| items_with_files.contains(&mid));
+        let excluded = excluded_tmdb_ids.contains(&r.tmdb_movie_id);
+        map.entry(r.collection_id)
+            .or_default()
+            .push(CollectionPartView {
+                tmdb_movie_id: r.tmdb_movie_id,
+                title: r.title,
+                year: r.year,
+                poster_url: r.poster_url,
+                release_date: r.release_date,
+                media_item_id: r.media_item_id.map(MediaItemId::new),
+                has_file,
+                excluded,
+            });
     }
     Ok(map)
 }
 
 fn build_collection_summary(
     row: collections::Model,
-    parts: &[collection_parts::Model],
+    parts: Vec<CollectionPartView>,
 ) -> CollectionSummary {
+    let part_count = parts.len();
     let available_count = parts.iter().filter(|p| p.media_item_id.is_some()).count();
+    let owned_count = parts.iter().filter(|p| p.has_file).count();
+    let missing_count = parts
+        .iter()
+        .filter(|p| p.media_item_id.is_none() && !p.excluded)
+        .count();
     CollectionSummary {
         id: CollectionId::new(row.id),
         tmdb_id: row.tmdb_id,
@@ -2675,8 +2871,11 @@ fn build_collection_summary(
             .parse::<MinimumAvailability>()
             .unwrap_or(MinimumAvailability::Released),
         search_on_add: row.search_on_add,
-        part_count: parts.len(),
+        part_count,
         available_count,
+        owned_count,
+        missing_count,
+        parts,
         last_synced_at: row.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
         created_at: row.created_at.with_timezone(&Utc),
         updated_at: row.updated_at.with_timezone(&Utc),
@@ -2787,7 +2986,8 @@ impl JobHandler for MetadataRefreshJobHandler {
     }
 }
 
-/// Scheduled job handler for `collection_sync` (refreshes TMDB movie collections & parts).
+/// Scheduled & on-demand job handler for `collection_sync` (discovers collections from
+/// TMDB-matched movies and refreshes all TMDB movie collections & parts).
 pub struct CollectionSyncJobHandler;
 
 #[async_trait]
@@ -2800,7 +3000,7 @@ impl JobHandler for CollectionSyncJobHandler {
             })));
         };
 
-        let collections = ctx
+        let existing_collections = ctx
             .runtime
             .catalog
             .list_collections(PageRequest {
@@ -2809,71 +3009,97 @@ impl JobHandler for CollectionSyncJobHandler {
             })
             .await?
             .items;
-        if collections.is_empty() {
+        let existing_tmdb_ids: BTreeSet<i32> =
+            existing_collections.iter().map(|c| c.tmdb_id).collect();
+        let mut tmdb_ids_to_sync = existing_tmdb_ids.clone();
+
+        // Phase 1: Discover collections from existing TMDB-matched movies not yet linked.
+        let unlinked_movie_tmdb_ids = ctx
+            .runtime
+            .catalog
+            .list_unlinked_movie_tmdb_ids()
+            .await?;
+        let discover_total = i32::try_from(unlinked_movie_tmdb_ids.len()).unwrap_or(i32::MAX);
+        let mut discovered = 0usize;
+
+        for (idx, movie_tmdb_id) in unlinked_movie_tmdb_ids.into_iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                anyhow::bail!("Collection sync cancelled");
+            }
+            if idx % 5 == 0 {
+                let cur = i32::try_from(idx).unwrap_or(i32::MAX);
+                let _ = ctx
+                    .report_progress(
+                        cur,
+                        std::cmp::max(discover_total, 1),
+                        Some(format!(
+                            "Checking movies for TMDB collections ({idx}/{discover_total})"
+                        )),
+                    )
+                    .await;
+            }
+            match tmdb.movie_details(movie_tmdb_id).await {
+                Ok(details) => {
+                    if let Some(col_tmdb_id) = details.collection_tmdb_id
+                        && tmdb_ids_to_sync.insert(col_tmdb_id)
+                        && !existing_tmdb_ids.contains(&col_tmdb_id)
+                    {
+                        discovered += 1;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        movie_tmdb_id,
+                        error = %err,
+                        "skipping movie during collection discovery"
+                    );
+                }
+            }
+        }
+
+        if tmdb_ids_to_sync.is_empty() {
             return Ok(Some(json!({
+                "discovered": 0,
                 "synced": 0,
-                "message": "No collections to sync",
+                "failed": 0,
+                "message": "No collections found for your movies",
             })));
         }
 
-        let total = i32::try_from(collections.len()).unwrap_or(i32::MAX);
+        // Phase 2: Sync each discovered & existing collection from TMDB.
+        let total = i32::try_from(tmdb_ids_to_sync.len()).unwrap_or(i32::MAX);
         let mut synced = 0usize;
         let mut failed = 0usize;
 
-        for (idx, col) in collections.into_iter().enumerate() {
+        for (idx, col_tmdb_id) in tmdb_ids_to_sync.into_iter().enumerate() {
             if ctx.cancel.is_cancelled() {
                 anyhow::bail!("Collection sync cancelled");
             }
             let cur = i32::try_from(idx).unwrap_or(i32::MAX);
             let _ = ctx
-                .report_progress(cur, total, Some(format!("Syncing collection: {}", col.title)))
+                .report_progress(
+                    cur,
+                    total,
+                    Some(format!(
+                        "Syncing collection {}/{total} (TMDB #{col_tmdb_id})",
+                        idx + 1
+                    )),
+                )
                 .await;
 
-            match tmdb.collection_details(col.tmdb_id).await {
-                Ok(details) => {
-                    let parts: Vec<UpsertCollectionPartInput> = details
-                        .parts
-                        .into_iter()
-                        .map(|p| UpsertCollectionPartInput {
-                            tmdb_movie_id: p.tmdb_id,
-                            title: p.title,
-                            year: p.year,
-                            poster_url: p.poster_url,
-                            release_date: p.release_date,
-                        })
-                        .collect();
-                    match ctx
-                        .runtime
-                        .catalog
-                        .upsert_collection(UpsertCollectionInput {
-                            tmdb_id: details.tmdb_id,
-                            title: details.title,
-                            overview: details.overview,
-                            poster_url: details.poster_url,
-                            backdrop_url: details.backdrop_url,
-                            parts,
-                        })
-                        .await
-                    {
-                        Ok(_) => synced += 1,
-                        Err(err) => {
-                            failed += 1;
-                            tracing::warn!(
-                                collection_id = %col.id,
-                                tmdb_id = col.tmdb_id,
-                                error = %err,
-                                "failed updating collection during sync"
-                            );
-                        }
-                    }
-                }
+            match ctx
+                .runtime
+                .catalog
+                .sync_collection_from_tmdb(&tmdb, col_tmdb_id)
+                .await
+            {
+                Ok(_) => synced += 1,
                 Err(err) => {
                     failed += 1;
                     tracing::warn!(
-                        collection_id = %col.id,
-                        tmdb_id = col.tmdb_id,
+                        tmdb_id = col_tmdb_id,
                         error = %err,
-                        "failed fetching TMDB collection details"
+                        "failed syncing collection from TMDB"
                     );
                 }
             }
@@ -2884,16 +3110,22 @@ impl JobHandler for CollectionSyncJobHandler {
                 total,
                 total,
                 Some(format!(
-                    "Collection sync finished ({synced} synced, {failed} failed)"
+                    "Collection sync finished ({synced} synced, {discovered} newly discovered, {failed} failed)"
                 )),
             )
             .await;
 
-        tracing::info!(synced, failed, "completed scheduled collection sync");
+        tracing::info!(
+            discovered,
+            synced,
+            failed,
+            "completed collection sync"
+        );
         Ok(Some(json!({
+            "discovered": discovered,
             "synced": synced,
             "failed": failed,
-            "message": format!("Synced {synced} collection(s)"),
+            "message": format!("Synced {synced} collection(s) ({discovered} newly discovered)"),
         })))
     }
 }

@@ -14,9 +14,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::{
     AnimeMappingQuery, AnimeMappingView, BulkUpdateTargetsInput, CollectionDetail,
     CollectionPartView, CollectionSummary, CreateVersionTargetInput, EnqueueJobRequest,
-    EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, JOB_LIBRARY_RESCAN,
-    LookupResultView, MediaAliasView, MediaCatalogFilter, MediaFileView, MediaItemDetail,
-    MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
+    EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, JOB_COLLECTION_SYNC,
+    JOB_LIBRARY_RESCAN, LookupResultView, MediaAliasView, MediaCatalogFilter, MediaFileView,
+    MediaItemDetail, MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
     TargetEpisodeView, TargetListFilter, UnmatchedFileView, UnmatchedItemView,
     UnmatchedSummaryView, UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput,
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
@@ -713,6 +713,8 @@ pub struct CollectionPartResponse {
     pub poster_url: Option<String>,
     pub release_date: Option<String>,
     pub media_item_id: Option<MediaItemId>,
+    pub has_file: bool,
+    pub excluded: bool,
 }
 
 impl From<CollectionPartView> for CollectionPartResponse {
@@ -724,6 +726,8 @@ impl From<CollectionPartView> for CollectionPartResponse {
             poster_url: v.poster_url,
             release_date: v.release_date,
             media_item_id: v.media_item_id,
+            has_file: v.has_file,
+            excluded: v.excluded,
         }
     }
 }
@@ -744,6 +748,9 @@ pub struct CollectionSummaryResponse {
     pub search_on_add: bool,
     pub part_count: usize,
     pub available_count: usize,
+    pub owned_count: usize,
+    pub missing_count: usize,
+    pub parts: Vec<CollectionPartResponse>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -766,6 +773,9 @@ impl From<CollectionSummary> for CollectionSummaryResponse {
             search_on_add: v.search_on_add,
             part_count: v.part_count,
             available_count: v.available_count,
+            owned_count: v.owned_count,
+            missing_count: v.missing_count,
+            parts: v.parts.into_iter().map(Into::into).collect(),
             last_synced_at: v.last_synced_at,
             created_at: v.created_at,
             updated_at: v.updated_at,
@@ -1747,6 +1757,63 @@ async fn update_collection(
     Ok(Json(col.into()))
 }
 
+#[utoipa::path(
+    post,
+    path = "/collections/sync",
+    tag = "Collections",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 202, description = "Collection discovery and sync job queued", body = AsyncJobAcceptedResponse),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn sync_collections(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_COLLECTION_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(JOB_COLLECTION_SYNC.to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/collections/{id}/sync",
+    tag = "Collections",
+    params(("id" = CollectionId, Path, description = "Collection ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Collection refreshed from TMDB", body = CollectionDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn sync_collection(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<CollectionDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let tmdb = state.runtime.settings.tmdb_client().await?;
+    let col = state
+        .runtime
+        .catalog
+        .sync_collection_by_id(&tmdb, CollectionId::new(id))
+        .await?;
+    Ok(Json(col.into()))
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct UnmatchedQuery {
     pub library_id: Option<i64>,
@@ -1969,5 +2036,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(delete_media_file))
         .routes(routes!(assign_file_episodes))
         .routes(routes!(list_collections, upsert_collection))
+        .routes(routes!(sync_collections))
         .routes(routes!(get_collection, update_collection))
+        .routes(routes!(sync_collection))
 }

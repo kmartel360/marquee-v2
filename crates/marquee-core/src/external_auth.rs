@@ -1194,8 +1194,10 @@ impl ExternalAuthService {
                     Some("media_server_id"),
                 )
             })?;
+            let row_aad = format!("media_servers:{}:api_token", server.id);
             let token = secret_key
-                .decrypt_with_aad(enc, MEDIA_SERVER_TOKEN_AAD)?
+                .decrypt_with_aad(enc, row_aad.as_bytes())
+                .or_else(|_| secret_key.decrypt_with_aad(enc, MEDIA_SERVER_TOKEN_AAD))?
                 .expose_secret()
                 .to_string();
             let base = server.base_url.trim_end_matches('/');

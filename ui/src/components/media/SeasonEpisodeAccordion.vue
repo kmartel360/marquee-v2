@@ -146,16 +146,21 @@ function fileSpecsSummary(files: MediaFileResponse[]): string | null {
   return parts.length ? parts.join(' · ') : f.relative_path;
 }
 
+const monitorError = ref('');
+
 async function toggleSeasonMonitor(season: SeasonWithEpisodesResponse): Promise<void> {
   if (!props.activeTarget || !props.canManage) return;
   const stats = seasonStats(season);
   const key = `season-${season.season_number}`;
   busyKey.value = key;
+  monitorError.value = '';
   try {
     await setSeasonMonitoring(String(props.activeTarget.summary.id), season.season_number, {
       monitored: !stats.allMonitored,
     });
     emit('changed');
+  } catch (err) {
+    monitorError.value = err instanceof Error ? err.message : 'Failed to update season monitoring.';
   } finally {
     busyKey.value = null;
   }
@@ -167,6 +172,7 @@ async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
   const current = episodeStateForTarget(activeId, String(ep.id));
   const key = `ep-${ep.id}`;
   busyKey.value = key;
+  monitorError.value = '';
   try {
     await setEpisodesMonitoring({
       version_target_id: activeId,
@@ -174,6 +180,8 @@ async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
       monitored: !(current?.monitored ?? false),
     });
     emit('changed');
+  } catch (err) {
+    monitorError.value = err instanceof Error ? err.message : 'Failed to update episode monitoring.';
   } finally {
     busyKey.value = null;
   }
@@ -187,6 +195,13 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
 
 <template>
   <section v-if="orderedSeasons.length > 0" class="space-y-3">
+    <div
+      v-if="monitorError"
+      role="alert"
+      class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
+    >
+      {{ monitorError }}
+    </div>
     <div class="flex items-center justify-between gap-2">
       <span class="micro-label">SEASONS &amp; EPISODES</span>
       <span class="font-mono text-[11px] tabular-nums text-muted">

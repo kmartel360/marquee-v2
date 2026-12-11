@@ -236,15 +236,24 @@ impl SystemService {
                 message: "No root folders are configured yet.".to_string(),
             });
         } else {
-            for rf in &folders {
-                let p = Path::new(&rf.path);
-                if !p.exists() || !p.is_dir() {
-                    checks.push(HealthCheckItem {
-                        source: "RootFolderCheck".to_string(),
-                        severity: HealthSeverity::Error,
-                        message: format!("Root folder '{}' is missing or inaccessible.", rf.path),
-                    });
-                }
+            let folder_paths: Vec<String> = folders.into_iter().map(|rf| rf.path).collect();
+            let missing_paths = tokio::task::spawn_blocking(move || {
+                folder_paths
+                    .into_iter()
+                    .filter(|p| {
+                        let path = Path::new(p);
+                        !path.exists() || !path.is_dir()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("health folder check panicked: {e}")))?;
+            for missing in missing_paths {
+                checks.push(HealthCheckItem {
+                    source: "RootFolderCheck".to_string(),
+                    severity: HealthSeverity::Error,
+                    message: format!("Root folder '{missing}' is missing or inaccessible."),
+                });
             }
         }
 
@@ -506,6 +515,7 @@ impl SystemService {
             || trimmed.contains('\\')
             || trimmed.contains("..")
             || trimmed.starts_with('.')
+            || trimmed.chars().any(char::is_control)
         {
             return Err(CoreError::validation(
                 "Invalid filename",

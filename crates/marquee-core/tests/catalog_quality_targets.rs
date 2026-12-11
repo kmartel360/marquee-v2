@@ -498,6 +498,14 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
         .unwrap();
     assert_eq!(col.summary.part_count, 2);
     assert_eq!(col.summary.available_count, 1);
+    assert_eq!(col.summary.owned_count, 0);
+    assert_eq!(col.summary.missing_count, 1);
+    assert_eq!(col.summary.parts.len(), 2);
+    assert!(!col.summary.parts[0].has_file);
+    assert!(!col.summary.parts[1].excluded);
+    // m1 is now linked to the collection, so it should no longer appear as unlinked
+    let unlinked = rt.catalog.list_unlinked_movie_tmdb_ids().await.unwrap();
+    assert!(!unlinked.contains(&603));
 
     let alias_hit = rt
         .catalog

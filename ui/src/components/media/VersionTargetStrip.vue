@@ -256,14 +256,18 @@ async function submitTarget(): Promise<void> {
 }
 
 const togglingMonitor = ref(false);
+const monitorError = ref('');
 async function toggleActiveMonitor(): Promise<void> {
   if (!activeTarget.value || !props.canManage) return;
   togglingMonitor.value = true;
+  monitorError.value = '';
   try {
     await updateTarget(String(activeTarget.value.summary.id), {
       monitored: !activeTarget.value.summary.monitored,
     });
     emit('changed', String(activeTarget.value.summary.id));
+  } catch (err) {
+    monitorError.value = err instanceof ApiClientError ? err.message : 'Failed to update target monitoring.';
   } finally {
     togglingMonitor.value = false;
   }
@@ -272,6 +276,13 @@ async function toggleActiveMonitor(): Promise<void> {
 
 <template>
   <section class="border border-border bg-card rounded-ui overflow-hidden">
+    <div
+      v-if="monitorError"
+      role="alert"
+      class="border-b border-err/40 bg-err-soft px-4 py-2 text-xs text-err"
+    >
+      {{ monitorError }}
+    </div>
     <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
       <div class="flex items-center gap-2 min-w-0">
         <span class="micro-label">VERSION TARGETS</span>

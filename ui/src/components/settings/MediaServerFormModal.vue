@@ -102,7 +102,11 @@ const discoveredRemotePaths = computed(() => {
   return out;
 });
 
+let isDisposed = false;
+let plexSessionSeq = 0;
+
 function stopPlexPolling(): void {
+  plexSessionSeq += 1;
   if (plexTimer) {
     clearInterval(plexTimer);
     plexTimer = null;
@@ -110,7 +114,10 @@ function stopPlexPolling(): void {
   plexPolling.value = false;
 }
 
-onBeforeUnmount(stopPlexPolling);
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPlexPolling();
+});
 
 watch(
   () => [props.open, props.editing, props.initialType] as const,
@@ -164,16 +171,24 @@ watch(
 
 async function beginPlexSignIn(): Promise<void> {
   stopPlexPolling();
+  const seq = plexSessionSeq;
   error.value = '';
   testNotice.value = '';
   plexPolling.value = true;
   try {
     const pin = await startPlexPin();
+    if (isDisposed || !props.open || seq !== plexSessionSeq) {
+      return;
+    }
     plexAuthUrl.value = pin.auth_url;
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
     plexTimer = setInterval(async () => {
+      if (isDisposed || !props.open || seq !== plexSessionSeq) {
+        stopPlexPolling();
+        return;
+      }
       if (Date.now() - startedAt > 180_000) {
         stopPlexPolling();
         error.value = 'Plex sign-in timed out. Please try again.';

@@ -276,6 +276,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/collections/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_collections"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/collections/{id}": {
         parameters: {
             query?: never;
@@ -290,6 +306,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_collection"];
+        trace?: never;
+    };
+    "/api/v1/collections/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_collection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/dashboard": {
@@ -3076,6 +3108,8 @@ export interface components {
         /** @example 1 */
         CollectionId: string;
         CollectionPartResponse: {
+            excluded: boolean;
+            has_file: boolean;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
             poster_url?: string | null;
             release_date?: string | null;
@@ -3095,9 +3129,12 @@ export interface components {
             last_synced_at?: string | null;
             library_id?: components["schemas"]["LibraryId"] | null;
             minimum_availability: components["schemas"]["MinimumAvailability"];
+            missing_count: number;
             monitored: boolean;
             overview?: string | null;
+            owned_count: number;
             part_count: number;
+            parts: components["schemas"]["CollectionPartResponse"][];
             poster_url?: string | null;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
@@ -4215,9 +4252,12 @@ export interface components {
                 last_synced_at?: string | null;
                 library_id?: components["schemas"]["LibraryId"] | null;
                 minimum_availability: components["schemas"]["MinimumAvailability"];
+                missing_count: number;
                 monitored: boolean;
                 overview?: string | null;
+                owned_count: number;
                 part_count: number;
+                parts: components["schemas"]["CollectionPartResponse"][];
                 poster_url?: string | null;
                 quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
                 root_folder_id?: components["schemas"]["RootFolderId"] | null;
@@ -4570,13 +4610,6 @@ export interface components {
             sync_download_clients: boolean;
             sync_indexers: boolean;
             tag_filter: string;
-        };
-        ProwlarrSyncResponse: {
-            download_clients_created: number;
-            download_clients_updated: number;
-            indexers_created: number;
-            indexers_updated: number;
-            warnings: string[];
         };
         ProwlarrTestResponse: {
             app_name?: string | null;
@@ -6253,6 +6286,35 @@ export interface operations {
             };
         };
     };
+    sync_collections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Collection discovery and sync job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_collection: {
         parameters: {
             query?: never;
@@ -6302,6 +6364,38 @@ export interface operations {
         };
         responses: {
             /** @description Collection updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CollectionDetailResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    sync_collection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Collection ID */
+                id: components["schemas"]["CollectionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Collection refreshed from TMDB */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7463,13 +7557,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Prowlarr sync summary */
-            200: {
+            /** @description Prowlarr sync job queued */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProwlarrSyncResponse"];
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
                 };
             };
         };

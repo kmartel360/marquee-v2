@@ -1628,6 +1628,7 @@ impl ScannerService {
                             if let Some(ref imdb) = details.imdb_id {
                                 external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
                             }
+                            let col_tmdb_id = details.collection_tmdb_id;
                             let item = self
                                 .catalog
                                 .upsert_movie(UpsertMovieInput {
@@ -1650,6 +1651,19 @@ impl ScannerService {
                                     synced_now: true,
                                 })
                                 .await?;
+                            if let Some(col_tid) = col_tmdb_id
+                                && let Err(err) = self
+                                    .catalog
+                                    .ensure_collection_from_tmdb(client, col_tid)
+                                    .await
+                            {
+                                tracing::warn!(
+                                    media_item_id = %item.id,
+                                    collection_tmdb_id = col_tid,
+                                    error = %err,
+                                    "failed syncing collection during library scan"
+                                );
+                            }
                             return Ok(Some((item.id, true)));
                         }
                         Err(err) => {

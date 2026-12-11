@@ -1109,9 +1109,9 @@ impl AcquisitionService {
                 bypass_delay: false,
             };
 
-            if self.grab_release(grab_req).await.is_ok() {
+            if self.hold_or_grab_release(grab_req).await.is_ok() {
                 if best.matched_episode_ids.is_empty() {
-                    // Movie target: one grab is enough.
+                    // Movie target: one grab or delayed hold is enough.
                     break;
                 }
                 covered_episodes.extend(best.matched_episode_ids.iter().copied());

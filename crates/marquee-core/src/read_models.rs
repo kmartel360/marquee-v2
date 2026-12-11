@@ -3,8 +3,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, Statement, sea_query::OnConflict,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -319,50 +319,65 @@ impl ReadModelService {
 
     pub async fn dashboard(&self) -> Result<DashboardSummary, CoreError> {
         let conn = self.db.read().conn();
+        let backend = conn.get_database_backend();
 
         let total_libraries = libraries::Entity::find().count(conn).await?;
-        let all_items = media_items::Entity::find().all(conn).await?;
-        let item_map: HashMap<i64, media_items::Model> =
-            all_items.into_iter().map(|m| (m.id, m)).collect();
 
-        let mut total_movies = 0u64;
-        let mut total_series = 0u64;
-        let mut total_anime = 0u64;
-        for m in item_map.values() {
-            match m.media_type.as_str() {
-                "movie" => total_movies += 1,
-                "series" => total_series += 1,
-                "anime" => total_anime += 1,
-                _ => {}
-            }
-        }
+        let item_agg = conn
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT \
+                    CAST(COALESCE(SUM(CASE WHEN media_type = 'movie' THEN 1 ELSE 0 END), 0) AS BIGINT) AS total_movies, \
+                    CAST(COALESCE(SUM(CASE WHEN media_type = 'series' THEN 1 ELSE 0 END), 0) AS BIGINT) AS total_series, \
+                    CAST(COALESCE(SUM(CASE WHEN media_type = 'anime' THEN 1 ELSE 0 END), 0) AS BIGINT) AS total_anime \
+                 FROM media_items",
+            ))
+            .await?;
 
-        let all_targets = version_targets::Entity::find().all(conn).await?;
-        let total_targets = all_targets.len() as u64;
-        let mut total_files = 0i64;
-        let mut total_size_bytes = 0i64;
-        let mut missing_monitored_movies = 0u64;
-        let mut missing_monitored_episodes = 0u64;
-        let mut cutoff_unmet_targets = 0u64;
+        let (total_movies, total_series, total_anime) = if let Some(row) = item_agg {
+            (
+                row.try_get_by_index::<i64>(0).unwrap_or(0).max(0) as u64,
+                row.try_get_by_index::<i64>(1).unwrap_or(0).max(0) as u64,
+                row.try_get_by_index::<i64>(2).unwrap_or(0).max(0) as u64,
+            )
+        } else {
+            (0, 0, 0)
+        };
 
-        for t in &all_targets {
-            total_files += i64::from(t.file_count);
-            total_size_bytes += t.total_size_bytes;
-            if t.monitored {
-                if let Some(item) = item_map.get(&t.media_item_id) {
-                    if item.media_type == "movie" {
-                        if t.file_count == 0 {
-                            missing_monitored_movies += 1;
-                        }
-                    } else if t.missing_monitored_count > 0 {
-                        missing_monitored_episodes += t.missing_monitored_count as u64;
-                    }
-                }
-                if t.file_count > 0 && !t.cutoff_met {
-                    cutoff_unmet_targets += 1;
-                }
-            }
-        }
+        let target_agg = conn
+            .query_one_raw(Statement::from_string(
+                backend,
+                "SELECT \
+                    CAST(COUNT(*) AS BIGINT) AS total_targets, \
+                    CAST(COALESCE(SUM(vt.file_count), 0) AS BIGINT) AS total_files, \
+                    CAST(COALESCE(SUM(vt.total_size_bytes), 0) AS BIGINT) AS total_size_bytes, \
+                    CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND mi.media_type = 'movie' AND vt.file_count = 0 THEN 1 ELSE 0 END), 0) AS BIGINT) AS missing_movies, \
+                    CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND mi.media_type <> 'movie' AND vt.missing_monitored_count > 0 THEN vt.missing_monitored_count ELSE 0 END), 0) AS BIGINT) AS missing_episodes, \
+                    CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND vt.file_count > 0 AND vt.cutoff_met = FALSE THEN 1 ELSE 0 END), 0) AS BIGINT) AS cutoff_unmet \
+                 FROM version_targets vt \
+                 LEFT JOIN media_items mi ON mi.id = vt.media_item_id",
+            ))
+            .await?;
+
+        let (
+            total_targets,
+            total_files,
+            total_size_bytes,
+            missing_monitored_movies,
+            missing_monitored_episodes,
+            cutoff_unmet_targets,
+        ) = if let Some(row) = target_agg {
+            (
+                row.try_get_by_index::<i64>(0).unwrap_or(0).max(0) as u64,
+                row.try_get_by_index::<i64>(1).unwrap_or(0),
+                row.try_get_by_index::<i64>(2).unwrap_or(0),
+                row.try_get_by_index::<i64>(3).unwrap_or(0).max(0) as u64,
+                row.try_get_by_index::<i64>(4).unwrap_or(0).max(0) as u64,
+                row.try_get_by_index::<i64>(5).unwrap_or(0).max(0) as u64,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
 
         let active_downloads = tracked_downloads::Entity::find()
             .filter(
@@ -377,6 +392,18 @@ impl ReadModelService {
             .limit(10)
             .all(conn)
             .await?;
+
+        let recent_item_ids: Vec<i64> = recent_rows
+            .iter()
+            .filter_map(|r| r.media_item_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let item_map = if recent_item_ids.is_empty() {
+            HashMap::new()
+        } else {
+            fetch_media_items_by_ids(conn, &recent_item_ids).await?
+        };
 
         let recent_activity = recent_rows
             .into_iter()
@@ -693,6 +720,141 @@ impl ReadModelService {
             if allowed_target_ids.as_ref().is_some_and(HashSet::is_empty) {
                 return Ok(empty_browse_response(&query));
             }
+        }
+
+        // Push target-column boolean/count predicates into SQL before loading rows.
+        let sql_monitored = match (query.monitored, vl.as_ref().and_then(|v| v.rules.monitored)) {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(mon) = sql_monitored {
+            target_q = target_q.filter(version_targets::Column::Monitored.eq(mon));
+        }
+
+        let sql_cutoff = match (query.cutoff_met, vl.as_ref().and_then(|v| v.rules.cutoff_met)) {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(cm) = sql_cutoff {
+            target_q = target_q.filter(version_targets::Column::CutoffMet.eq(cm));
+        }
+
+        let sql_has_file = match (query.has_file, vl.as_ref().and_then(|v| v.rules.has_file)) {
+            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(hf) = sql_has_file {
+            if hf {
+                target_q = target_q.filter(version_targets::Column::FileCount.gt(0));
+            } else {
+                target_q = target_q.filter(version_targets::Column::FileCount.eq(0));
+            }
+        }
+
+        // Fast SQL-paginated path when no facets/scrubber, no item-level/tag filters,
+        // and sorting by target-native columns (`Added` or `Size`).
+        let vl_has_item_or_text_filters = vl.as_ref().is_some_and(|v| {
+            !v.rules.genre_ids.is_empty()
+                || v.media_type != VirtualMediaType::Any
+                || v.rules.search.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || v.rules.status.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || !v.rules.resolutions.is_empty()
+                || !v.rules.hdr_formats.is_empty()
+                || v.rules.year_min.is_some()
+                || v.rules.year_max.is_some()
+        });
+        let query_has_item_or_text_filters = query.media_type.is_some()
+            || query.genre_id.is_some()
+            || query.search.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || query.status.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || query.resolution.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || query.hdr.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || query.year_min.is_some()
+            || query.year_max.is_some();
+
+        if !query.include_facets
+            && !query.include_scrubber
+            && allowed_target_ids.is_none()
+            && !vl_has_item_or_text_filters
+            && !query_has_item_or_text_filters
+            && matches!(query.sort_by, BrowseSortField::Added | BrowseSortField::Size)
+        {
+            let total = target_q.clone().count(conn).await?;
+            if total == 0 {
+                return Ok(empty_browse_response(&query));
+            }
+            let page = query.page.unwrap_or(1).max(1);
+            let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+            let offset = (page - 1).saturating_mul(page_size);
+
+            let ordered_q = match (query.sort_by, query.sort_dir) {
+                (BrowseSortField::Added, SortDirection::Asc) => target_q
+                    .order_by_asc(version_targets::Column::CreatedAt)
+                    .order_by_asc(version_targets::Column::Id),
+                (BrowseSortField::Added, SortDirection::Desc) => target_q
+                    .order_by_desc(version_targets::Column::CreatedAt)
+                    .order_by_desc(version_targets::Column::Id),
+                (BrowseSortField::Size, SortDirection::Asc) => target_q
+                    .order_by_asc(version_targets::Column::TotalSizeBytes)
+                    .order_by_asc(version_targets::Column::Id),
+                (BrowseSortField::Size, SortDirection::Desc) => target_q
+                    .order_by_desc(version_targets::Column::TotalSizeBytes)
+                    .order_by_desc(version_targets::Column::Id),
+                _ => unreachable!(),
+            };
+
+            let page_targets = ordered_q.offset(offset).limit(page_size).all(conn).await?;
+            let page_item_ids: Vec<i64> = page_targets
+                .iter()
+                .map(|t| t.media_item_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let item_map = fetch_media_items_by_ids(conn, &page_item_ids).await?;
+
+            let items: Vec<BrowseTargetCard> = page_targets
+                .into_iter()
+                .filter_map(|t| {
+                    let item = item_map.get(&t.media_item_id)?;
+                    let item_mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
+                    Some(BrowseTargetCard {
+                        version_target_id: VersionTargetId::new(t.id),
+                        media_item_id: MediaItemId::new(item.id),
+                        library_id: LibraryId::new(t.library_id),
+                        media_type: item_mt,
+                        title: item.title.clone(),
+                        sort_title: item.sort_title.clone(),
+                        year: item.year,
+                        status: item.status.clone(),
+                        poster_url: item.poster_url.clone(),
+                        label: t.label,
+                        monitored: t.monitored,
+                        quality_profile_id: t.quality_profile_id.map(QualityProfileId::new),
+                        file_count: t.file_count,
+                        total_size_bytes: t.total_size_bytes,
+                        monitored_episode_count: t.monitored_episode_count,
+                        available_episode_count: t.available_episode_count,
+                        missing_monitored_count: t.missing_monitored_count,
+                        best_resolution: t.best_resolution,
+                        best_hdr: t.best_hdr,
+                        cutoff_met: t.cutoff_met,
+                        created_at: t.created_at.with_timezone(&Utc),
+                    })
+                })
+                .collect();
+            let has_more = (offset + items.len() as u64) < total;
+            return Ok(LibraryBrowseResponse {
+                items,
+                total,
+                page,
+                page_size,
+                has_more,
+                facets: None,
+                scrubber: None,
+            });
         }
 
         let mut target_rows = target_q.all(conn).await?;

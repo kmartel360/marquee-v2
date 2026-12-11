@@ -203,7 +203,7 @@ export function createAppRouter() {
     }
 
     const shell = useShellStore();
-    if (shell.libraries.length === 0 && !shell.sseConnected && !shell.sseConnecting) {
+    if (!shell.telemetryInitialized) {
       void shell.initShellTelemetry();
     }
     useJobsStore().wire();

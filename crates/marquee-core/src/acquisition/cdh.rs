@@ -1833,10 +1833,15 @@ impl JobHandler for ProwlarrSyncJobHandler {
         }
         ctx.report_progress(0, 1, Some("Syncing indexers & clients from Prowlarr".to_string()))
             .await?;
+        let sync_indexers = ctx.payload.get("sync_indexers").and_then(Value::as_bool);
+        let sync_download_clients = ctx
+            .payload
+            .get("sync_download_clients")
+            .and_then(Value::as_bool);
         let summary = ctx
             .runtime
             .acquisition
-            .sync_prowlarr(None, None, None, None)
+            .sync_prowlarr(None, None, sync_indexers, sync_download_clients)
             .await?;
         tracing::info!(
             indexers_created = summary.indexers_created,

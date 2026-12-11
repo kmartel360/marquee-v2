@@ -74,7 +74,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check dependencies (cargo-deny)
-        run: cargo deny check bans advisories sources
+        run: cargo deny check bans advisories sources licenses
 
       - name: Clippy & Cargo nextest (SQLite)
         run: |

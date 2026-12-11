@@ -109,6 +109,7 @@ export const useShellStore = defineStore('shell', () => {
   const queueEndpointSupported = ref(true);
   const unmatchedEndpointSupported = ref(true);
   const healthEndpointSupported = ref(true);
+  const telemetryInitialized = ref(false);
 
   let eventSource: EventSource | null = null;
   const emitter = new SseEmitter();
@@ -313,6 +314,8 @@ export const useShellStore = defineStore('shell', () => {
   );
 
   async function initShellTelemetry(): Promise<void> {
+    if (telemetryInitialized.value) return;
+    telemetryInitialized.value = true;
     await Promise.all([refreshLibraries(), refreshQueueAndUnmatched(), refreshHealth()]);
     connectSse();
     queuePoll.resume();
@@ -320,9 +323,13 @@ export const useShellStore = defineStore('shell', () => {
   }
 
   function teardownShellTelemetry(): void {
+    telemetryInitialized.value = false;
     disconnectSse();
     queuePoll.pause();
     healthPoll.pause();
+    queueEndpointSupported.value = true;
+    unmatchedEndpointSupported.value = true;
+    healthEndpointSupported.value = true;
     libraries.value = [];
     virtualLibraries.value = [];
     healthIssues.value = [];
@@ -347,6 +354,7 @@ export const useShellStore = defineStore('shell', () => {
     highestHealthSeverity,
     sseConnected,
     sseConnecting,
+    telemetryInitialized,
     healthForPrefix,
     toggleCollapsed,
     setMobileDrawer,

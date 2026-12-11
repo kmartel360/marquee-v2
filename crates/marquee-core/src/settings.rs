@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroize;
 
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text, validate_base_url};
+use marquee_integrations::http::{
+    HttpClientFactory, redact_urls_in_text, same_url_origin, validate_base_url,
+};
 use marquee_integrations::metadata::{
-    AnimeClient, TmdbClient, TmdbPreferences, TmdbTestOutcome, TvMazeClient, TvdbClient,
-    TvdbTestOutcome,
+    AnimeClient, DEFAULT_TMDB_BASE_URL, DEFAULT_TVDB_BASE_URL, TmdbClient, TmdbPreferences,
+    TmdbTestOutcome, TvMazeClient, TvdbClient, TvdbTestOutcome,
 };
 
 use crate::config_store::ConfigStore;
@@ -670,10 +672,7 @@ impl SettingsService {
             .unwrap_or_default())
     }
 
-    pub async fn update_automation(
-        &self,
-        input: AutomationSettings,
-    ) -> Result<AutomationSettings, CoreError> {
+    fn validate_automation(input: &AutomationSettings) -> Result<(), CoreError> {
         if input.rss_sync_interval_minutes < 5 || input.rss_sync_interval_minutes > 1440 {
             return Err(CoreError::validation(
                 "rss_sync_interval_minutes must be between 5 and 1440",
@@ -700,6 +699,14 @@ impl SettingsService {
                 Some("max_concurrent_downloads"),
             ));
         }
+        Ok(())
+    }
+
+    pub async fn update_automation(
+        &self,
+        input: AutomationSettings,
+    ) -> Result<AutomationSettings, CoreError> {
+        Self::validate_automation(&input)?;
         self.config
             .set_json(CONFIG_KEY_AUTOMATION, &input, SCHEMA_VERSION)
             .await?;
@@ -731,6 +738,7 @@ impl SettingsService {
         &self,
         mut input: UpdateAutomationSettingsInput,
     ) -> Result<AutomationSettingsView, CoreError> {
+        Self::validate_automation(&input.settings)?;
         if let Some(ref url) = input.settings.cross_seed_webhook_url {
             let trimmed = url.trim().to_string();
             if trimmed.is_empty() {
@@ -743,17 +751,26 @@ impl SettingsService {
                 );
             }
         }
-        let saved = self.update_automation(input.settings).await?;
         let mut secrets = self.get_automation_secrets().await?;
         if let Some(raw) = input.cross_seed_api_key {
             let trimmed = raw.trim().to_string();
             secrets.cross_seed_api_key = (!trimmed.is_empty()).then_some(trimmed);
             self.config
-                .set_secret_json(CONFIG_KEY_AUTOMATION_SECRETS, &secrets, SCHEMA_VERSION)
+                .set_json_and_secret_json(
+                    CONFIG_KEY_AUTOMATION,
+                    &input.settings,
+                    CONFIG_KEY_AUTOMATION_SECRETS,
+                    &secrets,
+                    SCHEMA_VERSION,
+                )
+                .await?;
+        } else {
+            self.config
+                .set_json(CONFIG_KEY_AUTOMATION, &input.settings, SCHEMA_VERSION)
                 .await?;
         }
         Ok(AutomationSettingsView {
-            settings: saved,
+            settings: input.settings,
             has_cross_seed_api_key: secrets
                 .cross_seed_api_key
                 .as_deref()
@@ -797,8 +814,19 @@ impl SettingsService {
 
     pub async fn update_metadata(
         &self,
-        input: UpdateMetadataSettingsInput,
+        mut input: UpdateMetadataSettingsInput,
     ) -> Result<MetadataSettingsView, CoreError> {
+        input.settings.tmdb_base_url = input.settings.tmdb_base_url.trim().to_string();
+        if !input.settings.tmdb_base_url.is_empty() {
+            input.settings.tmdb_base_url = validate_base_url(&input.settings.tmdb_base_url, "")
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")))?;
+        }
+        input.settings.tvdb_base_url = input.settings.tvdb_base_url.trim().to_string();
+        if !input.settings.tvdb_base_url.is_empty() {
+            input.settings.tvdb_base_url = validate_base_url(&input.settings.tvdb_base_url, "")
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")))?;
+        }
+
         let mut secrets = self.get_metadata_secrets().await?;
         let mut secrets_changed = false;
         if let Some(raw) = input.tmdb_api_key {
@@ -818,12 +846,19 @@ impl SettingsService {
         }
         if secrets_changed {
             self.config
-                .set_secret_json(CONFIG_KEY_METADATA_SECRETS, &secrets, SCHEMA_VERSION)
+                .set_json_and_secret_json(
+                    CONFIG_KEY_METADATA,
+                    &input.settings,
+                    CONFIG_KEY_METADATA_SECRETS,
+                    &secrets,
+                    SCHEMA_VERSION,
+                )
+                .await?;
+        } else {
+            self.config
+                .set_json(CONFIG_KEY_METADATA, &input.settings, SCHEMA_VERSION)
                 .await?;
         }
-        self.config
-            .set_json(CONFIG_KEY_METADATA, &input.settings, SCHEMA_VERSION)
-            .await?;
 
         Ok(MetadataSettingsView {
             settings: input.settings,
@@ -876,18 +911,31 @@ impl SettingsService {
     ) -> Result<TmdbTestOutcome, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
-        let key = override_api_key
+        let explicit_key = override_api_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .map(str::to_string);
+        let using_saved_secret = explicit_key.is_none();
+        let key = explicit_key
             .or(secrets.tmdb_api_key.clone())
             .ok_or_else(|| {
                 CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
             })?;
-        let base_url = override_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(meta.settings.tmdb_base_url.trim());
+        let override_url = override_base_url.map(str::trim).filter(|s| !s.is_empty());
+        if using_saved_secret && let Some(candidate_url) = override_url {
+            let saved_effective = if meta.settings.tmdb_base_url.trim().is_empty() {
+                DEFAULT_TMDB_BASE_URL
+            } else {
+                meta.settings.tmdb_base_url.trim()
+            };
+            if !same_url_origin(candidate_url, saved_effective) {
+                return Err(CoreError::validation(
+                    "Refusing to send stored TMDB API key to a different base URL origin; provide api_key explicitly",
+                    Some("tmdb_base_url"),
+                ));
+            }
+        }
+        let base_url = override_url.unwrap_or(meta.settings.tmdb_base_url.trim());
         let prefs = TmdbPreferences {
             language: meta.settings.language,
             region: meta.settings.region,
@@ -918,23 +966,41 @@ impl SettingsService {
     ) -> Result<TvdbTestOutcome, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
-        let key = override_api_key
+        let explicit_key = override_api_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .map(str::to_string);
+        let explicit_pin = override_pin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let using_saved_secret = explicit_key.is_none()
+            || (explicit_pin.is_none()
+                && secrets
+                    .tvdb_pin
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()));
+        let key = explicit_key
             .or(secrets.tvdb_api_key.clone())
             .ok_or_else(|| {
                 CoreError::validation("TVDB API key is not configured", Some("tvdb_api_key"))
             })?;
-        let pin = override_pin
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(secrets.tvdb_pin.clone());
-        let base_url = override_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(meta.settings.tvdb_base_url.trim());
+        let pin = explicit_pin.or(secrets.tvdb_pin.clone());
+        let override_url = override_base_url.map(str::trim).filter(|s| !s.is_empty());
+        if using_saved_secret && let Some(candidate_url) = override_url {
+            let saved_effective = if meta.settings.tvdb_base_url.trim().is_empty() {
+                DEFAULT_TVDB_BASE_URL
+            } else {
+                meta.settings.tvdb_base_url.trim()
+            };
+            if !same_url_origin(candidate_url, saved_effective) {
+                return Err(CoreError::validation(
+                    "Refusing to send stored TVDB credentials to a different base URL origin; provide api_key explicitly",
+                    Some("tvdb_base_url"),
+                ));
+            }
+        }
+        let base_url = override_url.unwrap_or(meta.settings.tvdb_base_url.trim());
         let client = TvdbClient::new(
             self.http.clone(),
             base_url,

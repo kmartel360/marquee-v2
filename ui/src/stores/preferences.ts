@@ -26,7 +26,15 @@ export const usePreferencesStore = defineStore('preferences', () => {
   const syncState = ref<'idle' | 'saving' | 'synced' | 'local'>('idle');
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: Promise<boolean> | null = null;
+  let pendingResolvers: Array<(ok: boolean) => void> = [];
   const listeners = new Set<(doc: PrefsDoc) => void>();
+
+  function resolvePending(ok: boolean): void {
+    if (pendingResolvers.length === 0) return;
+    const resolvers = pendingResolvers;
+    pendingResolvers = [];
+    for (const resolve of resolvers) resolve(ok);
+  }
 
   async function load(): Promise<PrefsDoc> {
     try {
@@ -59,16 +67,19 @@ export const usePreferencesStore = defineStore('preferences', () => {
     const body = JSON.parse(JSON.stringify(doc.value)) as PrefsDoc;
     if (JSON.stringify(body).length > MAX_PREFS_BYTES) {
       syncState.value = 'local';
+      resolvePending(false);
       return false;
     }
     syncState.value = 'saving';
     pending = apiFetch<unknown>('/api/v1/auth/me/preferences', { method: 'PUT', body })
       .then(() => {
         syncState.value = 'synced';
+        resolvePending(true);
         return true;
       })
       .catch(() => {
         syncState.value = 'local';
+        resolvePending(false);
         return false;
       });
     return pending;
@@ -85,8 +96,9 @@ export const usePreferencesStore = defineStore('preferences', () => {
     if (immediate) return flush();
     if (timer) clearTimeout(timer);
     return new Promise((resolve) => {
+      pendingResolvers.push(resolve);
       timer = setTimeout(() => {
-        void flush().then(resolve);
+        void flush();
       }, PUT_DEBOUNCE_MS);
     });
   }
@@ -95,6 +107,7 @@ export const usePreferencesStore = defineStore('preferences', () => {
     if (timer) clearTimeout(timer);
     timer = null;
     pending = null;
+    resolvePending(false);
     doc.value = {};
     loaded.value = false;
     syncState.value = 'idle';

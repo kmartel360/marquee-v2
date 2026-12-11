@@ -126,5 +126,9 @@ export const useJobsStore = defineStore('jobs', () => {
     return activeScans.value.find((j) => j.libraryId === String(libraryId)) ?? null;
   }
 
-  return { jobs, wire, hydrateRunning, track, get, activeScans, activeScanForLibrary };
+  function reset(): void {
+    jobs.value = {};
+  }
+
+  return { jobs, wire, hydrateRunning, track, get, activeScans, activeScanForLibrary, reset };
 });

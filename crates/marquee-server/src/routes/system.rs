@@ -282,8 +282,12 @@ async fn system_status(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<SystemStatusResponse>, ApiError> {
     principal.require_permission("library.view")?;
-    let st = state.runtime.system.status().await;
-    Ok(Json(st.into()))
+    let mut st: SystemStatusResponse = state.runtime.system.status().await.into();
+    if !principal.has_permission("system.settings") {
+        st.config_dir = String::new();
+        st.secret_key_source = "restricted".to_string();
+    }
+    Ok(Json(st))
 }
 
 #[utoipa::path(

@@ -751,13 +751,19 @@ impl TargetService {
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
 
-        if delete_files {
+        let disk_plan = if delete_files {
             let mm_cfg = load_media_management_config(&self.config_store).await?;
-            let deletions = self
-                .collect_disk_deletions_for_media(id)
-                .await?;
-            delete_disk_files(&mm_cfg, deletions).await?;
-        }
+            if mm_cfg.read_only_mode {
+                return Err(CoreError::Forbidden(
+                    "Read-Only Safe Mode is enabled; deleting media files from disk is blocked"
+                        .to_string(),
+                ));
+            }
+            let deletions = self.collect_disk_deletions_for_media(id).await?;
+            Some((mm_cfg, deletions))
+        } else {
+            None
+        };
 
         self.db
             .write_tx(|tx| {
@@ -782,6 +788,10 @@ impl TargetService {
             })
             .await?;
 
+        if let Some((mm_cfg, deletions)) = disk_plan {
+            delete_disk_files(&mm_cfg, deletions).await?;
+        }
+
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: id,
             reason: "media.deleted".to_string(),
@@ -797,13 +807,19 @@ impl TargetService {
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
 
-        if delete_files {
+        let disk_plan = if delete_files {
             let mm_cfg = load_media_management_config(&self.config_store).await?;
-            let deletions = self
-                .collect_disk_deletions_for_target(id)
-                .await?;
-            delete_disk_files(&mm_cfg, deletions).await?;
-        }
+            if mm_cfg.read_only_mode {
+                return Err(CoreError::Forbidden(
+                    "Read-Only Safe Mode is enabled; deleting media files from disk is blocked"
+                        .to_string(),
+                ));
+            }
+            let deletions = self.collect_disk_deletions_for_target(id).await?;
+            Some((mm_cfg, deletions))
+        } else {
+            None
+        };
 
         let media_item_id = self
             .db
@@ -837,10 +853,15 @@ impl TargetService {
                     if remaining == 0 {
                         media_items::Entity::delete_by_id(item_id).exec(tx).await?;
                     }
+
                     Ok::<_, CoreError>(MediaItemId::new(item_id))
                 })
             })
             .await?;
+
+        if let Some((mm_cfg, deletions)) = disk_plan {
+            delete_disk_files(&mm_cfg, deletions).await?;
+        }
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id,

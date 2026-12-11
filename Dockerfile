@@ -35,7 +35,7 @@ FROM chef AS rust-builder
 COPY --from=planner /src/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo chef cook --release --bin marquee --recipe-path recipe.json
+    cargo chef cook --release --locked --bin marquee --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
@@ -43,7 +43,7 @@ COPY --from=ui-builder /src/ui/dist ./ui/dist
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release --bin marquee
+    cargo build --release --locked --bin marquee
 
 # -----------------------------------------------------------------------------
 # Stage 4: Minimal cross-platform runtime (non-root PUID/PGID, /config, TZ)

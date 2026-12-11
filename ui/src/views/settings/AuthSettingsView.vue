@@ -115,7 +115,11 @@ const tabs = [
   { id: 'forward', label: 'Forward-Auth' },
 ];
 
+let isDisposed = false;
+let plexSessionSeq = 0;
+
 function stopPlexPolling(): void {
+  plexSessionSeq += 1;
   if (plexTimer) {
     clearInterval(plexTimer);
     plexTimer = null;
@@ -123,7 +127,10 @@ function stopPlexPolling(): void {
   plexPolling.value = false;
 }
 
-onBeforeUnmount(stopPlexPolling);
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPlexPolling();
+});
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -171,16 +178,24 @@ watch(activeTab, (tab) => {
 
 async function beginPlexDiscovery(): Promise<void> {
   stopPlexPolling();
+  const seq = plexSessionSeq;
   error.value = '';
   feedback.value = '';
   plexPolling.value = true;
   try {
     const pin = await startPlexPin();
+    if (isDisposed || seq !== plexSessionSeq) {
+      return;
+    }
     plexAuthUrl.value = pin.auth_url;
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
     plexTimer = setInterval(async () => {
+      if (isDisposed || seq !== plexSessionSeq) {
+        stopPlexPolling();
+        return;
+      }
       if (Date.now() - startedAt > 180_000) {
         stopPlexPolling();
         error.value = 'Plex sign-in timed out.';

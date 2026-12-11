@@ -12,7 +12,7 @@ FROM ubuntu:26.04
 LABEL org.opencontainers.image.title="Marquee v2 CI Runner Image" \
       org.opencontainers.image.description="Pre-baked Ubuntu 26.04 CI environment for Marquee v2 (Rust, Node 24, cargo-deny, cargo-nextest, Trivy)" \
       org.opencontainers.image.source="https://github.com/kmartel360/marquee-v2" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_HOME=/usr/local/rustup \

@@ -6,6 +6,13 @@ PGID="${PGID:-1000}"
 UMASK="${UMASK:-022}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 
+case "$PUID" in
+    ''|*[!0-9]*) echo "Invalid PUID: $PUID (expected non-negative integer)" >&2; exit 1 ;;
+esac
+case "$PGID" in
+    ''|*[!0-9]*) echo "Invalid PGID: $PGID (expected non-negative integer)" >&2; exit 1 ;;
+esac
+
 umask "$UMASK"
 mkdir -p "$CONFIG_DIR"
 
@@ -18,7 +25,7 @@ if [ "$(id -u)" = "0" ]; then
         usermod -o -u "$PUID" marquee
     fi
 
-    chown "$PUID:$PGID" "$CONFIG_DIR"
+    chown -R "$PUID:$PGID" "$CONFIG_DIR"
     exec gosu marquee:marquee /usr/local/bin/marquee "$@"
 fi
 

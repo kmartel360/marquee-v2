@@ -23,8 +23,8 @@ use marquee_integrations::http::{
     is_blocked_metadata_ip, redact_urls_in_text, reject_cloud_metadata_url,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -764,6 +764,12 @@ impl AcquisitionService {
                 let info_hash_opt = info_hash_opt.clone();
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
+                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
+                        let _ = version_targets::Entity::find_by_id(target.id)
+                            .lock_exclusive()
+                            .one(tx)
+                            .await?;
+                    }
                     let existing_pending = pending_delayed_grabs::Entity::find()
                         .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target.id))
                         .filter(

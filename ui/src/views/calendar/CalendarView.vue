@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   ArrowUpRight,
@@ -168,13 +168,26 @@ async function loadCalendar(): Promise<void> {
   }
 }
 
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+onBeforeUnmount(() => {
+  if (copyResetTimer) {
+    clearTimeout(copyResetTimer);
+    copyResetTimer = null;
+  }
+});
+
 async function copyIcalUrl(): Promise<void> {
   const rel = calendarFeedUrl({ include_unmonitored: includeUnmonitored.value });
   const full = typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel;
   const ok = await copyToClipboard(full);
   if (ok) {
     copiedIcal.value = true;
-    setTimeout(() => (copiedIcal.value = false), 2000);
+    if (copyResetTimer) clearTimeout(copyResetTimer);
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = null;
+      copiedIcal.value = false;
+    }, 2000);
   }
 }
 

@@ -16,7 +16,7 @@ use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
     DownloadClientView, EnqueueJobRequest, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest,
     IndexerView, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_RSS_SYNC,
-    PendingDelayedGrabView, ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult,
+    PendingDelayedGrabView, ProwlarrConfigView, ProwlarrTestResult,
     QueueEntryView, RemotePathMappingView, SaveDownloadClientInput, SaveIndexerInput,
     SaveProwlarrConfigInput, SaveRemotePathMappingInput, TargetSearchResult, TrackedDownloadView,
 };
@@ -1619,27 +1619,6 @@ impl From<ProwlarrTestResult> for ProwlarrTestResponse {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ProwlarrSyncResponse {
-    pub indexers_created: usize,
-    pub indexers_updated: usize,
-    pub download_clients_created: usize,
-    pub download_clients_updated: usize,
-    pub warnings: Vec<String>,
-}
-
-impl From<ProwlarrSyncSummary> for ProwlarrSyncResponse {
-    fn from(v: ProwlarrSyncSummary) -> Self {
-        Self {
-            indexers_created: v.indexers_created,
-            indexers_updated: v.indexers_updated,
-            download_clients_created: v.download_clients_created,
-            download_clients_updated: v.download_clients_updated,
-            warnings: v.warnings,
-        }
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/downloads/clients/test",
@@ -1793,25 +1772,31 @@ async fn test_prowlarr(
     tag = "Indexers",
     request_body = ProwlarrActionBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Prowlarr sync summary", body = ProwlarrSyncResponse))
+    responses((status = 202, description = "Prowlarr sync job queued", body = AsyncJobAcceptedResponse))
 )]
 async fn sync_prowlarr(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
     Json(body): Json<ProwlarrActionBody>,
-) -> Result<Json<ProwlarrSyncResponse>, ApiError> {
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
-    let summary = state
+    let enqueued = state
         .runtime
-        .acquisition
-        .sync_prowlarr(
-            body.base_url.as_deref(),
-            body.api_key.as_deref(),
-            body.sync_indexers,
-            body.sync_download_clients,
-        )
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: marquee_core::JOB_PROWLARR_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some("prowlarr_sync".to_string()),
+            priority: 10,
+            payload: json!({
+                "sync_indexers": body.sync_indexers,
+                "sync_download_clients": body.sync_download_clients,
+            }),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
         .await?;
-    Ok(Json(summary.into()))
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {

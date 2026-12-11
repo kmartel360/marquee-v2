@@ -273,6 +273,8 @@ onClickOutside(containerRef, () => {
   activeIndex.value = -1;
 });
 
+let autofocusTimer: ReturnType<typeof setTimeout> | null = null;
+
 onBeforeUnmount(() => {
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', handleGlobalShortcut);
@@ -280,13 +282,24 @@ onBeforeUnmount(() => {
   if (abortController) {
     abortController.abort();
   }
+  if (autofocusTimer) {
+    clearTimeout(autofocusTimer);
+    autofocusTimer = null;
+  }
 });
 
 watch(
   () => props.autofocus,
   (focus) => {
+    if (autofocusTimer) {
+      clearTimeout(autofocusTimer);
+      autofocusTimer = null;
+    }
     if (focus) {
-      setTimeout(() => inputRef.value?.focus(), 0);
+      autofocusTimer = setTimeout(() => {
+        autofocusTimer = null;
+        inputRef.value?.focus();
+      }, 0);
     }
   },
   { immediate: true },

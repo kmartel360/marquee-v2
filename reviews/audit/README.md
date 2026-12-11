@@ -31,11 +31,11 @@ Use `AUD-B{batch}-{seq}` (e.g. `AUD-B0-001`, `AUD-B1-001`) so findings are uniqu
 | **0** | Automated Baseline (Clippy, Tests, Deps, UI, OpenAPI) | [batch-00-baseline.md](./batch-00-baseline.md) | **Done** | 0 | 1 | 1 | 2 |
 | **1** | Security Perimeter, Auth, Crypto & RBAC | [batch-01-security-auth-rbac.md](./batch-01-security-auth-rbac.md) | **Fixed** | 0 | 2 | 7 | 4 |
 | **2** | Database Layer, Migrations & Concurrency (`marquee-db`) | [batch-02-database.md](./batch-02-database.md) | **Fixed** | 0 | 0 | 2 | 4 |
-| **3** | Pure Domain Logic (`marquee-domain`) | [batch-03-domain.md](./batch-03-domain.md) | **Done** | 0 | 1 | 3 | 2 |
+| **3** | Pure Domain Logic (`marquee-domain`) | [batch-03-domain.md](./batch-03-domain.md) | **Fixed** | 0 | 1 | 3 | 2 |
 | **4** | External Integrations & Resilience (`marquee-integrations`) | [batch-04-integrations.md](./batch-04-integrations.md) | **Fixed** | 0 | 0 | 3 | 4 |
 | **5** | Core Runtime, Jobs, Outbox & Filesystem Pipeline | [batch-05-core-runtime-fs.md](./batch-05-core-runtime-fs.md) | **Fixed** | 0 | 1 | 4 | 3 |
-| **6** | Core Domain Services & Acquisition | [batch-06-core-services-acquisition.md](./batch-06-core-services-acquisition.md) | Pending | - | - | - | - |
-| **7** | HTTP API (`/api/v1/*`) & Arr v3 Bridge | [batch-07-api-and-arr-v3.md](./batch-07-api-and-arr-v3.md) | Pending | - | - | - | - |
-| **8** | Frontend Plumbing (API, Stores, Router, Composables) | [batch-08-ui-plumbing.md](./batch-08-ui-plumbing.md) | Pending | - | - | - | - |
-| **9** | Frontend Views & Components | [batch-09-ui-views-components.md](./batch-09-ui-views-components.md) | Pending | - | - | - | - |
-| **10** | Deployment, Docker, Config & Prior Review Continuity | [batch-10-deployment-config.md](./batch-10-deployment-config.md) | Pending | - | - | - | - |
+| **6** | Core Domain Services & Acquisition | [batch-06-core-services-acquisition.md](./batch-06-core-services-acquisition.md) | **Fixed** | 0 | 2 | 6 | 1 |
+| **7** | HTTP API (`/api/v1/*`) & Arr v3 Bridge | [batch-07-api-and-arr-v3.md](./batch-07-api-and-arr-v3.md) | **Fixed** | 0 | 0 | 3 | 1 |
+| **8** | Frontend Plumbing (API, Stores, Router, Composables) | [batch-08-ui-plumbing.md](./batch-08-ui-plumbing.md) | **Fixed** | 0 | 0 | 2 | 2 |
+| **9** | Frontend Views & Components | [batch-09-ui-views-components.md](./batch-09-ui-views-components.md) | **Fixed** | 0 | 2 | 4 | 2 |
+| **10** | Deployment, Docker, Config & Prior Review Continuity | [batch-10-deployment-config.md](./batch-10-deployment-config.md) | **Fixed** | 0 | 0 | 2 | 3 |

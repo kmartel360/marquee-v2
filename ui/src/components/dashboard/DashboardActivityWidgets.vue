@@ -12,6 +12,7 @@ import {
   type SystemHealthIssue,
 } from '@/api/system';
 import type { DashboardWidgetId } from '@/stores/dashboard';
+import { errorMessage } from '@/lib/api';
 import { episodeCode, formatBytes, formatDuration, formatRelative, formatShortDate, formatSpeed } from '@/lib/format';
 
 const props = defineProps<{
@@ -33,6 +34,7 @@ const emit = defineEmits<{
 
 const triageTab = ref<'missing' | 'upgrades'>('missing');
 const runningTask = ref<string | null>(null);
+const scheduleError = ref('');
 
 const activeQueueItems = computed(() =>
   props.queue
@@ -52,9 +54,12 @@ function eventToneClass(type: string): string {
 async function triggerSchedule(taskKey: string): Promise<void> {
   if (!props.canManageSystem || runningTask.value) return;
   runningTask.value = taskKey;
+  scheduleError.value = '';
   try {
     await runSchedule(taskKey);
     emit('refresh');
+  } catch (err) {
+    scheduleError.value = errorMessage(err, `Failed to start "${taskKey}".`);
   } finally {
     runningTask.value = null;
   }
@@ -302,6 +307,13 @@ async function triggerSchedule(taskKey: string): Promise<void> {
 
   <!-- Background Tasks -->
   <div v-else-if="widgetId === 'activity'" class="space-y-2">
+    <div
+      v-if="scheduleError"
+      role="alert"
+      class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
+    >
+      {{ scheduleError }}
+    </div>
     <div v-if="schedules.length === 0" class="py-6 text-center text-xs text-muted font-mono">
       No scheduled tasks available.
     </div>

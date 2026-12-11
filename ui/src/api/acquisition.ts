@@ -51,7 +51,6 @@ export type ProwlarrConfigResponse = Schema<'ProwlarrConfigResponse'>;
 export type SaveProwlarrConfigBody = Schema<'SaveProwlarrConfigBody'>;
 export type ProwlarrActionBody = Schema<'ProwlarrActionBody'>;
 export type ProwlarrTestResponse = Schema<'ProwlarrTestResponse'>;
-export type ProwlarrSyncResponse = Schema<'ProwlarrSyncResponse'>;
 
 export type RemoveQueueItemOptions = NonNullable<
   QueryParams<Operation<'/api/v1/downloads/queue/{client_id}/{external_id}', 'delete'>>
@@ -111,8 +110,8 @@ export function testProwlarr(body: ProwlarrActionBody = {}): Promise<ProwlarrTes
   return api.post('/api/v1/indexers/prowlarr/test', { body });
 }
 
-export function syncProwlarr(body: ProwlarrActionBody = {}): Promise<ProwlarrSyncResponse> {
-  return api.post('/api/v1/indexers/prowlarr/sync', { body, timeoutMs: 120_000 });
+export function syncProwlarr(body: ProwlarrActionBody = {}): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/indexers/prowlarr/sync', { body });
 }
 
 /**
