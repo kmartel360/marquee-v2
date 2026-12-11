@@ -372,7 +372,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     let profile = runtime
         .quality
         .create_profile(SaveQualityProfileInput {
-            name: "HD-1080p".to_string(),
+            name: "Test HD-1080p".to_string(),
             media_type: VirtualMediaType::Any,
             mode: ProfileMode::Advanced,
             upgrade_allowed: true,
