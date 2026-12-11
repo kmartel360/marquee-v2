@@ -8,7 +8,9 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Save,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -32,6 +34,11 @@ import {
   type ProfileSyncSourceResponse,
 } from '@/api/quality';
 import { createApiKey } from '@/api/security';
+import {
+  getAutomationSettings,
+  putAutomationSettings,
+  type AutomationSettingsDto,
+} from '@/api/settings';
 import { ApiClientError, resolveBasePath } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 
@@ -294,6 +301,50 @@ const savingBadGroups = ref(false);
 const refreshingBadGroups = ref(false);
 const showBadGroupsList = ref(false);
 
+// ── SeaDex Anime Scoring & Community Bad Groups Master Toggle ──────────────
+const automationBase = ref<AutomationSettingsDto | null>(null);
+const savingScoring = ref(false);
+const scoringForm = reactive({
+  bad_groups_enabled: true,
+  seadex_enabled: true,
+  seadex_best_bonus: 2000,
+  seadex_preferred_bonus: 1000,
+});
+
+async function loadScoringSettings(): Promise<void> {
+  try {
+    const auto = await getAutomationSettings();
+    automationBase.value = auto;
+    scoringForm.bad_groups_enabled = auto.bad_groups_enabled;
+    scoringForm.seadex_enabled = auto.seadex_enabled;
+    scoringForm.seadex_best_bonus = auto.seadex_best_bonus;
+    scoringForm.seadex_preferred_bonus = auto.seadex_preferred_bonus;
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function saveScoringSettings(): Promise<void> {
+  savingScoring.value = true;
+  try {
+    const current = automationBase.value ?? (await getAutomationSettings());
+    const saved = await putAutomationSettings({
+      ...current,
+      bad_groups_enabled: scoringForm.bad_groups_enabled,
+      seadex_enabled: scoringForm.seadex_enabled,
+      seadex_best_bonus: scoringForm.seadex_best_bonus,
+      seadex_preferred_bonus: scoringForm.seadex_preferred_bonus,
+      cross_seed_api_key: null,
+    });
+    automationBase.value = saved;
+    emit('notify', 'SeaDex & release filtering settings saved.');
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to save scoring settings.');
+  } finally {
+    savingScoring.value = false;
+  }
+}
+
 async function loadBadGroups(): Promise<void> {
   try {
     const feed = await getBadGroupsFeed();
@@ -342,6 +393,7 @@ async function refreshBadGroups(): Promise<void> {
 
 onMounted(() => {
   void loadBadGroups();
+  void loadScoringSettings();
 });
 </script>
 
@@ -641,6 +693,51 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <!-- SeaDex Anime Scoring & Release Filtering -->
+    <form class="plate" @submit.prevent="saveScoringSettings">
+      <div class="plate-header flex-wrap gap-2">
+        <div class="flex items-center gap-2">
+          <Sparkles class="h-3.5 w-3.5 text-accent" />
+          <span class="micro-label">SEADEX ANIME SCORING &amp; RELEASE FILTERING</span>
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary" :disabled="savingScoring">
+          <Loader2 v-if="savingScoring" class="h-3.5 w-3.5 animate-spin" />
+          <Save v-else class="h-3.5 w-3.5" />
+          <span>Save Scoring</span>
+        </button>
+      </div>
+      <div class="plate-body space-y-3 text-xs">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">SeaDex Best Bonus</span>
+            <input
+              v-model.number="scoringForm.seadex_best_bonus"
+              type="number"
+              class="field font-mono text-base sm:text-sm"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">SeaDex Alt Bonus</span>
+            <input
+              v-model.number="scoringForm.seadex_preferred_bonus"
+              type="number"
+              class="field font-mono text-base sm:text-sm"
+            />
+          </label>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="scoringForm.seadex_enabled" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Enable SeaDex anime release scoring</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="scoringForm.bad_groups_enabled" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Enable Community Bad Groups filter</span>
+          </label>
+        </div>
+      </div>
+    </form>
 
     <!-- Community Bad Release Groups Feed -->
     <div v-if="badGroupsFeed" class="plate">

@@ -38,6 +38,11 @@ import {
   type NamingPreviewSet,
   type OrganizePreviewItemResponse,
 } from '@/api/mediaManagement';
+import {
+  getAutomationSettings,
+  putAutomationSettings,
+  type AutomationSettingsDto,
+} from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
@@ -62,6 +67,8 @@ const error = ref('');
 const feedback = ref('');
 
 const config = ref<MediaManagementConfig | null>(null);
+const automationBase = ref<AutomationSettingsDto | null>(null);
+const warnOnCopyFallback = ref(true);
 const hygiene = ref<HygienePolicy | null>(null);
 const blockedExtText = ref('');
 const extraExtText = ref('');
@@ -102,14 +109,19 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [cfg, hyg, exc, libs] = await Promise.all([
+    const [cfg, hyg, exc, libs, auto] = await Promise.all([
       getMediaManagementConfig(),
       getHygienePolicy(),
       listImportExclusions({ page: 1, page_size: 100 }),
       listLibraries(),
+      getAutomationSettings().catch(() => null),
     ]);
     config.value = cfg;
     extraExtText.value = cfg.extra_file_extensions.join(', ');
+    if (auto) {
+      automationBase.value = auto;
+      warnOnCopyFallback.value = auto.warn_on_copy_fallback;
+    }
     hygiene.value = hyg;
     blockedExtText.value = hyg.blocked_extensions.join(', ');
     exclusions.value = exc.items;
@@ -187,6 +199,13 @@ async function saveConfig(): Promise<void> {
         .filter(Boolean),
     };
     config.value = await putMediaManagementConfig(body);
+    if (automationBase.value && warnOnCopyFallback.value !== automationBase.value.warn_on_copy_fallback) {
+      automationBase.value = await putAutomationSettings({
+        ...automationBase.value,
+        warn_on_copy_fallback: warnOnCopyFallback.value,
+        cross_seed_api_key: null,
+      });
+    }
     await auth.refreshReadOnlyMode();
     feedback.value = 'Media management configuration saved.';
   } catch (err) {
@@ -501,6 +520,10 @@ onMounted(() => void loadAll());
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="config.use_hardlinks" type="checkbox" class="accent-[var(--accent)]" />
             <span>Use Hardlinks instead of Copy when possible</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="warnOnCopyFallback" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Warn when hardlink falls back to copy</span>
           </label>
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="config.use_ffprobe" type="checkbox" class="accent-[var(--accent)]" />

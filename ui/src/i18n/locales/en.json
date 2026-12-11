@@ -75,15 +75,15 @@
       },
       "quality": {
         "label": "Quality & Profiles",
-        "desc": "Quality definitions, profiles, custom formats, and TRaSH/Profilarr sync."
+        "desc": "Quality definitions, profiles, custom formats, SeaDex scoring, and TRaSH/Profilarr sync."
       },
       "indexers": {
         "label": "Indexers & Profiles",
-        "desc": "Newznab/Torznab indexers, RSS feeds, and release profiles."
+        "desc": "Newznab/Torznab indexers, Prowlarr sync, release & delay profiles, and RSS/search automation."
       },
       "downloads": {
         "label": "Download Clients",
-        "desc": "Download clients, remote path mappings, delay profiles, and blocklist."
+        "desc": "Download clients, remote path mappings, completed download handling, seeding, and stalled cleanup."
       },
       "mediaServers": {
         "label": "Media Servers",
@@ -91,7 +91,7 @@
       },
       "integrations": {
         "label": "External Apps",
-        "desc": "Prowlarr, Recyclarr, Cross-Seed webhooks, and Arr API bridge."
+        "desc": "*arr v3 shims, Cross-Seed webhooks, and Native API / Homepage widget."
       },
       "metadata": {
         "label": "Metadata",

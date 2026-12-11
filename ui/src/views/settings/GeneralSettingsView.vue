@@ -10,16 +10,12 @@ import {
   Loader2,
   RefreshCw,
   Save,
-  SlidersHorizontal,
 } from 'lucide-vue-next';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import {
-  getAutomationSettings,
   getGeneralSettings,
   getProxyDiagnostics,
-  putAutomationSettings,
   putGeneralSettings,
-  type AutomationSettingsDto,
   type ProxyDiagnosticsResponse,
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
@@ -47,7 +43,7 @@ const PROXY_PRESETS: ProxyPreset[] = [
     label: 'Caddy',
     cidrs: '127.0.0.1/32,172.16.0.0/12',
     tip: 'Caddy forwards standard X-Forwarded-* headers automatically.',
-    snippet: 'marquee.example.com {\n    reverse_proxy marquee:9897\n}',
+    snippet: 'marquee.example.com {\n    reverse_proxy marquee:9898\n}',
   },
   {
     id: 'traefik',
@@ -76,10 +72,9 @@ const PROXY_PRESETS: ProxyPreset[] = [
   { id: 'custom', label: 'Custom CIDRs', cidrs: '', tip: 'Enter specific trusted proxy IPs or CIDR ranges.' },
 ];
 
-const activeTab = ref<'general' | 'automation' | 'diagnostics'>('general');
+const activeTab = ref<'general' | 'diagnostics'>('general');
 const loading = ref(true);
 const savingGeneral = ref(false);
-const savingAutomation = ref(false);
 const loadingDiag = ref(false);
 const error = ref('');
 const feedback = ref('');
@@ -100,32 +95,6 @@ const general = reactive({
   analytics_enabled: false,
 });
 
-const automation = reactive<AutomationSettingsDto>({
-  rss_sync_interval_minutes: 15,
-  missing_upgrade_sweep_interval_minutes: 60,
-  cdh_interval_seconds: 60,
-  max_concurrent_downloads: 5,
-  auto_search_on_add: true,
-  auto_blocklist_on_failure: true,
-  bad_groups_enabled: true,
-  seadex_enabled: true,
-  seadex_best_bonus: 2000,
-  seadex_preferred_bonus: 1000,
-  stalled_cleanup_enabled: false,
-  max_stalled_mins: 180,
-  max_metadata_mins: 60,
-  sweep_batch_size: 25,
-  sweep_cooldown_hours: 24,
-  max_auto_grabs_per_hour: 10,
-  default_seed_ratio_limit: null,
-  default_seed_time_limit_mins: null,
-  protocol_preference: 'none',
-  broadcast_pre_air_guard_enabled: true,
-  warn_on_copy_fallback: true,
-  cross_seed_webhook_url: null,
-  has_cross_seed_api_key: false,
-});
-
 const activePreset = computed(
   () => PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ?? PROXY_PRESETS[PROXY_PRESETS.length - 1]!,
 );
@@ -133,12 +102,11 @@ const activePreset = computed(
 const effectiveOrigin = computed(() => {
   const configured = general.public_url.trim().replace(/\/+$/, '');
   if (configured) return configured;
-  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9897';
+  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9898';
 });
 
 const tabs = computed(() => [
   { id: 'general', label: 'Instance & Reverse Proxy', icon: Globe },
-  { id: 'automation', label: 'Automation & Scoring', icon: SlidersHorizontal },
   { id: 'diagnostics', label: 'Proxy Diagnostics', icon: Activity },
 ]);
 
@@ -183,16 +151,14 @@ async function load(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [g, a, d] = await Promise.all([
+    const [g, d] = await Promise.all([
       getGeneralSettings(),
-      getAutomationSettings(),
       getProxyDiagnostics().catch(() => null),
     ]);
     Object.assign(general, g);
     trustedProxiesText.value = (g.trusted_proxies ?? []).join(',');
     const matched = PROXY_PRESETS.find((p) => p.cidrs && p.cidrs === trustedProxiesText.value);
     selectedPreset.value = !trustedProxiesText.value ? 'direct' : matched ? matched.id : 'custom';
-    Object.assign(automation, a);
     diagnostics.value = d;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load general settings.';
@@ -225,32 +191,6 @@ async function saveGeneral(): Promise<void> {
   }
 }
 
-async function saveAutomation(): Promise<void> {
-  savingAutomation.value = true;
-  error.value = '';
-  feedback.value = '';
-  try {
-    const saved = await putAutomationSettings({
-      ...automation,
-      default_seed_ratio_limit:
-        automation.default_seed_ratio_limit != null && Number.isFinite(Number(automation.default_seed_ratio_limit))
-          ? Number(automation.default_seed_ratio_limit)
-          : null,
-      default_seed_time_limit_mins:
-        automation.default_seed_time_limit_mins != null && Number.isFinite(Number(automation.default_seed_time_limit_mins))
-          ? Math.trunc(Number(automation.default_seed_time_limit_mins))
-          : null,
-      cross_seed_api_key: null,
-    });
-    Object.assign(automation, saved);
-    feedback.value = 'Automation settings saved.';
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save automation settings.';
-  } finally {
-    savingAutomation.value = false;
-  }
-}
-
 watch(activeTab, (tab) => {
   if (tab === 'diagnostics') void loadDiagnostics();
 });
@@ -261,7 +201,7 @@ onMounted(() => void load());
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
     <p class="text-sm text-muted">
-      Instance identity, reverse-proxy trust configuration, live header diagnostics, and background automation controls.
+      Instance identity, public URL subpath routing, reverse-proxy trust configuration, and live header diagnostics.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="General settings sections" />
@@ -418,144 +358,7 @@ onMounted(() => void load());
       </footer>
     </form>
 
-    <!-- Tab 2: Automation & Scoring -->
-    <form
-      v-else-if="activeTab === 'automation'"
-      class="border border-border bg-card rounded-ui overflow-hidden"
-      @submit.prevent="saveAutomation"
-    >
-      <header class="border-b border-border bg-obi px-4 py-2.5">
-        <span class="micro-label">AUTOMATION, DOWNLOAD LIMITS &amp; SCORING</span>
-      </header>
-
-      <div class="p-4 space-y-5">
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">RSS Sync (min)</span>
-            <input v-model.number="automation.rss_sync_interval_minutes" type="number" min="5" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Sweep Interval (min)</span>
-            <input v-model.number="automation.missing_upgrade_sweep_interval_minutes" type="number" min="15" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">CDH Poll (sec)</span>
-            <input v-model.number="automation.cdh_interval_seconds" type="number" min="15" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Max Concurrent DLs</span>
-            <input v-model.number="automation.max_concurrent_downloads" type="number" min="1" class="field font-mono text-base sm:text-sm" />
-          </label>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Sweep Batch Size</span>
-            <input v-model.number="automation.sweep_batch_size" type="number" min="1" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Sweep Cooldown (hrs)</span>
-            <input v-model.number="automation.sweep_cooldown_hours" type="number" min="1" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Max Auto-Grabs / Hr</span>
-            <input v-model.number="automation.max_auto_grabs_per_hour" type="number" min="1" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Protocol Preference</span>
-            <select v-model="automation.protocol_preference" class="field text-base sm:text-sm">
-              <option value="none">None (Score Only)</option>
-              <option value="prefer_usenet">Prefer Usenet</option>
-              <option value="prefer_torrent">Prefer Torrent</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Default Seed Ratio</span>
-            <input
-              v-model.number="automation.default_seed_ratio_limit"
-              type="number"
-              step="0.1"
-              min="0"
-              class="field font-mono text-base sm:text-sm"
-              placeholder="Client default"
-            />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Default Seed Time (min)</span>
-            <input
-              v-model.number="automation.default_seed_time_limit_mins"
-              type="number"
-              min="0"
-              class="field font-mono text-base sm:text-sm"
-              placeholder="Client default"
-            />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Max Stalled (min)</span>
-            <input v-model.number="automation.max_stalled_mins" type="number" min="10" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Max Metadata Wait (min)</span>
-            <input v-model.number="automation.max_metadata_mins" type="number" min="5" class="field font-mono text-base sm:text-sm" />
-          </label>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">SeaDex Best Bonus</span>
-            <input v-model.number="automation.seadex_best_bonus" type="number" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">SeaDex Alt Bonus</span>
-            <input v-model.number="automation.seadex_preferred_bonus" type="number" class="field font-mono text-base sm:text-sm" />
-          </label>
-        </div>
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 border-t border-border">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.auto_search_on_add" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Automatically search when adding new titles</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.auto_blocklist_on_failure" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Auto-blocklist failed downloads</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.stalled_cleanup_enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Auto-remove stalled &amp; metadata-stuck torrents</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.broadcast_pre_air_guard_enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Guard against pre-air fake releases</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.warn_on_copy_fallback" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Warn when hardlink falls back to copy</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.bad_groups_enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enable Community Bad Groups filter</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="automation.seadex_enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enable SeaDex anime release scoring</span>
-          </label>
-        </div>
-      </div>
-
-      <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
-        <button type="submit" class="btn btn-primary" :disabled="savingAutomation">
-          <Loader2 v-if="savingAutomation" class="h-3.5 w-3.5 animate-spin" />
-          <Save v-else class="h-3.5 w-3.5" />
-          <span>Save Automation Settings</span>
-        </button>
-      </footer>
-    </form>
-
-    <!-- Tab 3: Proxy Diagnostics -->
+    <!-- Tab 2: Proxy Diagnostics -->
     <section v-else class="space-y-4">
       <div class="flex justify-end">
         <button type="button" class="btn btn-sm" :disabled="loadingDiag" @click="loadDiagnostics">

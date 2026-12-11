@@ -44,9 +44,14 @@ import {
   type DelayProfileResponse,
   type ReleaseProfileResponse,
 } from '@/api/quality';
+import {
+  getAutomationSettings,
+  putAutomationSettings,
+  type AutomationSettingsDto,
+} from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 
-const activeTab = ref<'indexers' | 'prowlarr' | 'release' | 'delay'>('indexers');
+const activeTab = ref<'indexers' | 'prowlarr' | 'release' | 'delay' | 'automation'>('indexers');
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
@@ -93,23 +98,39 @@ const dpForm = reactive({
 const deleteTarget = ref<{ kind: 'indexer' | 'rp' | 'dp'; id: string; label: string } | null>(null);
 const deleting = ref(false);
 
+// Search & RSS automation settings (persisted via /api/v1/settings/automation)
+const automationBase = ref<AutomationSettingsDto | null>(null);
+const savingSearchAuto = ref(false);
+const searchAuto = reactive({
+  rss_sync_interval_minutes: 15,
+  missing_upgrade_sweep_interval_minutes: 60,
+  sweep_batch_size: 25,
+  sweep_cooldown_hours: 24,
+  max_auto_grabs_per_hour: 10,
+  protocol_preference: 'none',
+  auto_search_on_add: true,
+  broadcast_pre_air_guard_enabled: true,
+});
+
 const tabs = computed(() => [
   { id: 'indexers', label: 'Indexers', count: indexers.value.length },
   { id: 'prowlarr', label: 'Prowlarr Sync' },
   { id: 'release', label: 'Release Profiles', count: releaseProfiles.value.length },
   { id: 'delay', label: 'Delay Profiles', count: delayProfiles.value.length },
+  { id: 'automation', label: 'Search & Automation' },
 ]);
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [idx, rp, dp, clients, prow] = await Promise.all([
+    const [idx, rp, dp, clients, prow, auto] = await Promise.all([
       listIndexers(),
       listReleaseProfiles(),
       listDelayProfiles(),
       listDownloadClients().catch(() => [] as DownloadClientResponse[]),
       getProwlarrConfig().catch(() => null),
+      getAutomationSettings().catch(() => null),
     ]);
     indexers.value = idx;
     releaseProfiles.value = rp;
@@ -122,10 +143,48 @@ async function loadAll(): Promise<void> {
       prowlarrForm.sync_download_clients = prow.sync_download_clients;
       prowlarrForm.tag_filter = prow.tag_filter;
     }
+    if (auto) {
+      automationBase.value = auto;
+      searchAuto.rss_sync_interval_minutes = auto.rss_sync_interval_minutes;
+      searchAuto.missing_upgrade_sweep_interval_minutes = auto.missing_upgrade_sweep_interval_minutes;
+      searchAuto.sweep_batch_size = auto.sweep_batch_size;
+      searchAuto.sweep_cooldown_hours = auto.sweep_cooldown_hours;
+      searchAuto.max_auto_grabs_per_hour = auto.max_auto_grabs_per_hour;
+      searchAuto.protocol_preference = auto.protocol_preference;
+      searchAuto.auto_search_on_add = auto.auto_search_on_add;
+      searchAuto.broadcast_pre_air_guard_enabled = auto.broadcast_pre_air_guard_enabled;
+    }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load indexer settings.';
   } finally {
     loading.value = false;
+  }
+}
+
+async function handleSaveSearchAuto(): Promise<void> {
+  savingSearchAuto.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const current = automationBase.value ?? (await getAutomationSettings());
+    const saved = await putAutomationSettings({
+      ...current,
+      rss_sync_interval_minutes: searchAuto.rss_sync_interval_minutes,
+      missing_upgrade_sweep_interval_minutes: searchAuto.missing_upgrade_sweep_interval_minutes,
+      sweep_batch_size: searchAuto.sweep_batch_size,
+      sweep_cooldown_hours: searchAuto.sweep_cooldown_hours,
+      max_auto_grabs_per_hour: searchAuto.max_auto_grabs_per_hour,
+      protocol_preference: searchAuto.protocol_preference,
+      auto_search_on_add: searchAuto.auto_search_on_add,
+      broadcast_pre_air_guard_enabled: searchAuto.broadcast_pre_air_guard_enabled,
+      cross_seed_api_key: null,
+    });
+    automationBase.value = saved;
+    feedback.value = 'Search & RSS automation settings saved.';
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to save search automation settings.';
+  } finally {
+    savingSearchAuto.value = false;
   }
 }
 
@@ -533,7 +592,7 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <section v-else class="space-y-3">
+    <section v-else-if="activeTab === 'delay'" class="space-y-3">
       <div class="flex justify-end">
         <button type="button" class="btn btn-primary" @click="openCreateDp">
           <Plus class="h-3.5 w-3.5" />
@@ -562,6 +621,69 @@ onMounted(() => void loadAll());
         </div>
       </div>
     </section>
+
+    <form
+      v-else
+      class="border border-border bg-card rounded-ui overflow-hidden"
+      @submit.prevent="handleSaveSearchAuto"
+    >
+      <header class="border-b border-border bg-obi px-4 py-2.5">
+        <span class="micro-label">RSS SYNC, SWEEP CADENCE &amp; SEARCH RULES</span>
+      </header>
+      <div class="p-4 space-y-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">RSS Sync Interval (min)</span>
+            <input v-model.number="searchAuto.rss_sync_interval_minutes" type="number" min="5" class="field font-mono text-base sm:text-sm" />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Missing / Upgrade Sweep (min)</span>
+            <input v-model.number="searchAuto.missing_upgrade_sweep_interval_minutes" type="number" min="15" class="field font-mono text-base sm:text-sm" />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Protocol Preference</span>
+            <select v-model="searchAuto.protocol_preference" class="field text-base sm:text-sm">
+              <option value="none">None (Score Only)</option>
+              <option value="prefer_usenet">Prefer Usenet</option>
+              <option value="prefer_torrent">Prefer Torrent</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">Sweep Batch Size</span>
+            <input v-model.number="searchAuto.sweep_batch_size" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Sweep Cooldown (hrs)</span>
+            <input v-model.number="searchAuto.sweep_cooldown_hours" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Max Auto-Grabs / Hr</span>
+            <input v-model.number="searchAuto.max_auto_grabs_per_hour" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          </label>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-border">
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="searchAuto.auto_search_on_add" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Automatically search when adding new titles</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+            <input v-model="searchAuto.broadcast_pre_air_guard_enabled" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Guard against pre-air fake releases</span>
+          </label>
+        </div>
+      </div>
+      <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
+        <button type="submit" class="btn btn-primary" :disabled="savingSearchAuto">
+          <Loader2 v-if="savingSearchAuto" class="h-3.5 w-3.5 animate-spin" />
+          <Save v-else class="h-3.5 w-3.5" />
+          <span>Save Search Automation</span>
+        </button>
+      </footer>
+    </form>
 
     <IndexerFormModal
       :open="idxModalOpen"

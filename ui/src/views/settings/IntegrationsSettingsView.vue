@@ -47,7 +47,7 @@ const crossSeedForm = reactive({
 const origin = computed(() => {
   const configured = publicUrl.value.trim().replace(/\/+$/, '');
   if (configured) return configured;
-  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9897';
+  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9898';
 });
 
 const tabs = computed(() => [

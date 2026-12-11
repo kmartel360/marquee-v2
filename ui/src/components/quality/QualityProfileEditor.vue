@@ -276,7 +276,6 @@ const isTvProfile = computed(() => {
 });
 
 const activeStages = computed(() => (isTvProfile.value ? TV_STAGES : MOVIE_STAGES));
-const activePresets = computed(() => (isTvProfile.value ? TV_PRESETS : MOVIE_PRESETS));
 
 function toDraft(p: QualityProfileResponse): DraftState {
   const existingQualities = p.qualities?.length ? p.qualities.map((q) => ({ ...q })) : [];
@@ -414,24 +413,21 @@ function stageIndexForTier(stages: LifecycleStage[], tierName: string): number {
   return idx >= 0 ? idx : Math.min(3, stages.length - 1);
 }
 
-const currentStartStageId = computed(() => {
-  if (!draft.value) return activeStages.value[0].id;
-  const allowed = draft.value.qualities.filter((q) => q.allowed);
-  if (!allowed.length) return activeStages.value[0].id;
-  let lowestIdx = activeStages.value.length - 1;
-  for (const q of allowed) {
-    const idx = activeStages.value.findIndex((s) =>
-      s.tiers.some((tier) => tier.toLowerCase() === q.name.toLowerCase()),
-    );
-    if (idx >= 0 && idx < lowestIdx) lowestIdx = idx;
-  }
-  return activeStages.value[lowestIdx]?.id ?? activeStages.value[0].id;
-});
+function isStageAllowed(stage: LifecycleStage): boolean {
+  if (!draft.value) return false;
+  const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
+  return draft.value.qualities.some((q) => q.allowed && tierSet.has(q.name.toLowerCase()));
+}
+
+const allowedStages = computed(() => activeStages.value.filter((s) => isStageAllowed(s)));
 
 const currentTargetStageId = computed(() => {
   if (!draft.value) return activeStages.value[activeStages.value.length - 1].id;
   const idx = stageIndexForTier(activeStages.value, draft.value.cutoff_quality);
-  return activeStages.value[idx]?.id ?? activeStages.value[0].id;
+  const candidate = activeStages.value[idx];
+  if (candidate && isStageAllowed(candidate)) return candidate.id;
+  const fallback = allowedStages.value[allowedStages.value.length - 1];
+  return fallback?.id ?? candidate?.id ?? activeStages.value[0].id;
 });
 
 function applyLifecycleRange(startStageId: string, targetStageId: string): void {
@@ -455,34 +451,57 @@ function applyLifecycleRange(startStageId: string, targetStageId: string): void 
   markDirty();
 }
 
-function stageState(stageId: string): 'blocked' | 'start' | 'upgrade' | 'target' | 'single' {
-  const stages = activeStages.value;
-  const idx = stages.findIndex((s) => s.id === stageId);
-  const sIdx = stages.findIndex((s) => s.id === currentStartStageId.value);
-  const tIdx = stages.findIndex((s) => s.id === currentTargetStageId.value);
-  if (idx < sIdx || idx > tIdx) return 'blocked';
-  if (sIdx === tIdx && idx === sIdx) return 'single';
-  if (idx === sIdx) return 'start';
-  if (idx === tIdx) return 'target';
-  return 'upgrade';
+function stageState(stageId: string): 'blocked' | 'allowed' | 'target' | 'single' {
+  const stage = activeStages.value.find((s) => s.id === stageId);
+  if (!stage || !isStageAllowed(stage)) return 'blocked';
+  if (allowedStages.value.length === 1) return 'single';
+  if (stageId === currentTargetStageId.value) return 'target';
+  return 'allowed';
 }
 
 function onStagePillClick(stageId: string): void {
+  if (!draft.value) return;
   const stages = activeStages.value;
   const idx = stages.findIndex((s) => s.id === stageId);
-  const sIdx = stages.findIndex((s) => s.id === currentStartStageId.value);
-  const tIdx = stages.findIndex((s) => s.id === currentTargetStageId.value);
-  if (idx < sIdx) applyLifecycleRange(stageId, currentTargetStageId.value);
-  else if (idx > tIdx) applyLifecycleRange(currentStartStageId.value, stageId);
-  else if (idx === sIdx && sIdx < tIdx) applyLifecycleRange(stages[sIdx + 1].id, currentTargetStageId.value);
-  else if (idx === tIdx && tIdx > sIdx) applyLifecycleRange(currentStartStageId.value, stages[tIdx - 1].id);
-  else applyLifecycleRange(stageId, stageId);
+  if (idx < 0) return;
+  const stage = stages[idx];
+  const currentlyAllowed = isStageAllowed(stage);
+  const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
+
+  if (currentlyAllowed) {
+    // Keep at least one quality stage allowed
+    if (allowedStages.value.length <= 1) return;
+    draft.value.qualities = draft.value.qualities.map((q) =>
+      tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: false } : q,
+    );
+    if (stageId === currentTargetStageId.value) {
+      const remaining = stages.filter((s) => s.id !== stageId && isStageAllowed(s));
+      const nextTarget = remaining[remaining.length - 1];
+      if (nextTarget) draft.value.cutoff_quality = nextTarget.canonical;
+    }
+  } else {
+    const prevTargetIdx = stages.findIndex((s) => s.id === currentTargetStageId.value);
+    const hadAnyAllowed = allowedStages.value.length > 0;
+    draft.value.qualities = draft.value.qualities.map((q) =>
+      tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: true } : q,
+    );
+    if (!hadAnyAllowed || idx > prevTargetIdx) {
+      draft.value.cutoff_quality = stage.canonical;
+    }
+  }
+  markDirty();
 }
 
-function applySimplePreset(preset: SimplePreset): void {
+function setTargetStage(stageId: string): void {
   if (!draft.value) return;
-  draft.value.upgrade_allowed = preset.startStage !== preset.targetStage;
-  applyLifecycleRange(preset.startStage, preset.targetStage);
+  const stage = activeStages.value.find((s) => s.id === stageId);
+  if (!stage) return;
+  const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
+  draft.value.qualities = draft.value.qualities.map((q) =>
+    tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: true } : q,
+  );
+  draft.value.cutoff_quality = stage.canonical;
+  markDirty();
 }
 
 function applyAnimePreset(preset: AnimeSimplePreset): void {
@@ -1188,24 +1207,11 @@ onMounted(() => {
                   </div>
                 </div>
 
-                <!-- 1-Click Lifecycle Presets -->
-                <div class="space-y-1.5">
-                  <span class="micro-label block">QUICK PRESETS</span>
-                  <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
-                    <button
-                      v-for="preset in activePresets"
-                      :key="preset.id"
-                      type="button"
-                      class="px-2.5 py-1.5 rounded-ui border border-border bg-bg hover:border-accent text-left transition-colors cursor-pointer"
-                      @click="applySimplePreset(preset)"
-                    >
-                      <div class="text-xs font-semibold text-fg">{{ preset.label }}</div>
-                      <div class="font-mono text-[10px] text-muted">{{ preset.desc }}</div>
-                    </button>
-                  </div>
-                </div>
+                <p class="text-xs text-muted">
+                  Click any quality below to allow or skip it individually, then choose your upgrade cutoff.
+                </p>
 
-                <!-- Visual Stage Timeline Cards -->
+                <!-- Individual Quality Stage Toggles -->
                 <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   <button
                     v-for="stage in activeStages"
@@ -1215,11 +1221,9 @@ onMounted(() => {
                     :class="
                       stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
                         ? 'border-ok/60 bg-ok-soft'
-                        : stageState(stage.id) === 'start'
+                        : stageState(stage.id) === 'allowed'
                           ? 'border-accent bg-accent/10'
-                          : stageState(stage.id) === 'upgrade'
-                            ? 'border-accent/40 bg-accent/5'
-                            : 'border-dashed border-border bg-bg opacity-55 hover:opacity-90'
+                          : 'border-dashed border-border bg-bg opacity-55 hover:opacity-90'
                     "
                     :title="stage.hint"
                     @click="onStagePillClick(stage.id)"
@@ -1231,7 +1235,7 @@ onMounted(() => {
                         :class="
                           stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
                             ? 'text-ok'
-                            : stageState(stage.id) === 'start' || stageState(stage.id) === 'upgrade'
+                            : stageState(stage.id) === 'allowed'
                               ? 'text-accent'
                               : 'text-muted'
                         "
@@ -1241,11 +1245,9 @@ onMounted(() => {
                             ? 'ONLY'
                             : stageState(stage.id) === 'target'
                               ? 'TARGET'
-                              : stageState(stage.id) === 'start'
-                                ? 'START'
-                                : stageState(stage.id) === 'upgrade'
-                                  ? 'UPGRADE'
-                                  : 'SKIP'
+                              : stageState(stage.id) === 'allowed'
+                                ? 'ALLOWED'
+                                : 'SKIP'
                         }}
                       </span>
                     </div>
@@ -1253,26 +1255,17 @@ onMounted(() => {
                   </button>
                 </div>
 
-                <!-- Start & Target Dropdowns -->
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <label class="block space-y-1">
-                    <span class="micro-label">Start Grabbing At</span>
-                    <select
-                      :value="currentStartStageId"
-                      class="field text-base sm:text-xs"
-                      @change="applyLifecycleRange(($event.target as HTMLSelectElement).value, currentTargetStageId)"
-                    >
-                      <option v-for="s in activeStages" :key="s.id" :value="s.id">{{ s.label }}</option>
-                    </select>
-                  </label>
+                <!-- Target Cutoff Dropdown -->
+                <div class="pt-1 max-w-sm">
                   <label class="block space-y-1">
                     <span class="micro-label">Upgrade Until (Target Cutoff)</span>
                     <select
                       :value="currentTargetStageId"
                       class="field text-base sm:text-xs"
-                      @change="applyLifecycleRange(currentStartStageId, ($event.target as HTMLSelectElement).value)"
+                      :disabled="allowedStages.length <= 1"
+                      @change="setTargetStage(($event.target as HTMLSelectElement).value)"
                     >
-                      <option v-for="s in activeStages" :key="s.id" :value="s.id">{{ s.label }}</option>
+                      <option v-for="s in allowedStages" :key="s.id" :value="s.id">{{ s.label }}</option>
                     </select>
                   </label>
                 </div>

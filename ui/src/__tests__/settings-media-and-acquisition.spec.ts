@@ -298,6 +298,7 @@ describe('Settings — Media & Acquisition', () => {
     await flushPromises();
     expect(wrapper.text()).toContain('https://marquee.example.com/auth/oidc/callback');
     expect(wrapper.text()).toContain('https://marquee.example.com/api/v3');
+    expect(wrapper.text()).not.toContain('Automation & Scoring');
   });
 
   it('renders LibrariesSettingsView with libraries and root folders', async () => {
@@ -323,15 +324,17 @@ describe('Settings — Media & Acquisition', () => {
     expect(wrapper.text()).toContain('LIVE RELEASE SIMULATOR');
   });
 
-  it('renders IndexersSettingsView indexers list', async () => {
+  it('renders IndexersSettingsView indexers list and search automation tab', async () => {
     const wrapper = mount(IndexersSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('Prowlarr Torrent');
+    expect(wrapper.text()).toContain('Search & Automation');
   });
 
-  it('renders DownloadsSettingsView download clients list', async () => {
+  it('renders DownloadsSettingsView download clients list and download handling tab', async () => {
     const wrapper = mount(DownloadsSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('qBittorrent Main');
+    expect(wrapper.text()).toContain('Download Handling');
   });
 });
