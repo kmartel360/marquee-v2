@@ -586,6 +586,91 @@ impl AuthService {
         Ok(())
     }
 
+    pub async fn change_password(
+        &self,
+        user_id: UserId,
+        current_password: Option<&str>,
+        new_password: &str,
+        keep_session_token: Option<&str>,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let uid_str = user_id.to_string();
+        let existing = users::Entity::find_by_id(&uid_str)
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| CoreError::NotFound("User not found".to_string()))?;
+
+        if let Some(ref existing_hash) = existing.password_hash {
+            let cur = current_password.unwrap_or("");
+            if cur.is_empty() || !self.verify_password_offloaded(cur, existing_hash).await? {
+                return Err(CoreError::Unauthorized(
+                    "Current password is incorrect".to_string(),
+                ));
+            }
+        }
+
+        let new_hash = self.hash_password_for_user(new_password).await?;
+        let keep_hash = keep_session_token.map(sha256_hex);
+        let now = Utc::now().fixed_offset();
+        let ip_owned = ip.map(str::to_string);
+        let ua_owned = user_agent.map(str::to_string);
+
+        let revoked_hashes = self
+            .db
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let new_hash = new_hash.clone();
+                let keep_hash = keep_hash.clone();
+                let ip = ip_owned.clone();
+                let ua = ua_owned.clone();
+                Box::pin(async move {
+                    let row = users::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound("User not found".to_string()))?;
+                    let mut am: users::ActiveModel = row.into();
+                    am.password_hash = Set(Some(new_hash));
+                    am.updated_at = Set(now);
+                    am.update(tx).await?;
+
+                    let mut sess_q =
+                        sessions::Entity::find().filter(sessions::Column::UserId.eq(&uid_str));
+                    if let Some(ref kh) = keep_hash {
+                        sess_q = sess_q.filter(sessions::Column::TokenHash.ne(kh));
+                    }
+                    let others = sess_q.all(tx).await?;
+                    let hashes: Vec<String> = others.iter().map(|s| s.token_hash.clone()).collect();
+                    let ids: Vec<String> = others.into_iter().map(|s| s.id).collect();
+                    if !ids.is_empty() {
+                        sessions::Entity::delete_many()
+                            .filter(sessions::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    record_audit_tx(
+                        tx,
+                        Some(&uid_str),
+                        "auth.password_changed",
+                        Some("local"),
+                        ip.as_deref(),
+                        ua.as_deref(),
+                        None,
+                    )
+                    .await?;
+
+                    Ok::<Vec<String>, CoreError>(hashes)
+                })
+            })
+            .await?;
+
+        for h in &revoked_hashes {
+            self.sessions.invalidate(h).await;
+        }
+        Ok(())
+    }
+
     pub async fn authenticate_session(&self, raw_token: &str) -> Result<AuthPrincipal, CoreError> {
         let token_hash = sha256_hex(raw_token);
         let now = Utc::now();

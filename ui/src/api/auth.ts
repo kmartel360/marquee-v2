@@ -7,6 +7,7 @@ export type AuthStatusResponse = Schema<'AuthStatusResponse'>;
 export type PrincipalResponse = Schema<'PrincipalResponse'>;
 export type SetupBody = Schema<'SetupBody'>;
 export type LoginBody = Schema<'LoginBody'>;
+export type ChangePasswordBody = Schema<'ChangePasswordBody'>;
 export type AuthProvidersResponse = Schema<'AuthProvidersResponse'>;
 export type OidcStartBody = Schema<'OidcStartBody'>;
 export type OidcStartDto = Schema<'OidcStartDto'>;
@@ -50,6 +51,11 @@ export async function logoutSession(): Promise<void> {
 
 export function getCurrentUser(signal?: AbortSignal): Promise<PrincipalResponse> {
   return api.get('/api/v1/auth/me', { signal });
+}
+
+/** Updates the current user's local password and revokes other active sessions. */
+export async function changePassword(body: ChangePasswordBody): Promise<void> {
+  await api.post('/api/v1/auth/change-password', { body });
 }
 
 /** Starts an OIDC authorization-code flow; redirect the browser to the returned URL. */

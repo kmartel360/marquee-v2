@@ -708,6 +708,66 @@ async fn forward_auth_login(
     Ok((jar, Json(principal.into())))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct ChangePasswordBody {
+    pub current_password: Option<String>,
+    pub new_password: String,
+}
+
+impl std::fmt::Debug for ChangePasswordBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordBody")
+            .field(
+                "current_password",
+                &self.current_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/change-password",
+    tag = "Auth",
+    request_body = ChangePasswordBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "Password updated and other sessions revoked"),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Current password incorrect", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn change_password(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<ChangePasswordBody>,
+) -> Result<StatusCode, ApiError> {
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "Changing password requires an interactive session login".to_string(),
+        ));
+    }
+    let keep_token = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
+    let client_ip = ctx.client_ip_string();
+    state
+        .runtime
+        .auth
+        .change_password(
+            principal.user_id,
+            body.current_password.as_deref(),
+            &body.new_password,
+            keep_token.as_deref(),
+            client_ip.as_deref(),
+            ctx.user_agent.as_deref(),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerState>> {
     let limited = OpenApiRouter::new()
         .routes(routes!(setup))
@@ -728,6 +788,7 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
         .routes(routes!(auth_providers))
         .routes(routes!(logout))
         .routes(routes!(me))
+        .routes(routes!(change_password))
         .routes(routes!(get_my_preferences, update_my_preferences))
         .merge(limited)
 }

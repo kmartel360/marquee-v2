@@ -1,13 +1,28 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
-import { Check, Copy, KeyRound, Laptop, Palette, Plus, Trash2 } from 'lucide-vue-next';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Laptop,
+  Lock,
+  LogOut,
+  Palette,
+  Plus,
+  Trash2,
+} from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import { changePassword } from '@/api/auth';
 import {
   createApiKey,
   deleteApiKey,
   listApiKeys,
   listSessions,
+  revokeOtherSessions,
   revokeSession,
   type ApiKeyResponse,
   type CreatedApiKeyResponse,
@@ -30,7 +45,21 @@ const copiedRawKey = ref(false);
 
 const pendingDeleteKey = ref<ApiKeyResponse | null>(null);
 const pendingRevokeSession = ref<SessionResponse | null>(null);
+const confirmRevokeOthers = ref(false);
 const busyAction = ref(false);
+const feedbackMsg = ref('');
+
+const pwForm = reactive({
+  current: '',
+  next: '',
+  confirm: '',
+  showCurrent: false,
+  showNext: false,
+});
+const savingPassword = ref(false);
+
+const pwMismatch = computed(() => pwForm.confirm.length > 0 && pwForm.next !== pwForm.confirm);
+const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
 
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return 'Never';
@@ -125,6 +154,44 @@ async function confirmRevokeSession(): Promise<void> {
   }
 }
 
+async function handleChangePassword(): Promise<void> {
+  if (!pwForm.next || pwMismatch.value) return;
+  savingPassword.value = true;
+  errorMsg.value = '';
+  feedbackMsg.value = '';
+  try {
+    await changePassword({
+      current_password: pwForm.current || null,
+      new_password: pwForm.next,
+    });
+    pwForm.current = '';
+    pwForm.next = '';
+    pwForm.confirm = '';
+    feedbackMsg.value = 'Password updated. Other active sessions have been signed out.';
+    await loadProfileSecurity();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Failed to update password.';
+  } finally {
+    savingPassword.value = false;
+  }
+}
+
+async function handleRevokeOtherSessions(): Promise<void> {
+  busyAction.value = true;
+  errorMsg.value = '';
+  feedbackMsg.value = '';
+  try {
+    const res = await revokeOtherSessions();
+    confirmRevokeOthers.value = false;
+    feedbackMsg.value = `Revoked ${res.revoked} other session(s).`;
+    await loadProfileSecurity();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Failed to revoke other sessions.';
+  } finally {
+    busyAction.value = false;
+  }
+}
+
 onMounted(() => {
   void loadProfileSecurity();
 });
@@ -132,6 +199,14 @@ onMounted(() => {
 
 <template>
   <div class="mx-auto max-w-4xl space-y-6 px-4 py-5 sm:px-6">
+    <div
+      v-if="feedbackMsg"
+      role="status"
+      class="flex items-center gap-2 border border-ok/40 bg-ok-soft px-3.5 py-2.5 text-xs font-mono text-ok rounded-ui"
+    >
+      <CheckCircle2 class="h-4 w-4 shrink-0" />
+      <span>{{ feedbackMsg }}</span>
+    </div>
     <div
       v-if="errorMsg"
       role="alert"
@@ -198,6 +273,86 @@ onMounted(() => {
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- Change Password -->
+    <section class="border border-border bg-card rounded-ui overflow-hidden">
+      <div class="flex items-center gap-2 border-b border-border bg-obi px-4 py-3">
+        <Lock class="h-4 w-4 text-muted" />
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-fg font-mono">
+          Change Password
+        </h2>
+      </div>
+      <form class="p-4 space-y-3" @submit.prevent="handleChangePassword">
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div class="space-y-1">
+            <label for="profile-cur-pw" class="micro-label block">Current Password</label>
+            <div class="relative">
+              <input
+                id="profile-cur-pw"
+                v-model="pwForm.current"
+                :type="pwForm.showCurrent ? 'text' : 'password'"
+                autocomplete="current-password"
+                class="field pr-10 text-base sm:text-sm"
+                placeholder="Required if set"
+              />
+              <button
+                type="button"
+                class="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+                @click="pwForm.showCurrent = !pwForm.showCurrent"
+              >
+                <EyeOff v-if="pwForm.showCurrent" class="h-4 w-4" />
+                <Eye v-else class="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-1">
+            <label for="profile-new-pw" class="micro-label block">New Password</label>
+            <div class="relative">
+              <input
+                id="profile-new-pw"
+                v-model="pwForm.next"
+                :type="pwForm.showNext ? 'text' : 'password'"
+                autocomplete="new-password"
+                required
+                class="field pr-10 text-base sm:text-sm"
+              />
+              <button
+                type="button"
+                class="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+                @click="pwForm.showNext = !pwForm.showNext"
+              >
+                <EyeOff v-if="pwForm.showNext" class="h-4 w-4" />
+                <Eye v-else class="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-1">
+            <label for="profile-confirm-pw" class="micro-label block">Confirm New Password</label>
+            <input
+              id="profile-confirm-pw"
+              v-model="pwForm.confirm"
+              :type="pwForm.showNext ? 'text' : 'password'"
+              autocomplete="new-password"
+              required
+              class="field text-base sm:text-sm"
+              :class="pwMismatch ? 'border-err' : ''"
+            />
+          </div>
+        </div>
+        <p v-if="pwMismatch" class="text-xs font-mono text-err" role="alert">New passwords do not match.</p>
+        <div class="flex justify-end">
+          <button
+            type="submit"
+            class="btn btn-primary"
+            :disabled="savingPassword || !pwForm.next || pwMismatch"
+          >
+            Update Password
+          </button>
+        </div>
+      </form>
     </section>
 
     <!-- Personal API Keys -->
@@ -289,11 +444,22 @@ onMounted(() => {
 
     <!-- Active Sessions -->
     <section class="border border-border bg-card rounded-ui overflow-hidden">
-      <div class="flex items-center gap-2 border-b border-border bg-obi px-4 py-3">
-        <Laptop class="h-4 w-4 text-muted" />
-        <h2 class="text-xs font-semibold uppercase tracking-wider text-fg font-mono">
-          Active Sessions ({{ sessions.length }})
-        </h2>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-4 py-3">
+        <div class="flex items-center gap-2">
+          <Laptop class="h-4 w-4 text-muted" />
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-fg font-mono">
+            Active Sessions ({{ sessions.length }})
+          </h2>
+        </div>
+        <button
+          v-if="otherSessionsCount > 0"
+          type="button"
+          class="btn btn-sm text-err"
+          @click="confirmRevokeOthers = true"
+        >
+          <LogOut class="h-3.5 w-3.5" />
+          <span>Revoke Other Sessions ({{ otherSessionsCount }})</span>
+        </button>
       </div>
 
       <div class="p-4">
@@ -308,8 +474,13 @@ onMounted(() => {
             class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
           >
             <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="break-all text-xs font-medium text-fg">
-                {{ s.user_agent || 'Unknown client' }}
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="break-all text-xs font-medium text-fg">
+                  {{ s.user_agent || 'Unknown client' }}
+                </span>
+                <span v-if="s.is_current" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-ok-soft text-ok rounded-chip">
+                  Current
+                </span>
               </div>
               <div class="font-mono text-[11px] text-muted tabular-nums">
                 IP {{ s.ip_address || 'unknown' }} · Created {{ formatDate(s.created_at) }} · Expires
@@ -336,7 +507,7 @@ onMounted(() => {
       confirm-label="Revoke Key"
       danger
       :busy="busyAction"
-      @cancel="pendingDeleteKey = null"
+      @close="pendingDeleteKey = null"
       @confirm="confirmDeleteKey"
     />
 
@@ -347,8 +518,19 @@ onMounted(() => {
       confirm-label="Revoke Session"
       danger
       :busy="busyAction"
-      @cancel="pendingRevokeSession = null"
+      @close="pendingRevokeSession = null"
       @confirm="confirmRevokeSession"
+    />
+
+    <ConfirmModal
+      :open="confirmRevokeOthers"
+      title="Revoke All Other Sessions"
+      :message="`Sign out ${otherSessionsCount} other active session(s)? Your current browser session will remain signed in.`"
+      confirm-label="Revoke Others"
+      danger
+      :busy="busyAction"
+      @close="confirmRevokeOthers = false"
+      @confirm="handleRevokeOtherSessions"
     />
   </div>
 </template>
