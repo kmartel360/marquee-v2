@@ -19,15 +19,17 @@ use marquee_core::{
     SaveQualityProfileInput, SaveReleaseProfileInput, UpdateQualityDefinitionInput,
 };
 use marquee_domain::quality::{
-    AnimeSimplePreset, CANONICAL_QUALITIES, FormatCondition, QualityProfile, QualityTierConfig,
-    ReleaseEvaluation, ScoreContext, SimpleProfileConfig, anime_simple_presets,
-    compiled::CompileWarning,
+    AnimeSimplePreset, BadGroupsFeed, CANONICAL_QUALITIES, FormatCondition, ProfileOutcomeSummary,
+    QualityProfile, QualityTierConfig, ReleaseEvaluation, ScoreContext, SimpleProfileConfig,
+    SimulatedReleaseVerdict, anime_simple_presets, compiled::CompileWarning,
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, ProfileMode, ProfileSyncSourceId,
     QualityDefinitionId, QualityProfileId, QueueClass, ReleaseProfileId, TagId, VirtualMediaType,
 };
-use marquee_integrations::quality_sync::QualitySyncClient;
+use marquee_integrations::quality_sync::{
+    BadGroupsFeedOverrides, QualitySyncClient, fetch_bad_groups_feed,
+};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
@@ -1196,9 +1198,28 @@ pub struct SimulateProfileBody {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SimulationResponse {
-    pub samples: Vec<ReleaseEvaluation>,
-    pub custom_result: Option<ReleaseEvaluation>,
+    pub summary: ProfileOutcomeSummary,
+    pub best_pick: Option<SimulatedReleaseVerdict>,
+    pub releases: Vec<SimulatedReleaseVerdict>,
     pub effective_cutoff_format_score: i32,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateBadGroupsFeedBody {
+    /// `"trash"` | `"dictionarry"` | `"both"` | `"custom"`
+    pub source: String,
+    pub custom_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DirectImportBody {
+    /// `"profilarr"` or `"trash"`
+    pub kind: String,
+    #[serde(default = "default_any_mt")]
+    pub media_type: String,
+    pub payload: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1313,7 +1334,7 @@ async fn simulate_profile(
         simple_config,
     };
     let effective_cutoff_format_score = domain_profile.effective_cutoff_format_score();
-    let (samples, custom_result) = state
+    let sim = state
         .runtime
         .quality
         .simulate_draft_profile(
@@ -1324,9 +1345,153 @@ async fn simulate_profile(
         )
         .await?;
     Ok(Json(SimulationResponse {
-        samples,
-        custom_result,
+        summary: sim.summary,
+        best_pick: sim.best_pick,
+        releases: sim.releases,
         effective_cutoff_format_score,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/quality/bad-groups",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Community bad release groups feed", body = BadGroupsFeed))
+)]
+async fn get_bad_groups_feed(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<BadGroupsFeed>, ApiError> {
+    principal.require_permission("library.view")?;
+    let feed = state.runtime.quality.get_bad_groups_feed().await?;
+    Ok(Json(feed))
+}
+
+#[utoipa::path(
+    put,
+    path = "/quality/bad-groups",
+    tag = "Quality",
+    request_body = UpdateBadGroupsFeedBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Updated community bad release groups feed", body = BadGroupsFeed))
+)]
+async fn update_bad_groups_feed(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpdateBadGroupsFeedBody>,
+) -> Result<Json<BadGroupsFeed>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let source = body.source.trim().to_ascii_lowercase();
+    if !matches!(source.as_str(), "trash" | "dictionarry" | "both" | "custom") {
+        return Err(ApiError::from(marquee_core::CoreError::validation(
+            "source must be 'trash', 'dictionarry', 'both', or 'custom'",
+            Some("source"),
+        )));
+    }
+    let mut feed = state.runtime.quality.get_bad_groups_feed().await?;
+    feed.source = source.clone();
+    feed.custom_url = if source == "custom" {
+        body.custom_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+    } else {
+        None
+    };
+
+    if body.refresh {
+        match fetch_bad_groups_feed(
+            &state.runtime.http_factory,
+            &feed.source,
+            feed.custom_url.as_deref(),
+            BadGroupsFeedOverrides::default(),
+        )
+        .await
+        {
+            Ok(res) => {
+                if !res.groups.is_empty() {
+                    feed.groups = res.groups;
+                }
+                feed.last_synced_at = Some(Utc::now().to_rfc3339());
+                feed.last_error = if res.warnings.is_empty() {
+                    None
+                } else {
+                    Some(res.warnings.join("; "))
+                };
+            }
+            Err(err) => {
+                feed.last_error = Some(err.to_string());
+            }
+        }
+    }
+    state.runtime.quality.save_bad_groups_feed(&feed).await?;
+    Ok(Json(feed))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/bad-groups/refresh",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Refreshed community bad release groups feed", body = BadGroupsFeed))
+)]
+async fn refresh_bad_groups_feed(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<BadGroupsFeed>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let mut feed = state.runtime.quality.get_bad_groups_feed().await?;
+    match fetch_bad_groups_feed(
+        &state.runtime.http_factory,
+        &feed.source,
+        feed.custom_url.as_deref(),
+        BadGroupsFeedOverrides::default(),
+    )
+    .await
+    {
+        Ok(res) => {
+            if !res.groups.is_empty() {
+                feed.groups = res.groups;
+            }
+            feed.last_synced_at = Some(Utc::now().to_rfc3339());
+            feed.last_error = if res.warnings.is_empty() {
+                None
+            } else {
+                Some(res.warnings.join("; "))
+            };
+        }
+        Err(err) => {
+            feed.last_error = Some(err.to_string());
+        }
+    }
+    state.runtime.quality.save_bad_groups_feed(&feed).await?;
+    Ok(Json(feed))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/import",
+    tag = "Quality",
+    request_body = DirectImportBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Direct paste import summary", body = CatalogImportResponse))
+)]
+async fn import_raw_payload(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<DirectImportBody>,
+) -> Result<Json<CatalogImportResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let summary = state
+        .runtime
+        .quality
+        .import_raw_payload(&body.kind, &body.media_type, &body.payload)
+        .await?;
+    Ok(Json(CatalogImportResponse {
+        kind: body.kind.trim().to_ascii_lowercase(),
+        formats_synced: summary.custom_formats_upserted,
+        profiles_synced: summary.profiles_upserted,
+        warnings: Vec::new(),
     }))
 }
 
@@ -1465,6 +1630,9 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(run_sync_source))
         .routes(routes!(evaluate_release))
         .routes(routes!(simulate_profile))
+        .routes(routes!(get_bad_groups_feed, update_bad_groups_feed))
+        .routes(routes!(refresh_bad_groups_feed))
         .routes(routes!(list_catalog))
         .routes(routes!(import_catalog))
+        .routes(routes!(import_raw_payload))
 }

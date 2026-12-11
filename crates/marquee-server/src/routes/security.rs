@@ -5,6 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
+use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,12 +14,12 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use marquee_core::{
-    ApiKeySummary, AuditLogFilter, AuditLogPageResponse, AuditLogView, AuthMethod, SessionView,
+    ApiKeySummary, AuditLogFilter, AuditLogPageResponse, AuditLogView, AuthMethod,
 };
 use marquee_domain::{ApiKeyId, AuditLogId, SessionId, UserId};
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -182,19 +183,12 @@ pub struct SessionResponse {
     pub user_agent: Option<String>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    pub is_current: bool,
 }
 
-impl From<SessionView> for SessionResponse {
-    fn from(s: SessionView) -> Self {
-        Self {
-            id: s.id,
-            user_id: s.user_id,
-            ip_address: s.ip_address,
-            user_agent: s.user_agent,
-            expires_at: s.expires_at,
-            created_at: s.created_at,
-        }
-    }
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RevokeSessionsResponse {
+    pub revoked: u64,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -265,6 +259,7 @@ impl From<AuditLogPageResponse> for AuditLogPageDto {
 )]
 async fn list_sessions(
     State(state): State<Arc<ServerState>>,
+    jar: CookieJar,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<SessionResponse>>, ApiError> {
     require_session_auth(principal.auth_method)?;
@@ -273,7 +268,59 @@ async fn list_sessions(
         .iam
         .list_user_sessions(principal.user_id)
         .await?;
-    Ok(Json(rows.into_iter().map(Into::into).collect()))
+    let current_sid = match jar.get(SESSION_COOKIE_NAME) {
+        Some(cookie) => state
+            .runtime
+            .iam
+            .session_id_for_token(cookie.value())
+            .await?,
+        None => None,
+    };
+    Ok(Json(
+        rows.into_iter()
+            .map(|s| SessionResponse {
+                is_current: current_sid == Some(s.id),
+                id: s.id,
+                user_id: s.user_id,
+                ip_address: s.ip_address,
+                user_agent: s.user_agent,
+                expires_at: s.expires_at,
+                created_at: s.created_at,
+            })
+            .collect(),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/security/sessions/revoke-others",
+    tag = "Security",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Other sessions revoked", body = RevokeSessionsResponse),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn revoke_other_sessions(
+    State(state): State<Arc<ServerState>>,
+    jar: CookieJar,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<RevokeSessionsResponse>, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let current_sid = match jar.get(SESSION_COOKIE_NAME) {
+        Some(cookie) => state
+            .runtime
+            .iam
+            .session_id_for_token(cookie.value())
+            .await?,
+        None => None,
+    };
+    let revoked = state
+        .runtime
+        .iam
+        .revoke_other_sessions(principal.user_id, current_sid)
+        .await?;
+    Ok(Json(RevokeSessionsResponse { revoked }))
 }
 
 #[utoipa::path(
@@ -342,6 +389,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(list_api_keys, create_api_key))
         .routes(routes!(delete_api_key))
         .routes(routes!(list_sessions))
+        .routes(routes!(revoke_other_sessions))
         .routes(routes!(revoke_session))
         .routes(routes!(list_audit_logs))
 }

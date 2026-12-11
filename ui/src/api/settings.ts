@@ -4,6 +4,8 @@
 import { api, type Schema } from '@/lib/http';
 
 export type GeneralSettingsDto = Schema<'GeneralSettingsDto'>;
+export type ObservedProxyHeadersDto = Schema<'ObservedProxyHeadersDto'>;
+export type ProxyDiagnosticsResponse = Schema<'ProxyDiagnosticsResponse'>;
 export type AuthSettingsResponse = Schema<'AuthSettingsResponse'>;
 export type UpdateAuthSettingsBody = Schema<'UpdateAuthSettingsBody'>;
 export type OidcPublicConfigDto = Schema<'OidcPublicConfigDto'>;
@@ -31,6 +33,10 @@ export function getGeneralSettings(): Promise<GeneralSettingsDto> {
 
 export function putGeneralSettings(body: GeneralSettingsDto): Promise<GeneralSettingsDto> {
   return api.put('/api/v1/settings/general', { body });
+}
+
+export function getProxyDiagnostics(): Promise<ProxyDiagnosticsResponse> {
+  return api.get('/api/v1/settings/general/proxy-diagnostics');
 }
 
 export function getAuthSettings(): Promise<AuthSettingsResponse> {

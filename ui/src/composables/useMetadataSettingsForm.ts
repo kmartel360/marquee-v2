@@ -34,6 +34,9 @@ export function useMetadataSettingsForm() {
     include_adult: false,
     default_episode_ordering: 'tmdb_aired',
     anime_mapping_sync_enabled: true,
+    tvmaze_enabled: true,
+    tmdb_base_url: '',
+    tvdb_base_url: '',
   });
 
   async function load(): Promise<void> {
@@ -50,6 +53,9 @@ export function useMetadataSettingsForm() {
       form.include_adult = m.include_adult;
       form.default_episode_ordering = m.default_episode_ordering;
       form.anime_mapping_sync_enabled = m.anime_mapping_sync_enabled;
+      form.tvmaze_enabled = m.tvmaze_enabled;
+      form.tmdb_base_url = m.tmdb_base_url;
+      form.tvdb_base_url = m.tvdb_base_url;
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
@@ -60,7 +66,11 @@ export function useMetadataSettingsForm() {
     }
   }
 
-  async function save(): Promise<boolean> {
+  async function save(overrides?: {
+    clear_tmdb_key?: boolean;
+    clear_tvdb_key?: boolean;
+    clear_tvdb_pin?: boolean;
+  }): Promise<boolean> {
     saving.value = true;
     error.value = '';
     feedback.value = '';
@@ -72,9 +82,12 @@ export function useMetadataSettingsForm() {
         include_adult: form.include_adult,
         default_episode_ordering: form.default_episode_ordering,
         anime_mapping_sync_enabled: form.anime_mapping_sync_enabled,
-        tmdb_api_key: form.tmdb_api_key.trim() || undefined,
-        tvdb_api_key: form.tvdb_api_key.trim() || undefined,
-        tvdb_pin: form.tvdb_pin.trim() || undefined,
+        tvmaze_enabled: form.tvmaze_enabled,
+        tmdb_base_url: form.tmdb_base_url.trim(),
+        tvdb_base_url: form.tvdb_base_url.trim(),
+        tmdb_api_key: overrides?.clear_tmdb_key ? '' : form.tmdb_api_key.trim() || undefined,
+        tvdb_api_key: overrides?.clear_tvdb_key ? '' : form.tvdb_api_key.trim() || undefined,
+        tvdb_pin: overrides?.clear_tvdb_pin ? '' : form.tvdb_pin.trim() || undefined,
       });
       hasTmdbKey.value = saved.has_tmdb_api_key;
       hasTvdbKey.value = saved.has_tvdb_api_key;
@@ -92,20 +105,31 @@ export function useMetadataSettingsForm() {
     }
   }
 
+  async function clearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin'): Promise<boolean> {
+    return save({
+      clear_tmdb_key: kind === 'tmdb',
+      clear_tvdb_key: kind === 'tvdb',
+      clear_tvdb_pin: kind === 'tvdb_pin',
+    });
+  }
+
   async function runTest(provider: 'tmdb' | 'tvdb' | 'tvmaze'): Promise<boolean> {
     testing.value = provider;
     error.value = '';
     feedback.value = '';
     try {
       if (provider === 'tmdb') {
-        const res = await testTmdb(form.tmdb_api_key.trim() ? { api_key: form.tmdb_api_key.trim() } : null);
+        const res = await testTmdb({
+          api_key: form.tmdb_api_key.trim() || null,
+          base_url: form.tmdb_base_url.trim() || null,
+        });
         feedback.value = `TMDB OK (${res.latency_ms}ms).`;
       } else if (provider === 'tvdb') {
-        const res = await testTvdb(
-          form.tvdb_api_key.trim()
-            ? { api_key: form.tvdb_api_key.trim(), pin: form.tvdb_pin.trim() || null }
-            : null,
-        );
+        const res = await testTvdb({
+          api_key: form.tvdb_api_key.trim() || null,
+          pin: form.tvdb_pin.trim() || null,
+          base_url: form.tvdb_base_url.trim() || null,
+        });
         feedback.value = `TVDB OK (${res.mode}, ${res.latency_ms}ms).`;
       } else {
         const res = await testTvMaze();
@@ -146,6 +170,7 @@ export function useMetadataSettingsForm() {
     form,
     load,
     save,
+    clearSecret,
     runTest,
     handleSyncAnime,
   };

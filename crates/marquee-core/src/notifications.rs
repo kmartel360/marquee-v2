@@ -441,6 +441,30 @@ impl NotificationService {
         }
     }
 
+    pub async fn test_unsaved(
+        &self,
+        input: SaveNotificationChannelInput,
+    ) -> Result<(), CoreError> {
+        let _name = Self::validate_input(&input)?;
+        let channel = HttpNotificationChannel {
+            http: self.http.clone(),
+            channel_type: input.channel_type,
+            public_config: input.config,
+            secret_config: input.secrets.unwrap_or_default(),
+            allow_insecure_tls: input.allow_insecure_tls,
+        };
+        let payload = NotificationPayload::new(
+            NotificationEvent::Test,
+            "Marquee Test Notification",
+            "This is a test notification from Marquee.",
+            None,
+        );
+        channel
+            .send(&payload)
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+    }
+
     pub async fn dispatch_event(
         &self,
         payload: &NotificationPayload,

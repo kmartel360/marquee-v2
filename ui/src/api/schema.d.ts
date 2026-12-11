@@ -1572,6 +1572,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_unsaved_notification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications/{id}": {
         parameters: {
             query?: never;
@@ -1614,6 +1630,38 @@ export interface paths {
         get: operations["list_anime_presets"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quality/bad-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_bad_groups_feed"];
+        put: operations["update_bad_groups_feed"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quality/bad-groups/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["refresh_bad_groups_feed"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1778,6 +1826,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_custom_format"];
+        trace?: never;
+    };
+    "/api/v1/quality/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["import_raw_payload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/quality/profiles": {
@@ -2020,6 +2084,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/security/sessions/revoke-others": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["revoke_other_sessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/security/sessions/{id}": {
         parameters: {
             query?: never;
@@ -2148,6 +2228,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/general/proxy-diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_proxy_diagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/metadata": {
         parameters: {
             query?: never;
@@ -2244,6 +2340,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/backups/restore-upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["restore_backup_upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/backups/{filename}": {
         parameters: {
             query?: never;
@@ -2255,6 +2367,22 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["delete_backup"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/backups/{filename}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["download_backup"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2650,12 +2778,26 @@ export interface components {
             auto_blocklist_on_failure: boolean;
             auto_search_on_add: boolean;
             bad_groups_enabled: boolean;
+            broadcast_pre_air_guard_enabled?: boolean;
             /** Format: int32 */
             cdh_interval_seconds: number;
+            cross_seed_webhook_url?: string | null;
+            /** Format: double */
+            default_seed_ratio_limit?: number | null;
+            /** Format: int32 */
+            default_seed_time_limit_mins?: number | null;
+            has_cross_seed_api_key?: boolean;
+            /** Format: int32 */
+            max_auto_grabs_per_hour?: number;
             /** Format: int32 */
             max_concurrent_downloads: number;
             /** Format: int32 */
+            max_metadata_mins?: number;
+            /** Format: int32 */
+            max_stalled_mins?: number;
+            /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
+            protocol_preference?: string;
             /** Format: int32 */
             rss_sync_interval_minutes: number;
             /** Format: int32 */
@@ -2663,6 +2805,12 @@ export interface components {
             seadex_enabled: boolean;
             /** Format: int32 */
             seadex_preferred_bonus: number;
+            stalled_cleanup_enabled?: boolean;
+            /** Format: int32 */
+            sweep_batch_size?: number;
+            /** Format: int32 */
+            sweep_cooldown_hours?: number;
+            warn_on_copy_fallback?: boolean;
         };
         BackupEntryResponse: {
             /** Format: date-time */
@@ -2674,6 +2822,14 @@ export interface components {
         BackupRestoreResponse: {
             filename: string;
             settings_restored: number;
+        };
+        BadGroupsFeed: {
+            custom_url?: string | null;
+            groups?: string[];
+            last_error?: string | null;
+            last_synced_at?: string | null;
+            /** @description `trash` | `dictionarry` | `both` | `custom` */
+            source?: string;
         };
         BlocklistEntryResponse: {
             /** Format: date-time */
@@ -2998,6 +3154,12 @@ export interface components {
             /** Format: int64 */
             deleted: number;
         };
+        DirectImportBody: {
+            /** @description `"profilarr"` or `"trash"` */
+            kind: string;
+            media_type?: string;
+            payload: string;
+        };
         DiscoverEntryResponse: components["schemas"]["TmdbDiscoverEntry"] & {
             in_library: boolean;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
@@ -3236,11 +3398,13 @@ export interface components {
         };
         GeneralSettingsDto: {
             analytics_enabled: boolean;
+            frame_ancestors?: string;
             instance_name: string;
             language: string;
             log_level: string;
             public_url: string;
             timezone: string;
+            trusted_proxies?: string[];
         };
         /** @example 1 */
         GenreId: string;
@@ -3785,6 +3949,9 @@ export interface components {
             language: string;
             prefer_english_titles: boolean;
             region: string;
+            tmdb_base_url: string;
+            tvdb_base_url: string;
+            tvmaze_enabled: boolean;
         };
         /** @enum {string} */
         MinimumAvailability: "announced" | "in_cinemas" | "released";
@@ -3839,6 +4006,13 @@ export interface components {
         };
         /** @enum {string} */
         NotificationChannelType: "discord" | "ntfy" | "gotify" | "pushover" | "telegram" | "webhook";
+        ObservedProxyHeadersDto: {
+            cf_connecting_ip?: string | null;
+            host?: string | null;
+            x_forwarded_for?: string | null;
+            x_forwarded_host?: string | null;
+            x_forwarded_proto?: string | null;
+        };
         OidcPublicConfigDto: {
             allow_insecure_tls?: boolean;
             auto_provision?: boolean;
@@ -4239,6 +4413,12 @@ export interface components {
         };
         /** @enum {string} */
         ProfileMode: "simple" | "advanced";
+        ProfileOutcomeSummary: {
+            narrative: string;
+            upgrade_story: string;
+            will_block: string[];
+            will_download: string[];
+        };
         /** @example 1 */
         ProfileSyncSourceId: string;
         ProfileSyncSourceResponse: {
@@ -4286,6 +4466,23 @@ export interface components {
             indexer_count: number;
             ok: boolean;
             version?: string | null;
+        };
+        ProxyDiagnosticsResponse: {
+            active_base_path: string;
+            active_frame_ancestors: string;
+            active_trusted_proxies: string[];
+            detected_forward_auth_headers: {
+                [key: string]: string;
+            };
+            effective_client_ip?: string | null;
+            effective_origin?: string | null;
+            is_https: boolean;
+            matched_trusted_proxy: boolean;
+            observed_headers: components["schemas"]["ObservedProxyHeadersDto"];
+            observed_peer_ip?: string | null;
+            oidc_callback_url: string;
+            plex_callback_url: string;
+            suggestions: string[];
         };
         /** @example 1 */
         QualityDefinitionId: string;
@@ -4449,6 +4646,14 @@ export interface components {
         };
         RenameTagBody: {
             name: string;
+        };
+        RestoreBackupUploadBody: {
+            content: string;
+            filename: string;
+        };
+        RevokeSessionsResponse: {
+            /** Format: int64 */
+            revoked: number;
         };
         /** @example 1 */
         RoleId: string;
@@ -4686,6 +4891,7 @@ export interface components {
             expires_at: string;
             id: components["schemas"]["SessionId"];
             ip_address?: string | null;
+            is_current: boolean;
             user_agent?: string | null;
             user_id: components["schemas"]["UserId"];
         };
@@ -4740,11 +4946,27 @@ export interface components {
             /** Format: int32 */
             runtime_mins?: number | null;
         };
+        SimulatedReleaseVerdict: {
+            accepted: boolean;
+            /** Format: int32 */
+            custom_format_score: number;
+            is_best_pick: boolean;
+            label: string;
+            matched_formats: components["schemas"]["MatchedFormat"][];
+            quality: string;
+            quality_label: string;
+            rank?: number | null;
+            raw_title: string;
+            rejection_reasons: string[];
+            /** Format: double */
+            size_gb: number;
+        };
         SimulationResponse: {
-            custom_result?: components["schemas"]["ReleaseEvaluation"] | null;
+            best_pick?: components["schemas"]["SimulatedReleaseVerdict"] | null;
             /** Format: int32 */
             effective_cutoff_format_score: number;
-            samples: components["schemas"]["ReleaseEvaluation"][];
+            releases: components["schemas"]["SimulatedReleaseVerdict"][];
+            summary: components["schemas"]["ProfileOutcomeSummary"];
         };
         /** @enum {string} */
         SourceKind: "manual" | "scan" | "collection" | "arr_api";
@@ -4782,6 +5004,7 @@ export interface components {
         };
         SystemStatusResponse: {
             arch: string;
+            config_dir: string;
             database_backend: string;
             ffprobe_available: boolean;
             os: string;
@@ -4840,9 +5063,11 @@ export interface components {
         };
         TestTmdbBody: {
             api_key?: string | null;
+            base_url?: string | null;
         };
         TestTvdbBody: {
             api_key?: string | null;
+            base_url?: string | null;
             pin?: string | null;
         };
         TmdbDiscoverEntry: {
@@ -4924,6 +5149,12 @@ export interface components {
             /** Format: int64 */
             session_lifetime_days: number;
         };
+        UpdateBadGroupsFeedBody: {
+            custom_url?: string | null;
+            refresh?: boolean;
+            /** @description `"trash"` | `"dictionarry"` | `"both"` | `"custom"` */
+            source: string;
+        };
         UpdateCollectionBody: {
             library_id?: components["schemas"]["LibraryId"] | null;
             minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
@@ -4952,8 +5183,11 @@ export interface components {
             prefer_english_titles: boolean;
             region: string;
             tmdb_api_key?: string | null;
+            tmdb_base_url?: string;
             tvdb_api_key?: string | null;
+            tvdb_base_url?: string;
             tvdb_pin?: string | null;
+            tvmaze_enabled?: boolean;
         };
         UpdateQualityDefinitionBody: {
             /** Format: double */
@@ -8728,6 +8962,28 @@ export interface operations {
             };
         };
     };
+    test_unsaved_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveNotificationChannelBody"];
+            };
+        };
+        responses: {
+            /** @description Test notification sent for unsaved configuration */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_notification: {
         parameters: {
             query?: never;
@@ -8836,6 +9092,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AnimeSimplePreset"][];
+                };
+            };
+        };
+    };
+    get_bad_groups_feed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Community bad release groups feed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BadGroupsFeed"];
+                };
+            };
+        };
+    };
+    update_bad_groups_feed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateBadGroupsFeedBody"];
+            };
+        };
+        responses: {
+            /** @description Updated community bad release groups feed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BadGroupsFeed"];
+                };
+            };
+        };
+    };
+    refresh_bad_groups_feed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Refreshed community bad release groups feed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BadGroupsFeed"];
                 };
             };
         };
@@ -9209,6 +9529,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CustomFormatResponse"];
+                };
+            };
+        };
+    };
+    import_raw_payload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DirectImportBody"];
+            };
+        };
+        responses: {
+            /** @description Direct paste import summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogImportResponse"];
                 };
             };
         };
@@ -9863,6 +10207,35 @@ export interface operations {
             };
         };
     };
+    revoke_other_sessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Other sessions revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokeSessionsResponse"];
+                };
+            };
+            /** @description Session authentication required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     revoke_session: {
         parameters: {
             query?: never;
@@ -10129,6 +10502,26 @@ export interface operations {
             };
         };
     };
+    get_proxy_diagnostics: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Observed reverse-proxy headers and callback diagnostics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyDiagnosticsResponse"];
+                };
+            };
+        };
+    };
     get_metadata: {
         parameters: {
             query?: never;
@@ -10323,6 +10716,39 @@ export interface operations {
             };
         };
     };
+    restore_backup_upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreBackupUploadBody"];
+            };
+        };
+        responses: {
+            /** @description Uploaded backup restored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupRestoreResponse"];
+                };
+            };
+            /** @description Invalid backup payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     delete_backup: {
         parameters: {
             query?: never;
@@ -10341,6 +10767,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    download_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup snapshot filename */
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Download backup JSON file */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string;
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
         };
     };

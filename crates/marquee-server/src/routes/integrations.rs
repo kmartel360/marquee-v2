@@ -632,6 +632,28 @@ async fn delete_notification(
 
 #[utoipa::path(
     post,
+    path = "/notifications/test",
+    tag = "Notifications",
+    request_body = SaveNotificationChannelBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "Test notification sent for unsaved configuration"))
+)]
+async fn test_unsaved_notification(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<SaveNotificationChannelBody>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("system.settings")?;
+    state
+        .runtime
+        .notifications
+        .test_unsaved(body.into())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
     path = "/notifications/{id}/test",
     tag = "Notifications",
     params(("id" = NotificationChannelId, Path, description = "Notification channel ID")),
@@ -667,6 +689,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(test_media_server))
         .routes(routes!(refresh_media_server))
         .routes(routes!(list_notifications, create_notification))
+        .routes(routes!(test_unsaved_notification))
         .routes(routes!(
             get_notification,
             update_notification,

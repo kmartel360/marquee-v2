@@ -3,7 +3,8 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ pub struct SystemStatusResponse {
     pub uptime_seconds: i64,
     pub ffprobe_available: bool,
     pub secret_key_source: String,
+    pub config_dir: String,
 }
 
 impl From<SystemStatusView> for SystemStatusResponse {
@@ -45,6 +47,7 @@ impl From<SystemStatusView> for SystemStatusResponse {
             uptime_seconds: v.uptime_seconds,
             ffprobe_available: v.ffprobe_available,
             secret_key_source: v.secret_key_source,
+            config_dir: v.config_dir,
         }
     }
 }
@@ -421,6 +424,65 @@ async fn restore_backup(
     Ok(Json(res.into()))
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RestoreBackupUploadBody {
+    pub filename: String,
+    pub content: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/backups/{filename}/download",
+    tag = "System",
+    params(("filename" = String, Path, description = "Backup snapshot filename")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Download backup JSON file", content_type = "application/json", body = String),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn download_backup(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(filename): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    principal.require_permission("system.settings")?;
+    let bytes = state.runtime.system.read_backup_bytes(&filename).await?;
+    let safe_disp = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, safe_disp),
+        ],
+        bytes,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/system/backups/restore-upload",
+    tag = "System",
+    request_body = RestoreBackupUploadBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Uploaded backup restored", body = BackupRestoreResponse),
+        (status = 400, description = "Invalid backup payload", body = ErrorEnvelope)
+    )
+)]
+async fn restore_backup_upload(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<RestoreBackupUploadBody>,
+) -> Result<Json<BackupRestoreResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .system
+        .restore_backup_bytes(&body.filename, body.content.as_bytes())
+        .await?;
+    Ok(Json(res.into()))
+}
+
 #[utoipa::path(
     delete,
     path = "/system/backups/{filename}",
@@ -489,6 +551,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(system_diagnostics))
         .routes(routes!(browse_fs))
         .routes(routes!(list_backups, trigger_backup))
+        .routes(routes!(restore_backup_upload))
+        .routes(routes!(download_backup))
         .routes(routes!(restore_backup))
         .routes(routes!(delete_backup))
         .routes(routes!(list_log_files))

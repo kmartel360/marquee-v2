@@ -64,17 +64,40 @@ vi.mock('@/api/integrations', () => ({
   updateNotificationChannel: vi.fn(),
   deleteNotificationChannel: vi.fn(),
   testNotificationChannel: vi.fn(),
+  testUnsavedNotificationChannel: vi.fn(),
+}));
+
+vi.mock('@/api/libraries', () => ({
+  listLibraries: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/api/settings', () => ({
   getGeneralSettings: vi.fn().mockResolvedValue({
     instance_name: 'Marquee',
     public_url: 'https://marquee.lab',
+    trusted_proxies: [],
+    frame_ancestors: "'self'",
     timezone: 'UTC',
     language: 'en',
     log_level: 'info',
     analytics_enabled: false,
   }),
+  putGeneralSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
+  getAutomationSettings: vi.fn().mockResolvedValue({
+    rss_sync_interval_minutes: 15,
+    missing_upgrade_sweep_interval_minutes: 60,
+    cdh_interval_seconds: 60,
+    max_concurrent_downloads: 5,
+    auto_search_on_add: true,
+    auto_blocklist_on_failure: true,
+    bad_groups_enabled: true,
+    seadex_enabled: true,
+    seadex_best_bonus: 2000,
+    seadex_preferred_bonus: 1000,
+    cross_seed_webhook_url: null,
+    has_cross_seed_api_key: false,
+  }),
+  putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getMetadataSettings: vi.fn().mockResolvedValue({
     has_tmdb_api_key: true,
     has_tvdb_api_key: false,
@@ -152,6 +175,7 @@ vi.mock('@/api/security', () => ({
   deleteApiKey: vi.fn(),
   listSessions: vi.fn().mockResolvedValue([]),
   revokeSession: vi.fn(),
+  revokeOtherSessions: vi.fn().mockResolvedValue({ revoked: 0 }),
   listAuditLogs: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 50, has_more: false }),
 }));
 
@@ -163,9 +187,13 @@ vi.mock('@/api/system', () => ({
     os: 'linux',
     arch: 'x86_64',
     secret_key_source: 'file',
+    config_dir: '/config',
     started_at: '2026-01-01T00:00:00Z',
     uptime_seconds: 3600,
   }),
+  healthSourceToSettingsRoute: vi.fn().mockReturnValue('/settings/system'),
+  backupDownloadUrl: vi.fn((f: string) => `/api/v1/system/backups/${f}/download`),
+  restoreBackupUpload: vi.fn(),
   getDiagnostics: vi.fn().mockResolvedValue({
     media_items: 120,
     version_targets: 140,
@@ -223,8 +251,8 @@ describe('Settings Batch B (Integrations, Access & System)', () => {
     await router.isReady();
     const wrapper = mount(IntegrationsSettingsView, { global: { plugins: [i18n, router] } });
     await flushPromises();
-    expect(wrapper.text()).toContain('https://marquee.lab/arr/radarr');
-    expect(wrapper.text()).toContain('https://marquee.lab/arr/sonarr');
+    expect(wrapper.text()).toContain('https://marquee.lab/radarr');
+    expect(wrapper.text()).toContain('https://marquee.lab/sonarr');
   });
 
   it('renders MetadataSettingsView', async () => {

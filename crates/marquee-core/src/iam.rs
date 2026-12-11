@@ -928,6 +928,24 @@ impl IamService {
     // Sessions & Audit Logs
     // -----------------------------------------------------------------------
 
+    pub async fn session_id_for_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<Option<SessionId>, CoreError> {
+        let token_hash = crate::crypto::sha256_hex(raw_token);
+        let row = sessions::Entity::find()
+            .filter(sessions::Column::TokenHash.eq(token_hash))
+            .one(self.db.read().conn())
+            .await?;
+        let Some(s) = row else {
+            return Ok(None);
+        };
+        let sid: SessionId = s.id.parse().map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Invalid session UUID '{}': {e}", s.id))
+        })?;
+        Ok(Some(sid))
+    }
+
     pub async fn list_user_sessions(&self, user_id: UserId) -> Result<Vec<SessionView>, CoreError> {
         let now = Utc::now().fixed_offset();
         let rows = sessions::Entity::find()
@@ -988,6 +1006,44 @@ impl IamService {
         Ok(())
     }
 
+    pub async fn revoke_other_sessions(
+        &self,
+        user_id: UserId,
+        keep_session_id: Option<SessionId>,
+    ) -> Result<u64, CoreError> {
+        let uid_str = user_id.to_string();
+        let keep_str = keep_session_id.map(|s| s.to_string());
+        let hashes = self
+            .db
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let keep_str = keep_str.clone();
+                Box::pin(async move {
+                    let mut q =
+                        sessions::Entity::find().filter(sessions::Column::UserId.eq(&uid_str));
+                    if let Some(ref k) = keep_str {
+                        q = q.filter(sessions::Column::Id.ne(k));
+                    }
+                    let rows = q.all(tx).await?;
+                    let hashes: Vec<String> = rows.iter().map(|r| r.token_hash.clone()).collect();
+                    let ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
+                    if !ids.is_empty() {
+                        sessions::Entity::delete_many()
+                            .filter(sessions::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok::<Vec<String>, CoreError>(hashes)
+                })
+            })
+            .await?;
+        let count = hashes.len() as u64;
+        for h in &hashes {
+            self.auth.sessions().invalidate(h).await;
+        }
+        Ok(count)
+    }
+
     pub async fn list_audit_logs(
         &self,
         filter: AuditLogFilter,
@@ -1000,7 +1056,12 @@ impl IamService {
         if let Some(ref et) = filter.event_type
             && !et.trim().is_empty()
         {
-            q = q.filter(audit_logs::Column::EventType.eq(et.trim()));
+            let trimmed = et.trim();
+            if trimmed.ends_with('.') {
+                q = q.filter(audit_logs::Column::EventType.starts_with(trimmed));
+            } else {
+                q = q.filter(audit_logs::Column::EventType.eq(trimmed));
+            }
         }
         let total = q.clone().count(conn).await?;
         let page = filter.page.unwrap_or(1).max(1);

@@ -2,7 +2,7 @@
  * System: health, status, diagnostics, filesystem browser, backups, logs, jobs, schedules.
  * Also exposes the shell-telemetry helpers consumed by `stores/shell.ts`.
  */
-import { isApiClientError } from '@/lib/api';
+import { apiUrl, isApiClientError } from '@/lib/api';
 import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
 export type HealthResponse = Schema<'HealthResponse'>;
@@ -18,6 +18,7 @@ export type FsEntryResponse = Schema<'FsEntryResponse'>;
 export type BackupEntryResponse = Schema<'BackupEntryResponse'>;
 export type CreateBackupBody = Schema<'CreateBackupBody'>;
 export type BackupRestoreResponse = Schema<'BackupRestoreResponse'>;
+export type RestoreBackupUploadBody = Schema<'RestoreBackupUploadBody'>;
 export type LogFileResponse = Schema<'LogFileResponse'>;
 export type LogTailResponse = Schema<'LogTailResponse'>;
 export type JobResponse = Schema<'JobResponse'>;
@@ -74,6 +75,16 @@ export function createBackup(body?: CreateBackupBody | null): Promise<AsyncJobAc
 /** Restores a backup by filename (requires a restart to take full effect). */
 export function restoreBackup(filename: string): Promise<BackupRestoreResponse> {
   return api.post('/api/v1/system/backups/{filename}/restore', { path: { filename }, timeoutMs: 120_000 });
+}
+
+/** Restores a backup from uploaded JSON file contents. */
+export function restoreBackupUpload(body: RestoreBackupUploadBody): Promise<BackupRestoreResponse> {
+  return api.post('/api/v1/system/backups/restore-upload', { body, timeoutMs: 120_000 });
+}
+
+/** Direct download URL for a backup JSON file (respects PUBLIC_URL subpath). */
+export function backupDownloadUrl(filename: string): string {
+  return apiUrl(`/api/v1/system/backups/${encodeURIComponent(filename)}/download`);
 }
 
 export async function deleteBackup(filename: string): Promise<void> {

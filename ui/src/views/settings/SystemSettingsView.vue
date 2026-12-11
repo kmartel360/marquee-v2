@@ -3,26 +3,35 @@ import { computed, onMounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
   Archive,
+  ArrowRight,
   CheckCircle2,
+  Download,
   Loader2,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
+  Upload,
 } from 'lucide-vue-next';
+import { RouterLink } from 'vue-router';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import { getGeneralSettings, putGeneralSettings } from '@/api/settings';
 import {
+  backupDownloadUrl,
   createBackup,
   deleteBackup,
   getDiagnostics,
   getDiskSpace,
   getSystemHealth,
   getSystemStatus,
+  healthSourceToSettingsRoute,
   listBackups,
   listLogFiles,
   listSchedules,
   restoreBackup,
+  restoreBackupUpload,
   runSchedule,
   tailLogs,
   type BackupEntryResponse,
@@ -50,9 +59,23 @@ const backups = ref<BackupEntryResponse[]>([]);
 const logFiles = ref<LogFileResponse[]>([]);
 const selectedLogFile = ref('');
 const logLines = ref<string[]>([]);
+const logLineCount = ref(200);
+const logLevelFilter = ref('');
+const logSearch = ref('');
+const liveLogLevel = ref('info');
+const savingLogLevel = ref(false);
+
+const uploadInput = ref<HTMLInputElement | null>(null);
+const pendingUpload = ref<{ filename: string; content: string } | null>(null);
 
 const busyKey = ref<string | null>(null);
-const confirmAction = ref<{ kind: 'restore' | 'delete'; filename: string } | null>(null);
+const confirmAction = ref<{ kind: 'restore' | 'delete' | 'upload_restore'; filename: string } | null>(null);
+
+const filteredLogLines = computed(() => {
+  const q = logSearch.value.trim().toLowerCase();
+  if (!q) return logLines.value;
+  return logLines.value.filter((line) => line.toLowerCase().includes(q));
+});
 
 const tabs = computed(() => [
   { id: 'status', label: 'Status & Health', count: healthChecks.value.length || undefined },
@@ -81,14 +104,16 @@ async function loadTab(): Promise<void> {
     } else if (activeTab.value === 'backups') {
       backups.value = await listBackups();
     } else {
-      logFiles.value = await listLogFiles();
+      const [files, gen] = await Promise.all([
+        listLogFiles(),
+        getGeneralSettings().catch(() => null),
+      ]);
+      logFiles.value = files;
+      if (gen) liveLogLevel.value = gen.log_level;
       if (!selectedLogFile.value && logFiles.value[0]) {
         selectedLogFile.value = logFiles.value[0].filename;
       }
-      if (selectedLogFile.value) {
-        const res = await tailLogs({ file: selectedLogFile.value, lines: 200 });
-        logLines.value = res.lines;
-      }
+      await loadLogTail();
     }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load system info.';
@@ -122,14 +147,34 @@ async function handleCreateBackup(): Promise<void> {
   }
 }
 
+async function onBackupFilePicked(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    const content = await file.text();
+    pendingUpload.value = { filename: file.name, content };
+    confirmAction.value = { kind: 'upload_restore', filename: file.name };
+  } catch {
+    error.value = 'Failed to read selected backup file.';
+  }
+}
+
 async function executeBackupAction(): Promise<void> {
   if (!confirmAction.value) return;
   const { kind, filename } = confirmAction.value;
   busyKey.value = filename;
+  error.value = '';
+  feedback.value = '';
   try {
     if (kind === 'restore') {
-      await restoreBackup(filename);
-      feedback.value = `Restored backup "${filename}". Restart Marquee if needed.`;
+      const res = await restoreBackup(filename);
+      feedback.value = `Restored ${res.settings_restored} settings from "${filename}".`;
+    } else if (kind === 'upload_restore' && pendingUpload.value) {
+      const res = await restoreBackupUpload(pendingUpload.value);
+      pendingUpload.value = null;
+      feedback.value = `Restored ${res.settings_restored} settings from uploaded file "${filename}".`;
     } else {
       await deleteBackup(filename);
       feedback.value = `Deleted backup "${filename}".`;
@@ -144,13 +189,41 @@ async function executeBackupAction(): Promise<void> {
 }
 
 async function loadLogTail(): Promise<void> {
-  if (!selectedLogFile.value) return;
-  const res = await tailLogs({ file: selectedLogFile.value, lines: 200 });
+  const res = await tailLogs({
+    filename: selectedLogFile.value || undefined,
+    lines: logLineCount.value,
+    level: logLevelFilter.value || undefined,
+  });
   logLines.value = res.lines;
 }
 
+async function updateLiveLogLevel(): Promise<void> {
+  savingLogLevel.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const current = await getGeneralSettings();
+    await putGeneralSettings({ ...current, log_level: liveLogLevel.value });
+    feedback.value = `Live log level updated to "${liveLogLevel.value}".`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to update log level.';
+  } finally {
+    savingLogLevel.value = false;
+  }
+}
+
+function downloadLogTail(): void {
+  const blob = new Blob([filteredLogLines.value.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = selectedLogFile.value || 'marquee.log';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 watch(activeTab, () => void loadTab());
-watch(selectedLogFile, () => {
+watch([selectedLogFile, logLineCount, logLevelFilter], () => {
   if (activeTab.value === 'logs') void loadLogTail();
 });
 onMounted(() => void loadTab());
@@ -159,7 +232,7 @@ onMounted(() => void loadTab());
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
     <p class="text-sm text-muted">
-      Inspect runtime health, storage volumes, background schedules, encrypted backups, and bounded log tails.
+      Inspect runtime health, storage volumes, background schedules, encrypted backups, and live log tails.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="System sections" />
@@ -178,7 +251,7 @@ onMounted(() => void loadTab());
 
     <!-- Tab 1: Status & Health -->
     <section v-else-if="activeTab === 'status'" class="space-y-4">
-      <div v-if="status" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div v-if="status" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div class="border border-border bg-card rounded-ui p-3 space-y-1">
           <div class="micro-label">VERSION</div>
           <div class="font-mono text-sm font-semibold text-fg">{{ status.version }}</div>
@@ -197,6 +270,19 @@ onMounted(() => void loadTab());
             {{ status.ffprobe_available ? 'Available' : 'Missing' }}
           </div>
         </div>
+        <div class="border border-border bg-card rounded-ui p-3 space-y-1">
+          <div class="micro-label">SECRET KEY</div>
+          <div class="font-mono text-sm font-semibold uppercase text-fg">{{ status.secret_key_source }}</div>
+        </div>
+        <div class="border border-border bg-card rounded-ui p-3 space-y-1">
+          <div class="micro-label">PLATFORM</div>
+          <div class="font-mono text-xs font-semibold text-fg">{{ status.os }}/{{ status.arch }}</div>
+        </div>
+      </div>
+
+      <div v-if="status" class="border border-border bg-card rounded-ui px-4 py-2.5 font-mono text-xs flex flex-wrap justify-between gap-2">
+        <span class="text-muted">Config Directory</span>
+        <span class="text-fg break-all">{{ status.config_dir }}</span>
       </div>
 
       <!-- Health Checks -->
@@ -212,16 +298,22 @@ onMounted(() => void loadTab());
           <li
             v-for="(h, i) in healthChecks"
             :key="i"
-            class="px-4 py-2.5 flex items-start gap-2 text-xs"
+            class="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
           >
-            <AlertTriangle
-              class="h-4 w-4 shrink-0 mt-0.5"
-              :class="h.severity === 'error' ? 'text-err' : 'text-warn'"
-            />
-            <div class="min-w-0">
-              <div class="font-mono text-[11px] text-muted">{{ h.source }}</div>
-              <div class="text-fg break-words">{{ h.message }}</div>
+            <div class="flex items-start gap-2 min-w-0">
+              <AlertTriangle
+                class="h-4 w-4 shrink-0 mt-0.5"
+                :class="h.severity === 'error' ? 'text-err' : 'text-warn'"
+              />
+              <div class="min-w-0">
+                <div class="font-mono text-[11px] text-muted">{{ h.source }}</div>
+                <div class="text-fg break-words">{{ h.message }}</div>
+              </div>
             </div>
+            <RouterLink :to="healthSourceToSettingsRoute(h.source)" class="btn btn-sm shrink-0">
+              <span>Inspect</span>
+              <ArrowRight class="h-3 w-3" />
+            </RouterLink>
           </li>
         </ul>
       </div>
@@ -251,12 +343,14 @@ onMounted(() => void loadTab());
 
       <!-- Diagnostics Counts -->
       <div v-if="diagnostics" class="border border-border bg-card rounded-ui p-4 font-mono text-xs text-muted flex flex-wrap gap-x-5 gap-y-1.5 tabular-nums">
+        <span>Libraries: <strong class="text-fg">{{ diagnostics.libraries }}</strong></span>
         <span>Items: <strong class="text-fg">{{ diagnostics.media_items }}</strong></span>
         <span>Targets: <strong class="text-fg">{{ diagnostics.version_targets }}</strong></span>
         <span>Files: <strong class="text-fg">{{ diagnostics.media_files }}</strong></span>
         <span>Sessions: <strong class="text-fg">{{ diagnostics.active_sessions }}</strong></span>
         <span>Jobs Queued: <strong class="text-fg">{{ diagnostics.jobs_queued }}</strong></span>
         <span>Jobs Running: <strong class="text-fg">{{ diagnostics.jobs_running }}</strong></span>
+        <span>Outbox Pending: <strong class="text-fg">{{ diagnostics.outbox_pending }}</strong></span>
       </div>
     </section>
 
@@ -290,7 +384,18 @@ onMounted(() => void loadTab());
 
     <!-- Tab 3: Backups -->
     <section v-else-if="activeTab === 'backups'" class="space-y-3">
-      <div class="flex justify-end">
+      <div class="flex flex-wrap justify-end gap-2">
+        <input
+          ref="uploadInput"
+          type="file"
+          accept=".json,application/json"
+          class="hidden"
+          @change="onBackupFilePicked"
+        />
+        <button type="button" class="btn" @click="uploadInput?.click()">
+          <Upload class="h-3.5 w-3.5" />
+          <span>Upload &amp; Restore</span>
+        </button>
         <button type="button" class="btn btn-primary" :disabled="busyKey === 'backup'" @click="handleCreateBackup">
           <Archive class="h-3.5 w-3.5" />
           <span>Create Backup</span>
@@ -312,6 +417,10 @@ onMounted(() => void loadTab());
             </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
+            <a :href="backupDownloadUrl(b.filename)" :download="b.filename" class="btn btn-sm">
+              <Download class="h-3.5 w-3.5" />
+              <span>Download</span>
+            </a>
             <button type="button" class="btn btn-sm" @click="confirmAction = { kind: 'restore', filename: b.filename }">
               <RotateCcw class="h-3.5 w-3.5" />
               <span>Restore</span>
@@ -327,36 +436,86 @@ onMounted(() => void loadTab());
     <!-- Tab 4: Logs -->
     <section v-else class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <select v-model="selectedLogFile" class="field w-auto font-mono text-base sm:text-sm" aria-label="Log file">
-          <option v-for="lf in logFiles" :key="lf.filename" :value="lf.filename">
-            {{ lf.filename }} ({{ formatBytes(lf.size_bytes) }})
-          </option>
-        </select>
-        <button type="button" class="btn btn-sm" @click="loadLogTail">
-          <RefreshCw class="h-3.5 w-3.5" />
-          <span>Refresh Tail</span>
-        </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <select v-model="selectedLogFile" class="field w-auto font-mono text-base sm:text-sm" aria-label="Log file">
+            <option v-for="lf in logFiles" :key="lf.filename" :value="lf.filename">
+              {{ lf.filename }} ({{ formatBytes(lf.size_bytes) }})
+            </option>
+          </select>
+          <select v-model.number="logLineCount" class="field w-auto font-mono text-base sm:text-sm" aria-label="Line count">
+            <option :value="100">100 lines</option>
+            <option :value="200">200 lines</option>
+            <option :value="500">500 lines</option>
+            <option :value="1000">1000 lines</option>
+          </select>
+          <select v-model="logLevelFilter" class="field w-auto font-mono text-base sm:text-sm" aria-label="Filter level">
+            <option value="">All levels</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARN">WARN</option>
+            <option value="INFO">INFO</option>
+            <option value="DEBUG">DEBUG</option>
+          </select>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-1.5">
+            <span class="micro-label">LIVE LEVEL</span>
+            <select
+              v-model="liveLogLevel"
+              class="field w-auto font-mono text-xs"
+              :disabled="savingLogLevel"
+              @change="updateLiveLogLevel"
+            >
+              <option value="error">error</option>
+              <option value="warn">warn</option>
+              <option value="info">info</option>
+              <option value="debug">debug</option>
+              <option value="trace">trace</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-sm" @click="loadLogTail">
+            <RefreshCw class="h-3.5 w-3.5" />
+            <span>Refresh</span>
+          </button>
+          <button type="button" class="btn btn-sm" @click="downloadLogTail">
+            <Download class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div class="relative max-w-sm">
+        <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+        <input
+          v-model="logSearch"
+          type="search"
+          class="field pl-8 text-base sm:text-sm"
+          placeholder="Search log lines…"
+        />
       </div>
 
       <pre
         class="border border-border bg-bg rounded-ui p-3.5 font-mono text-[11px] text-fg overflow-x-auto max-h-[55dvh] leading-relaxed"
-      >{{ logLines.length ? logLines.join('\n') : 'No log lines available.' }}</pre>
+      >{{ filteredLogLines.length ? filteredLogLines.join('\n') : 'No log lines available.' }}</pre>
     </section>
 
     <ConfirmModal
       :open="Boolean(confirmAction)"
-      :title="confirmAction?.kind === 'restore' ? 'Restore Backup' : 'Delete Backup'"
+      :title="
+        confirmAction?.kind === 'delete'
+          ? 'Delete Backup'
+          : 'Restore Backup'
+      "
       :message="
         confirmAction
-          ? confirmAction.kind === 'restore'
-            ? `Restore '${confirmAction.filename}'? This will replace the current database.`
-            : `Delete backup '${confirmAction.filename}'?`
+          ? confirmAction.kind === 'delete'
+            ? `Delete backup '${confirmAction.filename}'?`
+            : `Restore settings from '${confirmAction.filename}'? This will overwrite current stored configuration.`
           : null
       "
-      :confirm-label="confirmAction?.kind === 'restore' ? 'Restore' : 'Delete'"
+      :confirm-label="confirmAction?.kind === 'delete' ? 'Delete' : 'Restore'"
       danger
       :busy="Boolean(busyKey)"
-      @close="confirmAction = null"
+      @close="confirmAction = null; pendingUpload = null"
       @confirm="executeBackupAction"
     />
   </div>

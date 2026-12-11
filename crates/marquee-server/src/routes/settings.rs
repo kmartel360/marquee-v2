@@ -1,33 +1,72 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthMethod, AuthSettings, AuthSettingsView, AutomationSettings, EnqueueJobRequest,
-    ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView, ForwardAuthConfig,
-    GeneralSettings, GrantExternalUserInput, JOB_ANIME_MAPPING_SYNC, JellyfinAuthConfig,
-    MarqueeUserOptionView, MetadataSettings, MetadataSettingsView, OidcPublicConfig,
-    PlexAuthConfig, TvMazeTestOutcome, UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
+    AuthMethod, AuthSettings, AuthSettingsView, AutomationSettings, AutomationSettingsView,
+    EnqueueJobRequest, ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView,
+    ForwardAuthConfig, GeneralSettings, GrantExternalUserInput, JOB_ANIME_MAPPING_SYNC,
+    JellyfinAuthConfig, MarqueeUserOptionView, MetadataSettings, MetadataSettingsView,
+    OidcPublicConfig, PlexAuthConfig, TvMazeTestOutcome, UpdateAuthSettingsInput,
+    UpdateAutomationSettingsInput, UpdateMetadataSettingsInput,
 };
 use marquee_domain::{MediaServerId, QueueClass};
 use marquee_integrations::{TmdbTestOutcome, TvdbTestOutcome};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
+
+fn default_frame_ancestors_dto() -> String {
+    "'self'".to_string()
+}
+
+fn default_true_dto() -> bool {
+    true
+}
+
+fn default_max_stalled_mins_dto() -> i32 {
+    180
+}
+
+fn default_max_metadata_mins_dto() -> i32 {
+    60
+}
+
+fn default_sweep_batch_size_dto() -> i32 {
+    25
+}
+
+fn default_sweep_cooldown_hours_dto() -> i32 {
+    24
+}
+
+fn default_max_auto_grabs_per_hour_dto() -> i32 {
+    10
+}
+
+fn default_protocol_preference_dto() -> String {
+    "none".to_string()
+}
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct GeneralSettingsDto {
     pub instance_name: String,
     pub public_url: String,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_frame_ancestors_dto")]
+    pub frame_ancestors: String,
     pub timezone: String,
     pub language: String,
     pub log_level: String,
@@ -39,6 +78,8 @@ impl From<GeneralSettings> for GeneralSettingsDto {
         Self {
             instance_name: s.instance_name,
             public_url: s.public_url,
+            trusted_proxies: s.trusted_proxies,
+            frame_ancestors: s.frame_ancestors,
             timezone: s.timezone,
             language: s.language,
             log_level: s.log_level,
@@ -52,12 +93,40 @@ impl From<GeneralSettingsDto> for GeneralSettings {
         Self {
             instance_name: s.instance_name,
             public_url: s.public_url,
+            trusted_proxies: s.trusted_proxies,
+            frame_ancestors: s.frame_ancestors,
             timezone: s.timezone,
             language: s.language,
             log_level: s.log_level,
             analytics_enabled: s.analytics_enabled,
         }
     }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ObservedProxyHeadersDto {
+    pub host: Option<String>,
+    pub x_forwarded_for: Option<String>,
+    pub x_forwarded_proto: Option<String>,
+    pub x_forwarded_host: Option<String>,
+    pub cf_connecting_ip: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProxyDiagnosticsResponse {
+    pub observed_peer_ip: Option<String>,
+    pub effective_client_ip: Option<String>,
+    pub effective_origin: Option<String>,
+    pub is_https: bool,
+    pub matched_trusted_proxy: bool,
+    pub active_trusted_proxies: Vec<String>,
+    pub active_base_path: String,
+    pub active_frame_ancestors: String,
+    pub observed_headers: ObservedProxyHeadersDto,
+    pub detected_forward_auth_headers: BTreeMap<String, String>,
+    pub oidc_callback_url: String,
+    pub plex_callback_url: String,
+    pub suggestions: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
@@ -280,10 +349,40 @@ pub struct AutomationSettingsDto {
     pub seadex_preferred_bonus: i32,
     pub seadex_best_bonus: i32,
     pub bad_groups_enabled: bool,
+    #[serde(default)]
+    pub stalled_cleanup_enabled: bool,
+    #[serde(default = "default_max_stalled_mins_dto")]
+    pub max_stalled_mins: i32,
+    #[serde(default = "default_max_metadata_mins_dto")]
+    pub max_metadata_mins: i32,
+    #[serde(default = "default_sweep_batch_size_dto")]
+    pub sweep_batch_size: i32,
+    #[serde(default = "default_sweep_cooldown_hours_dto")]
+    pub sweep_cooldown_hours: i32,
+    #[serde(default = "default_max_auto_grabs_per_hour_dto")]
+    pub max_auto_grabs_per_hour: i32,
+    #[serde(default)]
+    pub default_seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_protocol_preference_dto")]
+    pub protocol_preference: String,
+    #[serde(default = "default_true_dto")]
+    pub broadcast_pre_air_guard_enabled: bool,
+    #[serde(default = "default_true_dto")]
+    pub warn_on_copy_fallback: bool,
+    #[serde(default)]
+    pub cross_seed_webhook_url: Option<String>,
+    #[serde(default)]
+    pub has_cross_seed_api_key: bool,
+    /// Optional secret update on PUT (`None` preserves existing, `Some("")` clears).
+    #[serde(default, skip_serializing)]
+    pub cross_seed_api_key: Option<String>,
 }
 
-impl From<AutomationSettings> for AutomationSettingsDto {
-    fn from(s: AutomationSettings) -> Self {
+impl From<AutomationSettingsView> for AutomationSettingsDto {
+    fn from(v: AutomationSettingsView) -> Self {
+        let s = v.settings;
         Self {
             rss_sync_interval_minutes: s.rss_sync_interval_minutes,
             missing_upgrade_sweep_interval_minutes: s.missing_upgrade_sweep_interval_minutes,
@@ -295,23 +394,52 @@ impl From<AutomationSettings> for AutomationSettingsDto {
             seadex_preferred_bonus: s.seadex_preferred_bonus,
             seadex_best_bonus: s.seadex_best_bonus,
             bad_groups_enabled: s.bad_groups_enabled,
+            stalled_cleanup_enabled: s.stalled_cleanup_enabled,
+            max_stalled_mins: s.max_stalled_mins,
+            max_metadata_mins: s.max_metadata_mins,
+            sweep_batch_size: s.sweep_batch_size,
+            sweep_cooldown_hours: s.sweep_cooldown_hours,
+            max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
+            default_seed_ratio_limit: s.default_seed_ratio_limit,
+            default_seed_time_limit_mins: s.default_seed_time_limit_mins,
+            protocol_preference: s.protocol_preference,
+            broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
+            warn_on_copy_fallback: s.warn_on_copy_fallback,
+            cross_seed_webhook_url: s.cross_seed_webhook_url,
+            has_cross_seed_api_key: v.has_cross_seed_api_key,
+            cross_seed_api_key: None,
         }
     }
 }
 
-impl From<AutomationSettingsDto> for AutomationSettings {
+impl From<AutomationSettingsDto> for UpdateAutomationSettingsInput {
     fn from(s: AutomationSettingsDto) -> Self {
         Self {
-            rss_sync_interval_minutes: s.rss_sync_interval_minutes,
-            missing_upgrade_sweep_interval_minutes: s.missing_upgrade_sweep_interval_minutes,
-            cdh_interval_seconds: s.cdh_interval_seconds,
-            max_concurrent_downloads: s.max_concurrent_downloads,
-            auto_search_on_add: s.auto_search_on_add,
-            auto_blocklist_on_failure: s.auto_blocklist_on_failure,
-            seadex_enabled: s.seadex_enabled,
-            seadex_preferred_bonus: s.seadex_preferred_bonus,
-            seadex_best_bonus: s.seadex_best_bonus,
-            bad_groups_enabled: s.bad_groups_enabled,
+            settings: AutomationSettings {
+                rss_sync_interval_minutes: s.rss_sync_interval_minutes,
+                missing_upgrade_sweep_interval_minutes: s.missing_upgrade_sweep_interval_minutes,
+                cdh_interval_seconds: s.cdh_interval_seconds,
+                max_concurrent_downloads: s.max_concurrent_downloads,
+                auto_search_on_add: s.auto_search_on_add,
+                auto_blocklist_on_failure: s.auto_blocklist_on_failure,
+                seadex_enabled: s.seadex_enabled,
+                seadex_preferred_bonus: s.seadex_preferred_bonus,
+                seadex_best_bonus: s.seadex_best_bonus,
+                bad_groups_enabled: s.bad_groups_enabled,
+                stalled_cleanup_enabled: s.stalled_cleanup_enabled,
+                max_stalled_mins: s.max_stalled_mins,
+                max_metadata_mins: s.max_metadata_mins,
+                sweep_batch_size: s.sweep_batch_size,
+                sweep_cooldown_hours: s.sweep_cooldown_hours,
+                max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
+                default_seed_ratio_limit: s.default_seed_ratio_limit,
+                default_seed_time_limit_mins: s.default_seed_time_limit_mins,
+                protocol_preference: s.protocol_preference,
+                broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
+                warn_on_copy_fallback: s.warn_on_copy_fallback,
+                cross_seed_webhook_url: s.cross_seed_webhook_url,
+            },
+            cross_seed_api_key: s.cross_seed_api_key,
         }
     }
 }
@@ -324,6 +452,9 @@ pub struct MetadataSettingsResponse {
     pub prefer_english_titles: bool,
     pub default_episode_ordering: String,
     pub anime_mapping_sync_enabled: bool,
+    pub tvmaze_enabled: bool,
+    pub tmdb_base_url: String,
+    pub tvdb_base_url: String,
     pub has_tmdb_api_key: bool,
     pub has_tvdb_api_key: bool,
     pub has_tvdb_pin: bool,
@@ -338,6 +469,9 @@ impl From<MetadataSettingsView> for MetadataSettingsResponse {
             prefer_english_titles: v.settings.prefer_english_titles,
             default_episode_ordering: v.settings.default_episode_ordering,
             anime_mapping_sync_enabled: v.settings.anime_mapping_sync_enabled,
+            tvmaze_enabled: v.settings.tvmaze_enabled,
+            tmdb_base_url: v.settings.tmdb_base_url,
+            tvdb_base_url: v.settings.tvdb_base_url,
             has_tmdb_api_key: v.has_tmdb_api_key,
             has_tvdb_api_key: v.has_tvdb_api_key,
             has_tvdb_pin: v.has_tvdb_pin,
@@ -353,6 +487,12 @@ pub struct UpdateMetadataSettingsBody {
     pub prefer_english_titles: bool,
     pub default_episode_ordering: String,
     pub anime_mapping_sync_enabled: bool,
+    #[serde(default = "default_true_dto")]
+    pub tvmaze_enabled: bool,
+    #[serde(default)]
+    pub tmdb_base_url: String,
+    #[serde(default)]
+    pub tvdb_base_url: String,
     pub tmdb_api_key: Option<String>,
     pub tvdb_api_key: Option<String>,
     pub tvdb_pin: Option<String>,
@@ -361,12 +501,14 @@ pub struct UpdateMetadataSettingsBody {
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct TestTmdbBody {
     pub api_key: Option<String>,
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct TestTvdbBody {
     pub api_key: Option<String>,
     pub pin: Option<String>,
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -467,6 +609,113 @@ async fn update_auth(
     Ok(Json(updated.into()))
 }
 
+fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[utoipa::path(
+    get,
+    path = "/settings/general/proxy-diagnostics",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Observed reverse-proxy headers and callback diagnostics", body = ProxyDiagnosticsResponse))
+)]
+async fn get_proxy_diagnostics(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    headers: HeaderMap,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<ProxyDiagnosticsResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let general = state.runtime.settings.get_general().await?;
+    let auth = state.runtime.settings.get_auth().await?;
+
+    let observed_headers = ObservedProxyHeadersDto {
+        host: header_str(&headers, "host"),
+        x_forwarded_for: header_str(&headers, "x-forwarded-for"),
+        x_forwarded_proto: header_str(&headers, "x-forwarded-proto"),
+        x_forwarded_host: header_str(&headers, "x-forwarded-host"),
+        cf_connecting_ip: header_str(&headers, "cf-connecting-ip"),
+    };
+
+    let mut detected_forward_auth_headers = BTreeMap::new();
+    for hname in [
+        auth.settings.forward_auth.user_header.as_str(),
+        auth.settings.forward_auth.email_header.as_str(),
+        auth.settings.forward_auth.groups_header.as_str(),
+        "remote-user",
+        "x-forwarded-user",
+        "x-authentik-username",
+    ] {
+        let key = hname.trim().to_ascii_lowercase();
+        if !key.is_empty()
+            && !detected_forward_auth_headers.contains_key(&key)
+            && let Some(val) = header_str(&headers, &key)
+        {
+            detected_forward_auth_headers.insert(key, val);
+        }
+    }
+
+    let base_origin = if !general.public_url.trim().is_empty() {
+        general.public_url.trim().trim_end_matches('/').to_string()
+    } else if let Some(origin) = state.proxy.public_origin.as_deref() {
+        format!("{}{}", origin.trim_end_matches('/'), state.proxy.base_path)
+    } else if let Some(origin) = ctx.effective_origin() {
+        format!("{}{}", origin.trim_end_matches('/'), state.proxy.base_path)
+    } else {
+        "http://localhost:9897".to_string()
+    };
+
+    let mut suggestions = Vec::new();
+    let has_forwarded = observed_headers.x_forwarded_for.is_some()
+        || observed_headers.x_forwarded_proto.is_some()
+        || observed_headers.x_forwarded_host.is_some();
+    if has_forwarded && !ctx.is_trusted_proxy {
+        suggestions.push(
+            "X-Forwarded-* headers were received, but the TCP peer IP is not in TRUSTED_PROXIES. Add your proxy subnet to TRUSTED_PROXIES (env var) and restart Marquee."
+                .to_string(),
+        );
+    }
+    if base_origin.starts_with("https://") && !ctx.is_https {
+        suggestions.push(
+            "Public URL uses HTTPS, but the current request was not detected as HTTPS. Ensure your reverse proxy sends X-Forwarded-Proto: https and is trusted."
+                .to_string(),
+        );
+    }
+    if auth.settings.forward_auth.enabled && !ctx.is_trusted_proxy {
+        suggestions.push(
+            "Forward-Auth is enabled, but this request did not come from a trusted proxy. Forward-Auth headers are ignored for untrusted peers."
+                .to_string(),
+        );
+    }
+
+    Ok(Json(ProxyDiagnosticsResponse {
+        observed_peer_ip: ctx.peer_ip.map(|ip| ip.to_string()),
+        effective_client_ip: ctx.client_ip_string(),
+        effective_origin: ctx.effective_origin(),
+        is_https: ctx.is_https,
+        matched_trusted_proxy: ctx.is_trusted_proxy,
+        active_trusted_proxies: state
+            .proxy
+            .trusted_proxies
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        active_base_path: state.proxy.base_path.clone(),
+        active_frame_ancestors: state.proxy.frame_ancestors.clone(),
+        observed_headers,
+        detected_forward_auth_headers,
+        oidc_callback_url: format!("{base_origin}/auth/oidc/callback"),
+        plex_callback_url: format!("{base_origin}/login"),
+        suggestions,
+    }))
+}
+
 #[utoipa::path(
     get,
     path = "/settings/automation",
@@ -479,7 +728,7 @@ async fn get_automation(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
-    let cfg = state.runtime.settings.get_automation().await?;
+    let cfg = state.runtime.settings.get_automation_view().await?;
     Ok(Json(cfg.into()))
 }
 
@@ -500,7 +749,7 @@ async fn update_automation(
     let updated = state
         .runtime
         .settings
-        .update_automation(body.into())
+        .update_automation_with_secrets(body.into())
         .await?;
     Ok(Json(updated.into()))
 }
@@ -546,6 +795,9 @@ async fn update_metadata(
                 prefer_english_titles: body.prefer_english_titles,
                 default_episode_ordering: body.default_episode_ordering,
                 anime_mapping_sync_enabled: body.anime_mapping_sync_enabled,
+                tvmaze_enabled: body.tvmaze_enabled,
+                tmdb_base_url: body.tmdb_base_url,
+                tvdb_base_url: body.tvdb_base_url,
             },
             tmdb_api_key: body.tmdb_api_key,
             tvdb_api_key: body.tvdb_api_key,
@@ -572,11 +824,14 @@ async fn test_tmdb(
     body: Option<Json<TestTmdbBody>>,
 ) -> Result<Json<TmdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
-    let override_key = body.and_then(|Json(b)| b.api_key);
+    let (override_key, override_url) = match body {
+        Some(Json(b)) => (b.api_key, b.base_url),
+        None => (None, None),
+    };
     let res = state
         .runtime
         .settings
-        .test_tmdb(override_key.as_deref())
+        .test_tmdb_with_url(override_key.as_deref(), override_url.as_deref())
         .await?;
     Ok(Json(res))
 }
@@ -598,14 +853,14 @@ async fn test_tvdb(
     body: Option<Json<TestTvdbBody>>,
 ) -> Result<Json<TvdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
-    let (key, pin) = match body {
-        Some(Json(b)) => (b.api_key, b.pin),
-        None => (None, None),
+    let (key, pin, base_url) = match body {
+        Some(Json(b)) => (b.api_key, b.pin, b.base_url),
+        None => (None, None, None),
     };
     let res = state
         .runtime
         .settings
-        .test_tvdb(key.as_deref(), pin.as_deref())
+        .test_tvdb_with_url(key.as_deref(), pin.as_deref(), base_url.as_deref())
         .await?;
     Ok(Json(res))
 }
@@ -897,6 +1152,7 @@ async fn revoke_external_auth_user(
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_general, update_general))
+        .routes(routes!(get_proxy_diagnostics))
         .routes(routes!(get_auth, update_auth))
         .routes(routes!(list_plex_auth_users))
         .routes(routes!(list_jellyfin_auth_users))

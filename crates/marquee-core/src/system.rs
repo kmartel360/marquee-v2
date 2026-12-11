@@ -39,6 +39,7 @@ pub struct SystemStatusView {
     pub uptime_seconds: i64,
     pub ffprobe_available: bool,
     pub secret_key_source: String,
+    pub config_dir: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +219,7 @@ impl SystemService {
             uptime_seconds,
             ffprobe_available: probe_ok,
             secret_key_source: key_source.to_string(),
+            config_dir: self.data_dir.display().to_string(),
         }
     }
 
@@ -651,7 +653,7 @@ impl SystemService {
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("delete_backup join failed: {e}")))?
     }
 
-    pub async fn restore_backup(&self, filename: &str) -> Result<BackupRestoreSummary, CoreError> {
+    pub async fn read_backup_bytes(&self, filename: &str) -> Result<Vec<u8>, CoreError> {
         let safe = Self::validate_safe_filename(filename)?;
         if !safe.ends_with(".json") {
             return Err(CoreError::validation(
@@ -660,11 +662,10 @@ impl SystemService {
             ));
         }
         let dir = self.backup_dir.clone();
-        let safe_clone = safe.clone();
-        let snapshot: BackupSnapshot = tokio::task::spawn_blocking(move || {
-            let path = resolve_confined_regular_file(&dir, &safe_clone, "Backup")?;
+        tokio::task::spawn_blocking(move || {
+            let path = resolve_confined_regular_file(&dir, &safe, "Backup")?;
             let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed stating backup '{safe_clone}': {e}"))
+                CoreError::Internal(anyhow::anyhow!("Failed stating backup '{safe}': {e}"))
             })?;
             if meta.len() > MAX_BACKUP_BYTES {
                 return Err(CoreError::validation(
@@ -672,18 +673,37 @@ impl SystemService {
                     Some("filename"),
                 ));
             }
-            let raw = std::fs::read(&path).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed reading backup '{safe_clone}': {e}"))
-            })?;
-            serde_json::from_slice(&raw).map_err(|e| {
-                CoreError::validation(format!("Invalid backup JSON: {e}"), Some("filename"))
+            std::fs::read(&path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed reading backup '{safe}': {e}"))
             })
         })
         .await
-        .map_err(|e| CoreError::Internal(anyhow::anyhow!("restore_backup join failed: {e}")))??;
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("read_backup_bytes join failed: {e}")))?
+    }
 
-        // Verify all encrypted settings in the backup can be decrypted with the active SecretKey
-        // before modifying the database.
+    pub async fn restore_backup_bytes(
+        &self,
+        filename: &str,
+        raw: &[u8],
+    ) -> Result<BackupRestoreSummary, CoreError> {
+        let safe = Self::validate_safe_filename(filename)?;
+        if raw.len() as u64 > MAX_BACKUP_BYTES {
+            return Err(CoreError::validation(
+                format!("Backup exceeds maximum allowed size ({MAX_BACKUP_BYTES} bytes)"),
+                Some("content"),
+            ));
+        }
+        let snapshot: BackupSnapshot = serde_json::from_slice(raw).map_err(|e| {
+            CoreError::validation(format!("Invalid backup JSON: {e}"), Some("content"))
+        })?;
+        self.apply_backup_snapshot(safe, snapshot).await
+    }
+
+    async fn apply_backup_snapshot(
+        &self,
+        filename: String,
+        snapshot: BackupSnapshot,
+    ) -> Result<BackupRestoreSummary, CoreError> {
         for row in &snapshot.settings {
             if row.encrypted {
                 self.config
@@ -737,9 +757,14 @@ impl SystemService {
         self.config.invalidate_all();
 
         Ok(BackupRestoreSummary {
-            filename: safe,
+            filename,
             settings_restored: count,
         })
+    }
+
+    pub async fn restore_backup(&self, filename: &str) -> Result<BackupRestoreSummary, CoreError> {
+        let raw = self.read_backup_bytes(filename).await?;
+        self.restore_backup_bytes(filename, &raw).await
     }
 
     pub async fn list_log_files(&self) -> Result<Vec<LogFileView>, CoreError> {

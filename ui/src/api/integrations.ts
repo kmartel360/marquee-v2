@@ -106,3 +106,8 @@ export async function deleteNotificationChannel(id: string): Promise<void> {
 export async function testNotificationChannel(id: string): Promise<void> {
   await api.post('/api/v1/notifications/{id}/test', { path: { id } });
 }
+
+/** Tests an unsaved notification channel configuration before saving. */
+export async function testUnsavedNotificationChannel(body: SaveNotificationChannelBody): Promise<void> {
+  await api.post('/api/v1/notifications/test', { body });
+}

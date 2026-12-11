@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { Pencil, Plus, Shield, Trash2 } from 'lucide-vue-next';
+import {
+  CheckCircle2,
+  Copy,
+  Eye,
+  EyeOff,
+  Pencil,
+  Plus,
+  Shield,
+  Trash2,
+} from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
@@ -11,28 +20,40 @@ import {
   deleteUser,
   listRoles,
   listUsers,
+  setUserOverrides,
   updateRole,
   updateUser,
+  type PermissionEffect,
   type RoleResponse,
   type UserResponse,
 } from '@/api/iam';
 import { ApiClientError } from '@/lib/api';
 
-const ALL_PERMISSIONS = [
-  'library.view',
-  'library.manage',
-  'library.delete',
-  'calendar.view',
-  'queue.view',
-  'queue.manage',
-  'system.settings',
-  'system.users',
-  'system.audit',
+interface PermMeta {
+  key: string;
+  label: string;
+  description: string;
+  group: 'Library' | 'Queue & Downloads' | 'System & Security';
+}
+
+const PERMISSION_META: PermMeta[] = [
+  { key: 'library.view', label: 'View Library', description: 'Browse movies, series, anime, and details.', group: 'Library' },
+  { key: 'library.manage', label: 'Manage Library', description: 'Add, edit, scan, search, and organize titles.', group: 'Library' },
+  { key: 'library.delete', label: 'Delete Media', description: 'Remove titles and delete files from disk.', group: 'Library' },
+  { key: 'calendar.view', label: 'View Calendar', description: 'View upcoming release & air-date schedules.', group: 'Library' },
+  { key: 'queue.view', label: 'View Queue', description: 'Inspect active downloads, history, and blocklist.', group: 'Queue & Downloads' },
+  { key: 'queue.manage', label: 'Manage Queue', description: 'Grab releases, cancel/retry downloads, manual import.', group: 'Queue & Downloads' },
+  { key: 'system.settings', label: 'System Settings', description: 'Modify instance, quality, indexer, and integration settings.', group: 'System & Security' },
+  { key: 'system.users', label: 'Manage Users & Roles', description: 'Create/edit users, roles, and external auth grants.', group: 'System & Security' },
+  { key: 'system.audit', label: 'Audit & Logs', description: 'Inspect security audit trails and system logs.', group: 'System & Security' },
 ];
+
+const PERM_GROUPS = ['Library', 'Queue & Downloads', 'System & Security'] as const;
 
 const activeTab = ref<'users' | 'roles'>('users');
 const loading = ref(true);
 const error = ref('');
+const feedback = ref('');
 const users = ref<UserResponse[]>([]);
 const roles = ref<RoleResponse[]>([]);
 
@@ -40,12 +61,14 @@ const roles = ref<RoleResponse[]>([]);
 const userModalOpen = ref(false);
 const userEditId = ref<string | null>(null);
 const savingUser = ref(false);
+const showUserPassword = ref(false);
 const userForm = reactive({
   username: '',
   email: '',
   password: '',
   disabled: false,
   role_ids: [] as string[],
+  overrides: {} as Record<string, PermissionEffect | 'default'>,
 });
 
 // Role modal
@@ -66,6 +89,10 @@ const tabs = computed(() => [
   { id: 'roles', label: 'Roles & Permissions', count: roles.value.length },
 ]);
 
+function permLabel(key: string): string {
+  return PERMISSION_META.find((p) => p.key === key)?.label ?? key;
+}
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
@@ -80,18 +107,34 @@ async function loadAll(): Promise<void> {
   }
 }
 
+function resetOverridesMap(u?: UserResponse): void {
+  const map: Record<string, PermissionEffect | 'default'> = {};
+  for (const p of PERMISSION_META) {
+    map[p.key] = 'default';
+  }
+  if (u?.overrides) {
+    for (const ov of u.overrides) {
+      map[ov.permission] = ov.effect;
+    }
+  }
+  userForm.overrides = map;
+}
+
 function openCreateUser(): void {
   userEditId.value = null;
+  showUserPassword.value = false;
   userForm.username = '';
   userForm.email = '';
   userForm.password = '';
   userForm.disabled = false;
   userForm.role_ids = roles.value[0] ? [String(roles.value[0].id)] : [];
+  resetOverridesMap();
   userModalOpen.value = true;
 }
 
 function openEditUser(u: UserResponse): void {
   userEditId.value = String(u.id);
+  showUserPassword.value = false;
   userForm.username = u.username;
   userForm.email = u.email ?? '';
   userForm.password = '';
@@ -99,6 +142,7 @@ function openEditUser(u: UserResponse): void {
   userForm.role_ids = roles.value
     .filter((r) => u.roles.includes(r.name))
     .map((r) => String(r.id));
+  resetOverridesMap(u);
   userModalOpen.value = true;
 }
 
@@ -112,9 +156,11 @@ async function saveUser(): Promise<void> {
   if (!userForm.username.trim()) return;
   savingUser.value = true;
   error.value = '';
+  feedback.value = '';
   try {
-    if (userEditId.value) {
-      await updateUser(userEditId.value, {
+    let targetUserId = userEditId.value;
+    if (targetUserId) {
+      await updateUser(targetUserId, {
         username: userForm.username.trim(),
         email: userForm.email.trim() || null,
         password: userForm.password.trim() || undefined,
@@ -122,15 +168,24 @@ async function saveUser(): Promise<void> {
         role_ids: userForm.role_ids,
       });
     } else {
-      await createUser({
+      const created = await createUser({
         username: userForm.username.trim(),
         email: userForm.email.trim() || null,
         password: userForm.password.trim() || null,
         disabled: userForm.disabled,
         role_ids: userForm.role_ids,
       });
+      targetUserId = String(created.id);
     }
+
+    const overrideList = Object.entries(userForm.overrides)
+      .filter(([, eff]) => eff === 'allow' || eff === 'deny')
+      .map(([permission, effect]) => ({ permission, effect: effect as PermissionEffect }));
+
+    await setUserOverrides(targetUserId, { overrides: overrideList });
+
     userModalOpen.value = false;
+    feedback.value = `Saved user "${userForm.username.trim()}".`;
     await loadAll();
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save user.';
@@ -144,6 +199,14 @@ function openCreateRole(): void {
   roleForm.name = '';
   roleForm.description = '';
   roleForm.permissions = ['library.view'];
+  roleModalOpen.value = true;
+}
+
+function openCloneRole(r: RoleResponse): void {
+  roleEditId.value = null;
+  roleForm.name = `${r.name} (Copy)`;
+  roleForm.description = r.description ?? '';
+  roleForm.permissions = [...r.permissions];
   roleModalOpen.value = true;
 }
 
@@ -165,6 +228,7 @@ async function saveRole(): Promise<void> {
   if (!roleForm.name.trim()) return;
   savingRole.value = true;
   error.value = '';
+  feedback.value = '';
   const body = {
     name: roleForm.name.trim(),
     description: roleForm.description.trim() || null,
@@ -174,6 +238,7 @@ async function saveRole(): Promise<void> {
     if (roleEditId.value) await updateRole(roleEditId.value, body);
     else await createRole(body);
     roleModalOpen.value = false;
+    feedback.value = `Saved role "${body.name}".`;
     await loadAll();
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save role.';
@@ -204,11 +269,19 @@ onMounted(() => void loadAll());
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
     <p class="text-sm text-muted">
-      Manage user accounts, role assignments, and granular RBAC permissions. Last-Admin lockout protection is enforced server-side.
+      Manage user accounts, role assignments, per-user permission overrides, and custom RBAC roles. Last-Admin lockout protection is enforced server-side.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="IAM sections" />
 
+    <div
+      v-if="feedback"
+      class="flex items-center gap-2 border border-ok/40 bg-ok-soft text-ok px-3.5 py-2 rounded-ui text-xs font-mono"
+      role="status"
+    >
+      <CheckCircle2 class="h-4 w-4 shrink-0" />
+      <span>{{ feedback }}</span>
+    </div>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
     <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading IAM…</div>
 
@@ -226,7 +299,7 @@ onMounted(() => void loadAll());
           :key="u.id"
           class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
         >
-          <div class="min-w-0 space-y-0.5">
+          <div class="min-w-0 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-sm font-semibold text-fg">{{ u.username }}</span>
               <span
@@ -235,6 +308,19 @@ onMounted(() => void loadAll());
                 class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-fg rounded-chip"
               >
                 {{ role }}
+              </span>
+              <span
+                v-for="ident in u.identities"
+                :key="String(ident.id)"
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 bg-bg text-accent rounded-chip"
+              >
+                {{ ident.provider }}
+              </span>
+              <span
+                v-if="u.overrides.length > 0"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-warn/40 bg-warn-soft text-warn rounded-chip"
+              >
+                {{ u.overrides.length }} override{{ u.overrides.length === 1 ? '' : 's' }}
               </span>
               <span v-if="u.disabled" class="px-1.5 py-0.5 font-mono text-[10px] bg-err-soft text-err rounded-chip">
                 Disabled
@@ -245,6 +331,7 @@ onMounted(() => void loadAll());
           <div class="flex items-center gap-1.5 shrink-0">
             <button type="button" class="btn btn-sm" @click="openEditUser(u)">
               <Pencil class="h-3.5 w-3.5" />
+              <span>Edit</span>
             </button>
             <button
               type="button"
@@ -273,34 +360,42 @@ onMounted(() => void loadAll());
           class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
         >
           <div class="min-w-0 space-y-1">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <Shield class="h-3.5 w-3.5 text-accent" />
               <span class="text-sm font-semibold text-fg">{{ r.name }}</span>
               <span v-if="r.is_system" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-obi border border-border text-muted rounded-chip">
                 System
               </span>
             </div>
+            <p v-if="r.description" class="text-xs text-muted">{{ r.description }}</p>
             <div class="flex flex-wrap gap-1">
               <span
                 v-for="perm in r.permissions"
                 :key="perm"
                 class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-muted rounded-chip"
+                :title="perm"
               >
-                {{ perm }}
+                {{ permLabel(perm) }}
               </span>
             </div>
           </div>
-          <div v-if="!r.is_system" class="flex items-center gap-1.5 shrink-0">
-            <button type="button" class="btn btn-sm" @click="openEditRole(r)">
-              <Pencil class="h-3.5 w-3.5" />
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" class="btn btn-sm" title="Clone role" @click="openCloneRole(r)">
+              <Copy class="h-3.5 w-3.5" />
+              <span>Clone</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-sm text-err"
-              @click="deleteTarget = { kind: 'role', id: String(r.id), label: r.name }"
-            >
-              <Trash2 class="h-3.5 w-3.5" />
-            </button>
+            <template v-if="!r.is_system">
+              <button type="button" class="btn btn-sm" @click="openEditRole(r)">
+                <Pencil class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm text-err"
+                @click="deleteTarget = { kind: 'role', id: String(r.id), label: r.name }"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </template>
           </div>
         </div>
       </div>
@@ -309,26 +404,45 @@ onMounted(() => void loadAll());
     <!-- User Modal -->
     <ArchitecturalModal
       :open="userModalOpen"
-      :title="userEditId ? 'Edit User' : 'Add User'"
-      size="md"
+      :title="userEditId ? 'Edit User & Access' : 'Add User'"
+      size="lg"
       :busy="savingUser"
       @close="userModalOpen = false"
     >
-      <form class="space-y-3" @submit.prevent="saveUser">
-        <label class="block space-y-1">
-          <span class="micro-label">Username</span>
-          <input v-model="userForm.username" type="text" class="field text-base sm:text-sm" required />
-        </label>
-        <label class="block space-y-1">
-          <span class="micro-label">Email</span>
-          <input v-model="userForm.email" type="email" class="field text-base sm:text-sm" />
-        </label>
+      <form class="space-y-4" @submit.prevent="saveUser">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">Username</span>
+            <input v-model="userForm.username" type="text" class="field text-base sm:text-sm" required />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Email</span>
+            <input v-model="userForm.email" type="email" class="field text-base sm:text-sm" />
+          </label>
+        </div>
+
         <label class="block space-y-1">
           <span class="micro-label">Password {{ userEditId ? '(leave blank to keep)' : '' }}</span>
-          <input v-model="userForm.password" type="password" class="field text-base sm:text-sm" autocomplete="new-password" />
+          <div class="relative">
+            <input
+              v-model="userForm.password"
+              :type="showUserPassword ? 'text' : 'password'"
+              class="field text-base sm:text-sm pr-10"
+              autocomplete="new-password"
+            />
+            <button
+              type="button"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              @click="showUserPassword = !showUserPassword"
+            >
+              <EyeOff v-if="showUserPassword" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
         </label>
+
         <div class="space-y-1.5">
-          <span class="micro-label">Roles</span>
+          <span class="micro-label">Assigned Roles</span>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="r in roles"
@@ -342,6 +456,35 @@ onMounted(() => void loadAll());
             </button>
           </div>
         </div>
+
+        <div class="space-y-2 border-t border-border pt-3">
+          <div class="micro-label">PER-USER PERMISSION OVERRIDES</div>
+          <p class="text-xs text-muted">
+            Override role permissions for this user. <strong>Deny</strong> always takes precedence over role grants.
+          </p>
+          <div class="divide-y divide-border border border-border rounded-ui bg-bg max-h-56 overflow-y-auto">
+            <div
+              v-for="p in PERMISSION_META"
+              :key="p.key"
+              class="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+            >
+              <div class="min-w-0">
+                <div class="font-medium text-fg">{{ p.label }}</div>
+                <div class="font-mono text-[10px] text-muted">{{ p.key }}</div>
+              </div>
+              <select
+                v-model="userForm.overrides[p.key]"
+                class="field w-auto text-xs py-1"
+                :aria-label="`Override for ${p.label}`"
+              >
+                <option value="default">Inherit Role</option>
+                <option value="allow">Allow</option>
+                <option value="deny">Deny</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="userForm.disabled" type="checkbox" class="accent-[var(--accent)]" />
           <span>Disable account</span>
@@ -357,35 +500,43 @@ onMounted(() => void loadAll());
     <ArchitecturalModal
       :open="roleModalOpen"
       :title="roleEditId ? 'Edit Role' : 'Add Role'"
-      size="md"
+      size="lg"
       :busy="savingRole"
       @close="roleModalOpen = false"
     >
-      <form class="space-y-3" @submit.prevent="saveRole">
-        <label class="block space-y-1">
-          <span class="micro-label">Role Name</span>
-          <input v-model="roleForm.name" type="text" class="field text-base sm:text-sm" required />
-        </label>
-        <label class="block space-y-1">
-          <span class="micro-label">Description</span>
-          <input v-model="roleForm.description" type="text" class="field text-base sm:text-sm" />
-        </label>
-        <div class="space-y-1.5">
-          <span class="micro-label">Permissions</span>
-          <div class="grid grid-cols-2 gap-2">
-            <label
-              v-for="p in ALL_PERMISSIONS"
-              :key="p"
-              class="inline-flex items-center gap-2 text-xs font-mono text-fg cursor-pointer"
-            >
-              <input
-                type="checkbox"
-                class="accent-[var(--accent)]"
-                :checked="roleForm.permissions.includes(p)"
-                @change="togglePerm(p)"
-              />
-              <span>{{ p }}</span>
-            </label>
+      <form class="space-y-4" @submit.prevent="saveRole">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="micro-label">Role Name</span>
+            <input v-model="roleForm.name" type="text" class="field text-base sm:text-sm" required />
+          </label>
+          <label class="block space-y-1">
+            <span class="micro-label">Description</span>
+            <input v-model="roleForm.description" type="text" class="field text-base sm:text-sm" />
+          </label>
+        </div>
+
+        <div class="space-y-3">
+          <div v-for="group in PERM_GROUPS" :key="group" class="space-y-1.5">
+            <span class="micro-label">{{ group }}</span>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label
+                v-for="p in PERMISSION_META.filter((m) => m.group === group)"
+                :key="p.key"
+                class="flex items-start gap-2 border border-border bg-bg rounded-ui p-2.5 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  class="accent-[var(--accent)] mt-0.5"
+                  :checked="roleForm.permissions.includes(p.key)"
+                  @change="togglePerm(p.key)"
+                />
+                <span class="min-w-0">
+                  <span class="block text-xs font-medium text-fg">{{ p.label }}</span>
+                  <span class="block text-[11px] text-muted">{{ p.description }}</span>
+                </span>
+              </label>
+            </div>
           </div>
         </div>
       </form>

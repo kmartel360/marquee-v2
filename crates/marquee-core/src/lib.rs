@@ -106,12 +106,13 @@ pub use scanner::{
     TargetScanReport, UnmatchedFile,
 };
 pub use settings::{
-    AuthSecrets, AuthSettings, AuthSettingsView, AutomationSettings, CONFIG_KEY_AUTH,
-    CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
+    AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,
+    AutomationSettingsView, CONFIG_KEY_AUTH, CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION,
+    CONFIG_KEY_AUTOMATION_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
     CONFIG_KEY_METADATA_SECRETS, ForwardAuthConfig, GeneralSettings, JOB_ANIME_MAPPING_SYNC,
     JellyfinAuthConfig, MetadataSecrets, MetadataSettings, MetadataSettingsView, OidcPublicConfig,
     PlexAuthConfig, SettingsService, TvMazeTestOutcome, UpdateAuthSettingsInput,
-    UpdateMetadataSettingsInput,
+    UpdateAutomationSettingsInput, UpdateMetadataSettingsInput,
 };
 pub use system::{
     BackupEntryView, BackupRestoreSummary, DiskSpaceView, FsBrowseResult, FsEntryView,

@@ -7,6 +7,7 @@ export type ApiKeyResponse = Schema<'ApiKeyResponse'>;
 export type CreateApiKeyBody = Schema<'CreateApiKeyBody'>;
 export type CreatedApiKeyResponse = Schema<'CreatedApiKeyResponse'>;
 export type SessionResponse = Schema<'SessionResponse'>;
+export type RevokeSessionsResponse = Schema<'RevokeSessionsResponse'>;
 export type AuditLogResponse = Schema<'AuditLogResponse'>;
 export type AuditLogPageDto = Schema<'AuditLogPageDto'>;
 
@@ -31,6 +32,10 @@ export function listSessions(): Promise<SessionResponse[]> {
 
 export async function revokeSession(id: string): Promise<void> {
   await api.delete('/api/v1/security/sessions/{id}', { path: { id } });
+}
+
+export function revokeOtherSessions(): Promise<RevokeSessionsResponse> {
+  return api.post('/api/v1/security/sessions/revoke-others');
 }
 
 export function listAuditLogs(query?: AuditLogQuery, signal?: AbortSignal): Promise<AuditLogPageDto> {

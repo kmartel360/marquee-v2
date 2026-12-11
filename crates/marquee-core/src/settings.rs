@@ -18,6 +18,7 @@ pub const CONFIG_KEY_GENERAL: &str = "settings.general";
 pub const CONFIG_KEY_AUTH: &str = "settings.auth";
 pub const CONFIG_KEY_AUTH_SECRETS: &str = "settings.auth.secrets";
 pub const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
+pub const CONFIG_KEY_AUTOMATION_SECRETS: &str = "settings.automation.secrets";
 pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
 pub const CONFIG_KEY_METADATA_SECRETS: &str = "settings.metadata.secrets";
 
@@ -31,6 +32,10 @@ pub struct GeneralSettings {
     pub instance_name: String,
     #[serde(default)]
     pub public_url: String,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_frame_ancestors")]
+    pub frame_ancestors: String,
     #[serde(default = "default_timezone")]
     pub timezone: String,
     #[serde(default = "default_language")]
@@ -43,6 +48,9 @@ pub struct GeneralSettings {
 
 fn default_instance_name() -> String {
     "Marquee".to_string()
+}
+fn default_frame_ancestors() -> String {
+    "'self'".to_string()
 }
 fn default_timezone() -> String {
     "UTC".to_string()
@@ -59,6 +67,8 @@ impl Default for GeneralSettings {
         Self {
             instance_name: default_instance_name(),
             public_url: String::new(),
+            trusted_proxies: Vec::new(),
+            frame_ancestors: default_frame_ancestors(),
             timezone: default_timezone(),
             language: default_language(),
             log_level: default_log_level(),
@@ -258,7 +268,7 @@ pub struct UpdateAuthSettingsInput {
     pub oidc_client_secret: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutomationSettings {
     #[serde(default = "default_rss_mins")]
     pub rss_sync_interval_minutes: i32,
@@ -280,6 +290,30 @@ pub struct AutomationSettings {
     pub seadex_best_bonus: i32,
     #[serde(default = "default_true")]
     pub bad_groups_enabled: bool,
+    #[serde(default)]
+    pub stalled_cleanup_enabled: bool,
+    #[serde(default = "default_max_stalled_mins")]
+    pub max_stalled_mins: i32,
+    #[serde(default = "default_max_metadata_mins")]
+    pub max_metadata_mins: i32,
+    #[serde(default = "default_sweep_batch_size")]
+    pub sweep_batch_size: i32,
+    #[serde(default = "default_sweep_cooldown_hours")]
+    pub sweep_cooldown_hours: i32,
+    #[serde(default = "default_max_auto_grabs_per_hour")]
+    pub max_auto_grabs_per_hour: i32,
+    #[serde(default)]
+    pub default_seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_protocol_preference")]
+    pub protocol_preference: String,
+    #[serde(default = "default_true")]
+    pub broadcast_pre_air_guard_enabled: bool,
+    #[serde(default = "default_true")]
+    pub warn_on_copy_fallback: bool,
+    #[serde(default)]
+    pub cross_seed_webhook_url: Option<String>,
 }
 
 fn default_rss_mins() -> i32 {
@@ -300,6 +334,24 @@ fn default_seadex_preferred() -> i32 {
 fn default_seadex_best() -> i32 {
     2000
 }
+fn default_max_stalled_mins() -> i32 {
+    180
+}
+fn default_max_metadata_mins() -> i32 {
+    60
+}
+fn default_sweep_batch_size() -> i32 {
+    25
+}
+fn default_sweep_cooldown_hours() -> i32 {
+    24
+}
+fn default_max_auto_grabs_per_hour() -> i32 {
+    10
+}
+fn default_protocol_preference() -> String {
+    "none".to_string()
+}
 
 impl Default for AutomationSettings {
     fn default() -> Self {
@@ -314,8 +366,42 @@ impl Default for AutomationSettings {
             seadex_preferred_bonus: default_seadex_preferred(),
             seadex_best_bonus: default_seadex_best(),
             bad_groups_enabled: true,
+            stalled_cleanup_enabled: false,
+            max_stalled_mins: default_max_stalled_mins(),
+            max_metadata_mins: default_max_metadata_mins(),
+            sweep_batch_size: default_sweep_batch_size(),
+            sweep_cooldown_hours: default_sweep_cooldown_hours(),
+            max_auto_grabs_per_hour: default_max_auto_grabs_per_hour(),
+            default_seed_ratio_limit: None,
+            default_seed_time_limit_mins: None,
+            protocol_preference: default_protocol_preference(),
+            broadcast_pre_air_guard_enabled: true,
+            warn_on_copy_fallback: true,
+            cross_seed_webhook_url: None,
         }
     }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
+pub struct AutomationSecrets {
+    #[serde(default)]
+    pub cross_seed_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationSettingsView {
+    #[serde(flatten)]
+    pub settings: AutomationSettings,
+    pub has_cross_seed_api_key: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateAutomationSettingsInput {
+    #[serde(flatten)]
+    pub settings: AutomationSettings,
+    /// `None` preserves existing secret; `Some("")` clears it.
+    pub cross_seed_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -332,6 +418,12 @@ pub struct MetadataSettings {
     pub default_episode_ordering: String,
     #[serde(default = "default_true")]
     pub anime_mapping_sync_enabled: bool,
+    #[serde(default = "default_true")]
+    pub tvmaze_enabled: bool,
+    #[serde(default)]
+    pub tmdb_base_url: String,
+    #[serde(default)]
+    pub tvdb_base_url: String,
 }
 
 fn default_meta_lang() -> String {
@@ -353,6 +445,9 @@ impl Default for MetadataSettings {
             prefer_english_titles: true,
             default_episode_ordering: default_episode_ordering(),
             anime_mapping_sync_enabled: true,
+            tvmaze_enabled: true,
+            tmdb_base_url: String::new(),
+            tvdb_base_url: String::new(),
         }
     }
 }
@@ -609,6 +704,61 @@ impl SettingsService {
         Ok(input)
     }
 
+    pub async fn get_automation_secrets(&self) -> Result<AutomationSecrets, CoreError> {
+        Ok(self
+            .config
+            .get_json::<AutomationSecrets>(CONFIG_KEY_AUTOMATION_SECRETS)
+            .await?
+            .map(|(_, v)| v)
+            .unwrap_or_default())
+    }
+
+    pub async fn get_automation_view(&self) -> Result<AutomationSettingsView, CoreError> {
+        let settings = self.get_automation().await?;
+        let secrets = self.get_automation_secrets().await?;
+        Ok(AutomationSettingsView {
+            settings,
+            has_cross_seed_api_key: secrets
+                .cross_seed_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        })
+    }
+
+    pub async fn update_automation_with_secrets(
+        &self,
+        mut input: UpdateAutomationSettingsInput,
+    ) -> Result<AutomationSettingsView, CoreError> {
+        if let Some(ref url) = input.settings.cross_seed_webhook_url {
+            let trimmed = url.trim().to_string();
+            if trimmed.is_empty() {
+                input.settings.cross_seed_webhook_url = None;
+            } else {
+                input.settings.cross_seed_webhook_url = Some(
+                    validate_base_url(&trimmed, "").map_err(|e| {
+                        CoreError::validation(e.to_string(), Some("cross_seed_webhook_url"))
+                    })?,
+                );
+            }
+        }
+        let saved = self.update_automation(input.settings).await?;
+        let mut secrets = self.get_automation_secrets().await?;
+        if let Some(raw) = input.cross_seed_api_key {
+            let trimmed = raw.trim().to_string();
+            secrets.cross_seed_api_key = (!trimmed.is_empty()).then_some(trimmed);
+            self.config
+                .set_secret_json(CONFIG_KEY_AUTOMATION_SECRETS, &secrets, SCHEMA_VERSION)
+                .await?;
+        }
+        Ok(AutomationSettingsView {
+            settings: saved,
+            has_cross_seed_api_key: secrets
+                .cross_seed_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        })
+    }
+
     pub async fn get_metadata_secrets(&self) -> Result<MetadataSecrets, CoreError> {
         Ok(self
             .config
@@ -694,6 +844,14 @@ impl SettingsService {
         &self,
         override_api_key: Option<&str>,
     ) -> Result<TmdbTestOutcome, CoreError> {
+        self.test_tmdb_with_url(override_api_key, None).await
+    }
+
+    pub async fn test_tmdb_with_url(
+        &self,
+        override_api_key: Option<&str>,
+        override_base_url: Option<&str>,
+    ) -> Result<TmdbTestOutcome, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
         let key = override_api_key
@@ -704,12 +862,16 @@ impl SettingsService {
             .ok_or_else(|| {
                 CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
             })?;
+        let base_url = override_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(meta.settings.tmdb_base_url.trim());
         let prefs = TmdbPreferences {
             language: meta.settings.language,
             region: meta.settings.region,
             include_adult: meta.settings.include_adult,
         };
-        let client = TmdbClient::new(self.http.clone(), "", SecretString::from(key), prefs)
+        let client = TmdbClient::new(self.http.clone(), base_url, SecretString::from(key), prefs)
             .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))?;
         client
             .test_connection()
@@ -722,6 +884,17 @@ impl SettingsService {
         override_api_key: Option<&str>,
         override_pin: Option<&str>,
     ) -> Result<TvdbTestOutcome, CoreError> {
+        self.test_tvdb_with_url(override_api_key, override_pin, None)
+            .await
+    }
+
+    pub async fn test_tvdb_with_url(
+        &self,
+        override_api_key: Option<&str>,
+        override_pin: Option<&str>,
+        override_base_url: Option<&str>,
+    ) -> Result<TvdbTestOutcome, CoreError> {
+        let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
         let key = override_api_key
             .map(str::trim)
@@ -736,9 +909,13 @@ impl SettingsService {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or(secrets.tvdb_pin.clone());
+        let base_url = override_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(meta.settings.tvdb_base_url.trim());
         let client = TvdbClient::new(
             self.http.clone(),
-            "",
+            base_url,
             SecretString::from(key),
             pin.map(SecretString::from),
         )

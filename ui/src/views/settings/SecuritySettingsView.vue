@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-vue-next';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  LogOut,
+  Plus,
+  RefreshCw,
+  Search,
+  Shield,
+  Trash2,
+} from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import {
@@ -9,6 +20,7 @@ import {
   listApiKeys,
   listAuditLogs,
   listSessions,
+  revokeOtherSessions,
   revokeSession,
   type ApiKeyResponse,
   type AuditLogResponse,
@@ -16,28 +28,136 @@ import {
 } from '@/api/security';
 import { ApiClientError } from '@/lib/api';
 import { formatDateTime, formatRelative } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 
+type AuditCategory = '' | 'auth.' | 'iam.' | 'security.' | 'settings.';
+
+const ALL_SCOPES = [
+  'library.view',
+  'library.manage',
+  'library.delete',
+  'calendar.view',
+  'queue.view',
+  'queue.manage',
+  'system.settings',
+  'system.users',
+  'system.audit',
+];
+
+const API_KEY_PRESETS = [
+  {
+    id: 'seerr',
+    label: 'Seerr / Jellyseerr',
+    defaultName: 'Seerr',
+    scopes: ['library.view', 'library.manage', 'queue.manage'],
+  },
+  {
+    id: 'bazarr',
+    label: 'Bazarr',
+    defaultName: 'Bazarr',
+    scopes: ['library.view'],
+  },
+  {
+    id: 'recyclarr',
+    label: 'Recyclarr / Profilarr',
+    defaultName: 'Recyclarr',
+    scopes: ['library.view', 'system.settings'],
+  },
+  {
+    id: 'homepage',
+    label: 'Homepage Widget',
+    defaultName: 'Homepage Widget',
+    scopes: ['library.view', 'queue.view', 'calendar.view'],
+  },
+];
+
+const AUDIT_CATEGORIES: { id: AuditCategory; label: string }[] = [
+  { id: '', label: 'All' },
+  { id: 'auth.', label: 'Auth' },
+  { id: 'iam.', label: 'IAM' },
+  { id: 'security.', label: 'Security' },
+  { id: 'settings.', label: 'Settings' },
+];
+
+const auth = useAuthStore();
 const activeTab = ref<'keys' | 'sessions' | 'audit'>('keys');
 const loading = ref(true);
 const error = ref('');
+const feedback = ref('');
 
 const apiKeys = ref<ApiKeyResponse[]>([]);
 const sessions = ref<SessionResponse[]>([]);
 const auditLogs = ref<AuditLogResponse[]>([]);
 
 const newKeyName = ref('');
+const keyScopeMode = ref<'full' | 'restricted'>('full');
+const selectedScopes = ref<string[]>([]);
 const creatingKey = ref(false);
 const revealedKey = ref<string | null>(null);
 const copiedKey = ref(false);
 
-const deleteTarget = ref<{ kind: 'key' | 'session'; id: string; label: string } | null>(null);
+const auditCategory = ref<AuditCategory>('');
+const auditSearch = ref('');
+
+const deleteTarget = ref<{ kind: 'key' | 'session' | 'other_sessions'; id: string; label: string } | null>(null);
 const deleting = ref(false);
+
+const availableScopes = computed(() => {
+  const userPerms = auth.user?.permissions ?? [];
+  if (userPerms.length > 0) return [...userPerms].sort();
+  return ALL_SCOPES;
+});
+
+const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
+
+const filteredAuditLogs = computed(() => {
+  const q = auditSearch.value.trim().toLowerCase();
+  if (!q) return auditLogs.value;
+  return auditLogs.value.filter((ev) => {
+    const hay = [
+      ev.event_type,
+      ev.user_id ?? '',
+      ev.provider ?? '',
+      ev.ip_address ?? '',
+      ev.details ? JSON.stringify(ev.details) : '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+});
 
 const tabs = computed(() => [
   { id: 'keys', label: 'API Keys', count: apiKeys.value.length },
   { id: 'sessions', label: 'Active Sessions', count: sessions.value.length },
   { id: 'audit', label: 'Audit Log', count: auditLogs.value.length },
 ]);
+
+function toggleScope(scope: string): void {
+  const idx = selectedScopes.value.indexOf(scope);
+  if (idx >= 0) selectedScopes.value.splice(idx, 1);
+  else selectedScopes.value.push(scope);
+}
+
+function applyPreset(presetId: string): void {
+  const preset = API_KEY_PRESETS.find((p) => p.id === presetId);
+  if (!preset) return;
+  keyScopeMode.value = 'restricted';
+  selectedScopes.value = preset.scopes.filter((s) => availableScopes.value.includes(s));
+  if (!newKeyName.value.trim()) {
+    newKeyName.value = preset.defaultName;
+  }
+}
+
+function auditBadgeClass(eventType: string): string {
+  if (eventType.includes('failed') || eventType.includes('deleted') || eventType.includes('revoked')) {
+    return 'border-err/40 bg-err-soft text-err';
+  }
+  if (eventType.includes('success') || eventType.includes('created')) {
+    return 'border-ok/40 bg-ok-soft text-ok';
+  }
+  return 'border-border bg-obi text-fg';
+}
 
 async function loadTab(): Promise<void> {
   loading.value = true;
@@ -48,7 +168,11 @@ async function loadTab(): Promise<void> {
     } else if (activeTab.value === 'sessions') {
       sessions.value = await listSessions();
     } else {
-      const page = await listAuditLogs({ page: 1, page_size: 50 });
+      const page = await listAuditLogs({
+        page: 1,
+        page_size: 100,
+        event_type: auditCategory.value || undefined,
+      });
       auditLogs.value = page.items;
     }
   } catch (err) {
@@ -60,12 +184,22 @@ async function loadTab(): Promise<void> {
 
 async function handleCreateKey(): Promise<void> {
   if (!newKeyName.value.trim()) return;
+  if (keyScopeMode.value === 'restricted' && selectedScopes.value.length === 0) {
+    error.value = 'Select at least one permission scope for a restricted API key.';
+    return;
+  }
   creatingKey.value = true;
   error.value = '';
+  feedback.value = '';
   try {
-    const res = await createApiKey({ name: newKeyName.value.trim() });
+    const res = await createApiKey({
+      name: newKeyName.value.trim(),
+      scopes: keyScopeMode.value === 'restricted' ? [...selectedScopes.value] : null,
+    });
     revealedKey.value = res.raw_key;
     newKeyName.value = '';
+    keyScopeMode.value = 'full';
+    selectedScopes.value = [];
     await loadTab();
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to create API key.';
@@ -88,17 +222,32 @@ async function copyRevealed(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
+  error.value = '';
+  feedback.value = '';
   try {
-    if (deleteTarget.value.kind === 'key') await deleteApiKey(deleteTarget.value.id);
-    else await revokeSession(deleteTarget.value.id);
+    if (deleteTarget.value.kind === 'key') {
+      await deleteApiKey(deleteTarget.value.id);
+      feedback.value = `Revoked API key "${deleteTarget.value.label}".`;
+    } else if (deleteTarget.value.kind === 'session') {
+      await revokeSession(deleteTarget.value.id);
+      feedback.value = 'Session revoked.';
+    } else {
+      const res = await revokeOtherSessions();
+      feedback.value = `Revoked ${res.revoked} other session(s).`;
+    }
     deleteTarget.value = null;
     await loadTab();
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Revocation failed.';
   } finally {
     deleting.value = false;
   }
 }
 
 watch(activeTab, () => void loadTab());
+watch(auditCategory, () => {
+  if (activeTab.value === 'audit') void loadTab();
+});
 onMounted(() => void loadTab());
 </script>
 
@@ -110,6 +259,14 @@ onMounted(() => void loadTab());
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Security sections" />
 
+    <div
+      v-if="feedback"
+      class="flex items-center gap-2 border border-ok/40 bg-ok-soft text-ok px-3.5 py-2 rounded-ui text-xs font-mono"
+      role="status"
+    >
+      <CheckCircle2 class="h-4 w-4 shrink-0" />
+      <span>{{ feedback }}</span>
+    </div>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
     <!-- Tab 1: API Keys -->
@@ -131,18 +288,66 @@ onMounted(() => void loadTab());
         </div>
       </div>
 
-      <form class="flex flex-col sm:flex-row gap-2 max-w-lg" @submit.prevent="handleCreateKey">
-        <input
-          v-model="newKeyName"
-          type="text"
-          class="field text-base sm:text-sm flex-1"
-          placeholder="Key name (e.g. Jellyseerr, Homepage)"
-          required
-        />
-        <button type="submit" class="btn btn-primary shrink-0" :disabled="creatingKey">
-          <Plus class="h-3.5 w-3.5" />
-          <span>Generate API Key</span>
-        </button>
+      <form class="border border-border bg-card rounded-ui p-4 space-y-3" @submit.prevent="handleCreateKey">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="micro-label">NEW API KEY</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-mono text-[10px] text-muted uppercase">Presets:</span>
+            <button
+              v-for="preset in API_KEY_PRESETS"
+              :key="preset.id"
+              type="button"
+              class="px-2 py-0.5 text-[11px] font-mono border border-border bg-bg hover:border-accent text-muted hover:text-fg rounded-chip cursor-pointer"
+              @click="applyPreset(preset.id)"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-2">
+          <input
+            v-model="newKeyName"
+            type="text"
+            class="field text-base sm:text-sm flex-1"
+            placeholder="Key name (e.g. Jellyseerr, Homepage)"
+            required
+          />
+          <button type="submit" class="btn btn-primary shrink-0" :disabled="creatingKey">
+            <Plus class="h-3.5 w-3.5" />
+            <span>Generate API Key</span>
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-4 text-xs">
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="keyScopeMode" type="radio" value="full" class="accent-[var(--accent)]" />
+            <span>Full Account Access</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input v-model="keyScopeMode" type="radio" value="restricted" class="accent-[var(--accent)]" />
+            <span>Restricted Scopes (Recommended)</span>
+          </label>
+        </div>
+
+        <div v-if="keyScopeMode === 'restricted'" class="border border-border bg-bg rounded-ui p-3 space-y-2">
+          <div class="micro-label text-[10px]">ALLOWED PERMISSIONS</div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <label
+              v-for="scope in availableScopes"
+              :key="scope"
+              class="inline-flex items-center gap-2 text-xs font-mono text-fg cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                class="accent-[var(--accent)]"
+                :checked="selectedScopes.includes(scope)"
+                @change="toggleScope(scope)"
+              />
+              <span>{{ scope }}</span>
+            </label>
+          </div>
+        </div>
       </form>
 
       <div class="divide-y divide-border border border-border rounded-ui bg-card">
@@ -154,11 +359,24 @@ onMounted(() => void loadTab());
           :key="String(k.id)"
           class="p-3.5 flex items-center justify-between gap-2 min-w-0"
         >
-          <div class="min-w-0 space-y-0.5">
-            <div class="flex items-center gap-2">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
               <KeyRound class="h-3.5 w-3.5 text-accent shrink-0" />
               <span class="text-sm font-semibold text-fg truncate">{{ k.name }}</span>
               <span class="font-mono text-xs text-muted">{{ k.key_prefix }}…</span>
+              <span
+                v-if="!k.scopes || k.scopes.length === 0"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
+              >
+                Full Access
+              </span>
+              <span
+                v-for="sc in k.scopes ?? []"
+                :key="sc"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-accent/40 bg-bg text-fg rounded-chip"
+              >
+                {{ sc }}
+              </span>
             </div>
             <div class="font-mono text-[11px] text-muted">
               Created {{ formatDateTime(k.created_at) }}
@@ -177,59 +395,121 @@ onMounted(() => void loadTab());
     </section>
 
     <!-- Tab 2: Active Sessions -->
-    <section v-else-if="activeTab === 'sessions'" class="divide-y divide-border border border-border rounded-ui bg-card">
-      <div v-if="!loading && sessions.length === 0" class="py-10 text-center text-xs font-mono text-muted">
-        No active sessions found.
-      </div>
-      <div
-        v-for="s in sessions"
-        :key="s.id"
-        class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
-      >
-        <div class="min-w-0 space-y-0.5 font-mono text-xs">
-          <div class="text-fg break-all">{{ s.user_agent || 'Browser session' }}</div>
-          <div class="text-muted text-[11px]">
-            IP {{ s.ip_address || 'unknown' }} · Expires {{ formatDateTime(s.expires_at) }}
-          </div>
-        </div>
+    <section v-else-if="activeTab === 'sessions'" class="space-y-3">
+      <div v-if="otherSessionsCount > 0" class="flex justify-end">
         <button
           type="button"
-          class="btn btn-sm text-err shrink-0"
-          @click="deleteTarget = { kind: 'session', id: s.id, label: s.ip_address || s.id }"
+          class="btn btn-sm text-err"
+          @click="deleteTarget = { kind: 'other_sessions', id: 'others', label: `${otherSessionsCount} other session(s)` }"
         >
-          Revoke
+          <LogOut class="h-3.5 w-3.5" />
+          <span>Revoke All Other Sessions ({{ otherSessionsCount }})</span>
         </button>
+      </div>
+
+      <div class="divide-y divide-border border border-border rounded-ui bg-card">
+        <div v-if="!loading && sessions.length === 0" class="py-10 text-center text-xs font-mono text-muted">
+          No active sessions found.
+        </div>
+        <div
+          v-for="s in sessions"
+          :key="s.id"
+          class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
+        >
+          <div class="min-w-0 space-y-0.5 font-mono text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+              <Shield class="h-3.5 w-3.5 text-accent shrink-0" />
+              <span class="text-fg break-all">{{ s.user_agent || 'Browser session' }}</span>
+              <span v-if="s.is_current" class="px-1.5 py-0.5 text-[10px] uppercase bg-ok-soft text-ok rounded-chip">
+                Current
+              </span>
+            </div>
+            <div class="text-muted text-[11px]">
+              IP {{ s.ip_address || 'unknown' }} · Expires {{ formatDateTime(s.expires_at) }}
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm text-err shrink-0"
+            @click="deleteTarget = { kind: 'session', id: s.id, label: s.ip_address || s.id }"
+          >
+            Revoke
+          </button>
+        </div>
       </div>
     </section>
 
     <!-- Tab 3: Audit Log -->
-    <section v-else class="divide-y divide-border border border-border rounded-ui bg-card">
-      <div v-if="!loading && auditLogs.length === 0" class="py-10 text-center text-xs font-mono text-muted">
-        No audit events recorded.
-      </div>
-      <div
-        v-for="ev in auditLogs"
-        :key="String(ev.id)"
-        class="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0"
-      >
-        <div class="min-w-0 space-y-0.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-fg rounded-chip">
-              {{ ev.event_type }}
-            </span>
-            <span v-if="ev.provider" class="font-mono text-[11px] text-muted">{{ ev.provider }}</span>
-            <span v-if="ev.ip_address" class="font-mono text-[11px] text-subtle">{{ ev.ip_address }}</span>
-          </div>
+    <section v-else class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="cat in AUDIT_CATEGORIES"
+            :key="cat.id"
+            type="button"
+            class="px-2.5 py-1 text-xs font-mono border rounded-chip cursor-pointer"
+            :class="auditCategory === cat.id ? 'border-accent bg-accent text-accent-fg' : 'border-border bg-card text-muted'"
+            @click="auditCategory = cat.id"
+          >
+            {{ cat.label }}
+          </button>
         </div>
-        <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
-          {{ formatDateTime(ev.created_at) }}
-        </span>
+        <div class="flex items-center gap-2">
+          <div class="relative">
+            <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="auditSearch"
+              type="search"
+              class="field pl-8 text-base sm:text-sm w-48 sm:w-56"
+              placeholder="Filter events…"
+            />
+          </div>
+          <button type="button" class="btn btn-sm" @click="loadTab">
+            <RefreshCw class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div class="divide-y divide-border border border-border rounded-ui bg-card">
+        <div v-if="!loading && filteredAuditLogs.length === 0" class="py-10 text-center text-xs font-mono text-muted">
+          No audit events match the current filter.
+        </div>
+        <div
+          v-for="ev in filteredAuditLogs"
+          :key="String(ev.id)"
+          class="p-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2 text-xs min-w-0"
+        >
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-chip"
+                :class="auditBadgeClass(ev.event_type)"
+              >
+                {{ ev.event_type }}
+              </span>
+              <span v-if="ev.provider" class="font-mono text-[11px] text-muted">{{ ev.provider }}</span>
+              <span v-if="ev.ip_address" class="font-mono text-[11px] text-subtle">{{ ev.ip_address }}</span>
+            </div>
+            <div v-if="ev.details" class="font-mono text-[11px] text-muted break-all">
+              {{ JSON.stringify(ev.details) }}
+            </div>
+          </div>
+          <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
+            {{ formatDateTime(ev.created_at) }}
+          </span>
+        </div>
       </div>
     </section>
 
     <ConfirmModal
       :open="Boolean(deleteTarget)"
-      :title="deleteTarget?.kind === 'key' ? 'Revoke API Key' : 'Revoke Session'"
+      :title="
+        deleteTarget?.kind === 'key'
+          ? 'Revoke API Key'
+          : deleteTarget?.kind === 'other_sessions'
+            ? 'Revoke All Other Sessions'
+            : 'Revoke Session'
+      "
       :message="deleteTarget ? `Revoke '${deleteTarget.label}'?` : null"
       confirm-label="Revoke"
       danger

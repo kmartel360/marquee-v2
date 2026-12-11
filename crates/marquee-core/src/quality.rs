@@ -4,10 +4,12 @@ use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use marquee_domain::quality::{
-    CompiledRuleset, CustomFormat, FormatCondition, QualityProfile, QualityTierConfig,
-    ReleaseEvaluation, ReleaseProfileRule, ScoreContext, SimpleProfileConfig,
-    categorize_custom_format, compiled::CompileWarning, effective_quality_rank, preset_size_limits,
-    release_profiles as rp_domain, score_release_with_context,
+    BadGroupsFeed, CompiledRuleset, CustomFormat, FALLBACK_BAD_GROUPS, FormatCondition,
+    GlobalSizeLimits, QualityProfile, QualityTierConfig, ReleaseEvaluation, ReleaseProfileRule,
+    ScoreContext, SimpleProfileConfig, SimulationResponse as DomainSimulationResponse,
+    TierSizeLimit, categorize_custom_format, compiled::CompileWarning, effective_quality_rank,
+    preset_size_limits, release_profiles as rp_domain, score_release_with_context,
+    simulate_profile_with_bad_groups,
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, JobId, ProfileMode, ProfileSyncSourceId,
@@ -15,7 +17,9 @@ use marquee_domain::{
     VirtualMediaType,
 };
 use marquee_integrations::http::validate_base_url;
-use marquee_integrations::quality_sync::{CatalogKind, QualitySyncResult};
+use marquee_integrations::quality_sync::{
+    CatalogKind, ParsedRawPayload, QualitySyncClient, QualitySyncResult,
+};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
@@ -32,10 +36,13 @@ use marquee_db::entities::{
 };
 use marquee_db::rollups::recompute_target_rollups;
 
+use crate::config_store::ConfigStore;
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::jobs::{EnqueueJobRequest, JobEngine};
 
 pub const JOB_RECOMPUTE_PROFILE_CUTOFFS: &str = "recompute_profile_cutoffs";
+const CONFIG_KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
+const BAD_GROUPS_SCHEMA_VERSION: i32 = 1;
 
 const MAX_DELAY_MINS: i32 = 525_600; // 1 year cap for safety
 
@@ -243,6 +250,7 @@ type RulesetCacheSlot = Arc<RwLock<Option<(u64, Arc<CompiledRuleset>)>>>;
 pub struct QualityService {
     db: DbPools,
     jobs: Option<JobEngine>,
+    config_store: Option<ConfigStore>,
     ruleset_cache: RulesetCacheSlot,
     ruleset_epoch: Arc<AtomicU64>,
 }
@@ -252,6 +260,7 @@ impl QualityService {
         Self {
             db,
             jobs: None,
+            config_store: None,
             ruleset_cache: Arc::new(RwLock::new(None)),
             ruleset_epoch: Arc::new(AtomicU64::new(0)),
         }
@@ -259,6 +268,11 @@ impl QualityService {
 
     pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    pub fn with_config_store(mut self, config_store: ConfigStore) -> Self {
+        self.config_store = Some(config_store);
         self
     }
 
@@ -1574,107 +1588,137 @@ impl QualityService {
         Ok(score_release_with_context(raw_title, &profile, &ruleset, ctx))
     }
 
+    /// Load the persisted Community Bad Release Groups feed (falling back to the built-in seed).
+    pub async fn get_bad_groups_feed(&self) -> Result<BadGroupsFeed, CoreError> {
+        let Some(ref store) = self.config_store else {
+            return Ok(BadGroupsFeed::default());
+        };
+        let feed = store
+            .get_json::<BadGroupsFeed>(CONFIG_KEY_BAD_GROUPS_FEED)
+            .await?
+            .map(|(_, f)| f)
+            .unwrap_or_default();
+        if feed.groups.is_empty() {
+            Ok(BadGroupsFeed {
+                groups: FALLBACK_BAD_GROUPS.iter().map(|s| (*s).to_string()).collect(),
+                ..feed
+            })
+        } else {
+            Ok(feed)
+        }
+    }
+
+    /// Persist the Community Bad Release Groups feed.
+    pub async fn save_bad_groups_feed(&self, feed: &BadGroupsFeed) -> Result<(), CoreError> {
+        let Some(ref store) = self.config_store else {
+            return Ok(());
+        };
+        store
+            .set_json(CONFIG_KEY_BAD_GROUPS_FEED, feed, BAD_GROUPS_SCHEMA_VERSION)
+            .await
+    }
+
+    /// Returns the active community bad release group names for live release scoring.
+    pub async fn active_bad_groups(&self) -> Vec<String> {
+        match self.get_bad_groups_feed().await {
+            Ok(feed) if !feed.groups.is_empty() => feed.groups,
+            _ => FALLBACK_BAD_GROUPS.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    /// Build `GlobalSizeLimits` from the persisted `quality_definitions` table.
+    pub async fn global_size_limits(&self) -> Result<GlobalSizeLimits, CoreError> {
+        let defs = self.list_quality_definitions().await?;
+        Ok(GlobalSizeLimits {
+            preset: "custom".to_string(),
+            tiers: defs
+                .into_iter()
+                .map(|d| TierSizeLimit {
+                    name: d.quality_name,
+                    min_mb_per_min: d.min_mb_per_min,
+                    max_mb_per_min: d.max_mb_per_min,
+                })
+                .collect(),
+        })
+    }
+
+    /// Parse and import a directly pasted Profilarr YAML or TRaSH JSON payload.
+    pub async fn import_raw_payload(
+        &self,
+        kind: &str,
+        media_type: &str,
+        payload: &str,
+    ) -> Result<SyncApplySummary, CoreError> {
+        if payload.trim().is_empty() {
+            return Err(CoreError::validation(
+                "Paste a Profilarr YAML or TRaSH JSON payload to import",
+                Some("payload"),
+            ));
+        }
+        let parsed = QualitySyncClient::parse_raw_payload(kind, media_type, payload)
+            .map_err(|e| CoreError::BadRequest(e.to_string()))?;
+        let bundle = match parsed {
+            ParsedRawPayload::CustomFormat(cf) => QualitySyncResult {
+                kind: kind.trim().to_ascii_lowercase(),
+                skipped_not_modified: false,
+                etag: None,
+                custom_formats: vec![cf],
+                profiles: Vec::new(),
+                warnings: Vec::new(),
+            },
+            ParsedRawPayload::QualityProfile(profile) => QualitySyncResult {
+                kind: kind.trim().to_ascii_lowercase(),
+                skipped_not_modified: false,
+                etag: None,
+                custom_formats: Vec::new(),
+                profiles: vec![profile],
+                warnings: Vec::new(),
+            },
+        };
+        self.apply_sync_bundle(None, &bundle).await
+    }
+
     /// Evaluate an unsaved draft `QualityProfile` against curated sample releases plus an optional
-    /// custom release title so the Quality UI can display live scoring feedback before saving.
+    /// custom release title so the Quality UI can display live scoring feedback and plain-English
+    /// outcome summaries before saving.
     pub async fn simulate_draft_profile(
         &self,
         draft: &QualityProfile,
         custom_release_title: Option<&str>,
         custom_size_gb: Option<f64>,
         runtime_mins: Option<i32>,
-    ) -> Result<(Vec<ReleaseEvaluation>, Option<ReleaseEvaluation>), CoreError> {
-        let ruleset = self.compiled_ruleset().await?;
-        let bad_groups: Vec<String> = marquee_domain::quality::FALLBACK_BAD_GROUPS
-            .iter()
-            .map(|s| (*s).to_string())
+    ) -> Result<DomainSimulationResponse, CoreError> {
+        let cf_views = self.list_custom_formats().await?;
+        let formats: Vec<CustomFormat> = cf_views
+            .into_iter()
+            .map(|cf| CustomFormat {
+                id: cf.id,
+                name: cf.name,
+                description: cf.description,
+                category: cf.category,
+                include_when_renaming: cf.include_when_renaming,
+                conditions: cf.conditions,
+                source: cf.source,
+                external_id: cf.external_id,
+            })
             .collect();
+        let global_limits = self.global_size_limits().await?;
+        let bad_groups = self.active_bad_groups().await;
         let is_tv = matches!(
             draft.media_type.to_ascii_lowercase().as_str(),
             "series" | "tv" | "anime"
         );
-        let runtime = runtime_mins.unwrap_or(if is_tv { 45 } else { 120 });
+        let runtime = runtime_mins.unwrap_or(if is_tv { 50 } else { 120 });
 
-        let samples: &[(&str, f64)] = if is_tv {
-            &[
-                (
-                    "Severance.S02E01.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX",
-                    4.2,
-                ),
-                (
-                    "Severance.S02E01.1080p.ATVP.WEB-DL.DDP5.1.H.264-NTb",
-                    2.1,
-                ),
-                (
-                    "Severance.S02E01.1080p.BluRay.x264-DEMAND",
-                    3.8,
-                ),
-                (
-                    "Severance.S02E01.720p.HDTV.x264-SYNCOPY",
-                    0.9,
-                ),
-                (
-                    "Severance.S02E01.1080p.WEB.H264-MeGusta",
-                    0.7,
-                ),
-            ]
-        } else {
-            &[
-                (
-                    "Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR",
-                    68.0,
-                ),
-                (
-                    "Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX",
-                    24.0,
-                ),
-                (
-                    "Dune.Part.Two.2024.1080p.BluRay.TrueHD.Atmos.7.1.x264-FraMeSToR",
-                    16.5,
-                ),
-                (
-                    "Dune.Part.Two.2024.1080p.MA.WEB-DL.DDP5.1.H.264-CMRG",
-                    9.8,
-                ),
-                (
-                    "Dune.Part.Two.2024.1080p.WEBRip.x264-YTS",
-                    2.1,
-                ),
-                (
-                    "Dune.Part.Two.2024.HDCAM.x264-EVO",
-                    1.4,
-                ),
-            ]
-        };
-
-        let mut evaluated = Vec::with_capacity(samples.len());
-        for &(title, size_gb) in samples {
-            let size_bytes = (size_gb * 1_073_741_824.0) as u64;
-            let ctx = ScoreContext {
-                size_bytes: Some(size_bytes),
-                runtime_mins: Some(runtime),
-                community_bad_groups: &bad_groups,
-                ..Default::default()
-            };
-            evaluated.push(score_release_with_context(title, draft, &ruleset, &ctx));
-        }
-
-        let custom_eval = custom_release_title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|title| {
-                let size_bytes = custom_size_gb
-                    .filter(|gb| gb.is_finite() && *gb > 0.0)
-                    .map(|gb| (gb * 1_073_741_824.0) as u64);
-                let ctx = ScoreContext {
-                    size_bytes,
-                    runtime_mins: Some(runtime),
-                    community_bad_groups: &bad_groups,
-                    ..Default::default()
-                };
-                score_release_with_context(title, draft, &ruleset, &ctx)
-            });
-
-        Ok((evaluated, custom_eval))
+        Ok(simulate_profile_with_bad_groups(
+            draft,
+            &formats,
+            &global_limits,
+            custom_release_title,
+            custom_size_gb,
+            runtime,
+            &bad_groups,
+        ))
     }
 
     async fn enqueue_profile_cutoff_recompute(

@@ -6278,6 +6278,40 @@
         ]
       }
     },
+    "/api/v1/notifications/test": {
+      "post": {
+        "tags": [
+          "Notifications"
+        ],
+        "operationId": "test_unsaved_notification",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveNotificationChannelBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Test notification sent for unsaved configuration"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/notifications/{id}": {
       "get": {
         "tags": [
@@ -6454,6 +6488,107 @@
                   "items": {
                     "$ref": "#/components/schemas/AnimeSimplePreset"
                   }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/bad-groups": {
+      "get": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "get_bad_groups_feed",
+        "responses": {
+          "200": {
+            "description": "Community bad release groups feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadGroupsFeed"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "update_bad_groups_feed",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBadGroupsFeedBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated community bad release groups feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadGroupsFeed"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/bad-groups/refresh": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "refresh_bad_groups_feed",
+        "responses": {
+          "200": {
+            "description": "Refreshed community bad release groups feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadGroupsFeed"
                 }
               }
             }
@@ -7106,6 +7241,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CustomFormatResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/import": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "import_raw_payload",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DirectImportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Direct paste import summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogImportResponse"
                 }
               }
             }
@@ -8191,6 +8367,41 @@
         ]
       }
     },
+    "/api/v1/security/sessions/revoke-others": {
+      "post": {
+        "tags": [
+          "Security"
+        ],
+        "operationId": "revoke_other_sessions",
+        "responses": {
+          "200": {
+            "description": "Other sessions revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeSessionsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Session authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/security/sessions/{id}": {
       "delete": {
         "tags": [
@@ -8643,6 +8854,37 @@
         ]
       }
     },
+    "/api/v1/settings/general/proxy-diagnostics": {
+      "get": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "get_proxy_diagnostics",
+        "responses": {
+          "200": {
+            "description": "Observed reverse-proxy headers and callback diagnostics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyDiagnosticsResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/metadata": {
       "get": {
         "tags": [
@@ -8968,6 +9210,57 @@
         ]
       }
     },
+    "/api/v1/system/backups/restore-upload": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "restore_backup_upload",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBackupUploadBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Uploaded backup restored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupRestoreResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/system/backups/{filename}": {
       "delete": {
         "tags": [
@@ -8988,6 +9281,58 @@
         "responses": {
           "204": {
             "description": "Backup deleted"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/backups/{filename}/download": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "download_backup",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "description": "Backup snapshot filename",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download backup JSON file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10690,7 +11035,37 @@
           "bad_groups_enabled": {
             "type": "boolean"
           },
+          "broadcast_pre_air_guard_enabled": {
+            "type": "boolean"
+          },
           "cdh_interval_seconds": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "cross_seed_webhook_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_seed_ratio_limit": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "default_seed_time_limit_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "has_cross_seed_api_key": {
+            "type": "boolean"
+          },
+          "max_auto_grabs_per_hour": {
             "type": "integer",
             "format": "int32"
           },
@@ -10698,9 +11073,20 @@
             "type": "integer",
             "format": "int32"
           },
+          "max_metadata_mins": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "max_stalled_mins": {
+            "type": "integer",
+            "format": "int32"
+          },
           "missing_upgrade_sweep_interval_minutes": {
             "type": "integer",
             "format": "int32"
+          },
+          "protocol_preference": {
+            "type": "string"
           },
           "rss_sync_interval_minutes": {
             "type": "integer",
@@ -10716,6 +11102,20 @@
           "seadex_preferred_bonus": {
             "type": "integer",
             "format": "int32"
+          },
+          "stalled_cleanup_enabled": {
+            "type": "boolean"
+          },
+          "sweep_batch_size": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "sweep_cooldown_hours": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "warn_on_copy_fallback": {
+            "type": "boolean"
           }
         }
       },
@@ -10754,6 +11154,39 @@
           "settings_restored": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "BadGroupsFeed": {
+        "type": "object",
+        "properties": {
+          "custom_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "`trash` | `dictionarry` | `both` | `custom`"
           }
         }
       },
@@ -12086,6 +12519,25 @@
           }
         }
       },
+      "DirectImportBody": {
+        "type": "object",
+        "required": [
+          "kind",
+          "payload"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`\"profilarr\"` or `\"trash\"`"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          }
+        }
+      },
       "DiscoverEntryResponse": {
         "allOf": [
           {
@@ -13066,6 +13518,9 @@
           "analytics_enabled": {
             "type": "boolean"
           },
+          "frame_ancestors": {
+            "type": "string"
+          },
           "instance_name": {
             "type": "string"
           },
@@ -13080,6 +13535,12 @@
           },
           "timezone": {
             "type": "string"
+          },
+          "trusted_proxies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -15006,6 +15467,9 @@
           "prefer_english_titles",
           "default_episode_ordering",
           "anime_mapping_sync_enabled",
+          "tvmaze_enabled",
+          "tmdb_base_url",
+          "tvdb_base_url",
           "has_tmdb_api_key",
           "has_tvdb_api_key",
           "has_tvdb_pin"
@@ -15037,6 +15501,15 @@
           },
           "region": {
             "type": "string"
+          },
+          "tmdb_base_url": {
+            "type": "string"
+          },
+          "tvdb_base_url": {
+            "type": "string"
+          },
+          "tvmaze_enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -15256,6 +15729,41 @@
           "telegram",
           "webhook"
         ]
+      },
+      "ObservedProxyHeadersDto": {
+        "type": "object",
+        "properties": {
+          "cf_connecting_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "x_forwarded_for": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "x_forwarded_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "x_forwarded_proto": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "OidcPublicConfigDto": {
         "type": "object",
@@ -16817,6 +17325,35 @@
           "advanced"
         ]
       },
+      "ProfileOutcomeSummary": {
+        "type": "object",
+        "required": [
+          "narrative",
+          "will_download",
+          "will_block",
+          "upgrade_story"
+        ],
+        "properties": {
+          "narrative": {
+            "type": "string"
+          },
+          "upgrade_story": {
+            "type": "string"
+          },
+          "will_block": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "will_download": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ProfileSyncSourceId": {
         "type": "string",
         "example": "1"
@@ -17012,6 +17549,83 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ProxyDiagnosticsResponse": {
+        "type": "object",
+        "required": [
+          "is_https",
+          "matched_trusted_proxy",
+          "active_trusted_proxies",
+          "active_base_path",
+          "active_frame_ancestors",
+          "observed_headers",
+          "detected_forward_auth_headers",
+          "oidc_callback_url",
+          "plex_callback_url",
+          "suggestions"
+        ],
+        "properties": {
+          "active_base_path": {
+            "type": "string"
+          },
+          "active_frame_ancestors": {
+            "type": "string"
+          },
+          "active_trusted_proxies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "detected_forward_auth_headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "effective_client_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_origin": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_https": {
+            "type": "boolean"
+          },
+          "matched_trusted_proxy": {
+            "type": "boolean"
+          },
+          "observed_headers": {
+            "$ref": "#/components/schemas/ObservedProxyHeadersDto"
+          },
+          "observed_peer_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oidc_callback_url": {
+            "type": "string"
+          },
+          "plex_callback_url": {
+            "type": "string"
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -17596,6 +18210,34 @@
         "properties": {
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "RestoreBackupUploadBody": {
+        "type": "object",
+        "required": [
+          "filename",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          }
+        }
+      },
+      "RevokeSessionsResponse": {
+        "type": "object",
+        "required": [
+          "revoked"
+        ],
+        "properties": {
+          "revoked": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -18449,7 +19091,8 @@
           "id",
           "user_id",
           "expires_at",
-          "created_at"
+          "created_at",
+          "is_current"
         ],
         "properties": {
           "created_at": {
@@ -18468,6 +19111,9 @@
               "string",
               "null"
             ]
+          },
+          "is_current": {
+            "type": "boolean"
           },
           "user_agent": {
             "type": [
@@ -18636,17 +19282,80 @@
           }
         }
       },
+      "SimulatedReleaseVerdict": {
+        "type": "object",
+        "required": [
+          "label",
+          "raw_title",
+          "quality",
+          "quality_label",
+          "size_gb",
+          "accepted",
+          "custom_format_score",
+          "matched_formats",
+          "rejection_reasons",
+          "is_best_pick"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "custom_format_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "is_best_pick": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "matched_formats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchedFormat"
+            }
+          },
+          "quality": {
+            "type": "string"
+          },
+          "quality_label": {
+            "type": "string"
+          },
+          "rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "raw_title": {
+            "type": "string"
+          },
+          "rejection_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "size_gb": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "SimulationResponse": {
         "type": "object",
         "required": [
-          "samples",
+          "summary",
+          "releases",
           "effective_cutoff_format_score"
         ],
         "properties": {
-          "custom_result": {
+          "best_pick": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/ReleaseEvaluation"
+                "$ref": "#/components/schemas/SimulatedReleaseVerdict"
               },
               {
                 "type": "null"
@@ -18657,11 +19366,14 @@
             "type": "integer",
             "format": "int32"
           },
-          "samples": {
+          "releases": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ReleaseEvaluation"
+              "$ref": "#/components/schemas/SimulatedReleaseVerdict"
             }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ProfileOutcomeSummary"
           }
         }
       },
@@ -18787,10 +19499,14 @@
           "started_at",
           "uptime_seconds",
           "ffprobe_available",
-          "secret_key_source"
+          "secret_key_source",
+          "config_dir"
         ],
         "properties": {
           "arch": {
+            "type": "string"
+          },
+          "config_dir": {
             "type": "string"
           },
           "database_backend": {
@@ -19015,6 +19731,12 @@
               "string",
               "null"
             ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -19022,6 +19744,12 @@
         "type": "object",
         "properties": {
           "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
             "type": [
               "string",
               "null"
@@ -19342,6 +20070,27 @@
           }
         }
       },
+      "UpdateBadGroupsFeedBody": {
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "custom_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refresh": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "description": "`\"trash\"` | `\"dictionarry\"` | `\"both\"` | `\"custom\"`"
+          }
+        }
+      },
       "UpdateCollectionBody": {
         "type": "object",
         "properties": {
@@ -19522,17 +20271,26 @@
               "null"
             ]
           },
+          "tmdb_base_url": {
+            "type": "string"
+          },
           "tvdb_api_key": {
             "type": [
               "string",
               "null"
             ]
           },
+          "tvdb_base_url": {
+            "type": "string"
+          },
           "tvdb_pin": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "tvmaze_enabled": {
+            "type": "boolean"
           }
         }
       },
