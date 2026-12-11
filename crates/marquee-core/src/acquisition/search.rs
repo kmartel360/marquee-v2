@@ -440,6 +440,10 @@ impl AcquisitionService {
 
             let accepted = reasons.is_empty();
             let download_url_redacted = redact_url_secrets(&rel.download_url);
+            if download_url_redacted != rel.download_url {
+                self.remember_grab_url(idx_row.id, &download_url_redacted, &rel.download_url)
+                    .await;
+            }
             evaluated.push(EvaluatedReleaseView {
                 indexer_id: IndexerId::new(idx_row.id),
                 indexer_name: idx_row.name.clone(),

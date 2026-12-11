@@ -142,7 +142,10 @@ impl AcquisitionService {
                 Some("release_title"),
             ));
         }
-        let download_url = req.download_url.trim();
+        let resolved_url = self
+            .resolve_grab_url(req.indexer_id, &req.download_url)
+            .await?;
+        let download_url = resolved_url.as_str();
         if download_url.is_empty() {
             return Err(CoreError::validation(
                 "download_url cannot be empty",
@@ -585,8 +588,11 @@ impl AcquisitionService {
     /// Evaluate Delay Profiles before grabbing: either submits immediately or records an encrypted delayed hold.
     pub async fn hold_or_grab_release(
         &self,
-        req: GrabReleaseRequest,
+        mut req: GrabReleaseRequest,
     ) -> Result<GrabOutcome, CoreError> {
+        req.download_url = self
+            .resolve_grab_url(req.indexer_id, &req.download_url)
+            .await?;
         if req.bypass_delay {
             let td = self.grab_release(req).await?;
             return Ok(GrabOutcome::Grabbed(td));

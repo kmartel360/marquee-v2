@@ -313,6 +313,7 @@ pub struct AcquisitionService {
     pub(crate) events: EventBus,
     pub(crate) http_factory: HttpClientFactory,
     pub(crate) http_resilience: HttpResilience,
+    pub(crate) grab_url_cache: moka::future::Cache<String, String>,
 }
 
 impl AcquisitionService {
@@ -327,6 +328,10 @@ impl AcquisitionService {
         http_factory: HttpClientFactory,
         http_resilience: HttpResilience,
     ) -> Self {
+        let grab_url_cache = moka::future::Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(std::time::Duration::from_secs(30 * 60))
+            .build();
         Self {
             db,
             secret_key,
@@ -336,7 +341,57 @@ impl AcquisitionService {
             events,
             http_factory,
             http_resilience,
+            grab_url_cache,
         }
+    }
+
+    /// Cache the unredacted download URL returned by an indexer search so interactive grabs
+    /// can submit the redacted URL from the browser without ever exposing indexer API keys/passkeys.
+    pub(crate) async fn remember_grab_url(
+        &self,
+        indexer_id: i64,
+        redacted_url: &str,
+        real_url: &str,
+    ) {
+        let redacted = redacted_url.trim();
+        let real = real_url.trim();
+        if redacted.is_empty() || real.is_empty() || redacted == real {
+            return;
+        }
+        self.grab_url_cache
+            .insert(format!("{indexer_id}:{redacted}"), real.to_string())
+            .await;
+        self.grab_url_cache
+            .insert(redacted.to_string(), real.to_string())
+            .await;
+    }
+
+    /// Resolve a grab request's `download_url`, swapping any cached redacted URL back to its
+    /// unredacted upstream URL before sending it to the download client.
+    pub(crate) async fn resolve_grab_url(
+        &self,
+        indexer_id: Option<IndexerId>,
+        submitted_url: &str,
+    ) -> Result<String, CoreError> {
+        let trimmed = submitted_url.trim();
+        if let Some(id) = indexer_id
+            && let Some(real) = self
+                .grab_url_cache
+                .get(&format!("{}:{trimmed}", id.as_i64()))
+                .await
+        {
+            return Ok(real);
+        }
+        if let Some(real) = self.grab_url_cache.get(trimmed).await {
+            return Ok(real);
+        }
+        if trimmed.contains("=REDACTED") || trimmed.contains("/REDACTED") {
+            return Err(CoreError::BadRequest(
+                "Release download URL has expired or was redacted. Please re-run the search and try grabbing again."
+                    .into(),
+            ));
+        }
+        Ok(trimmed.to_string())
     }
 
     pub async fn list_download_clients(&self) -> Result<Vec<DownloadClientView>, CoreError> {
