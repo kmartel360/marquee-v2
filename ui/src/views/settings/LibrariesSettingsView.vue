@@ -4,12 +4,14 @@ import { useRouter } from 'vue-router';
 import {
   ExternalLink,
   Folder,
+  Loader2,
   Pencil,
   Plus,
   Power,
   RefreshCw,
   Tag,
   Trash2,
+  X,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -21,6 +23,7 @@ import {
   deleteVirtualLibrary,
   listLibraries,
   listVirtualLibraries,
+  scanAllLibraries,
   scanLibrary,
   updateVirtualLibrary,
   type LibraryResponse,
@@ -29,12 +32,18 @@ import {
 } from '@/api/libraries';
 import { listGenres, type GenreResponse } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import { cancelJob } from '@/api/system';
 import { createTag, deleteTag, listTags, type TagResponse } from '@/api/tags';
+import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
+import { isScanJobKind, useJobsStore, type TrackedJob } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
 const router = useRouter();
 const shell = useShellStore();
+const jobsStore = useJobsStore();
+const cancellingJobId = ref<string | null>(null);
+const scanningAll = ref(false);
 const activeTab = ref<'libraries' | 'virtual' | 'tags'>('libraries');
 const loading = ref(true);
 const error = ref('');
@@ -149,13 +158,67 @@ function scanProfileLabel(lib: LibraryResponse): string {
 }
 
 async function handleScan(lib: LibraryResponse): Promise<void> {
+  error.value = '';
   try {
     const res = await scanLibrary(String(lib.id));
+    jobsStore.track(String(res.job_id), 'library_scan', String(lib.id));
     feedback.value = `Queued scan for "${lib.name}" (job #${res.job_id}).`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to queue scan.';
   }
 }
+
+async function handleScanAll(): Promise<void> {
+  scanningAll.value = true;
+  error.value = '';
+  try {
+    const res = await scanAllLibraries();
+    jobsStore.track(String(res.job_id), 'library_scan_all', null);
+    feedback.value = `Queued scan for all enabled libraries (job #${res.job_id}).`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to queue scan.';
+  } finally {
+    scanningAll.value = false;
+  }
+}
+
+async function handleCancelScan(jobId: string): Promise<void> {
+  cancellingJobId.value = jobId;
+  try {
+    await cancelJob(jobId);
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to cancel scan.';
+  } finally {
+    cancellingJobId.value = null;
+  }
+}
+
+function scanJobLabel(job: TrackedJob): string {
+  if (job.message) return job.message;
+  if (job.libraryId) {
+    const lib = libraries.value.find((l) => String(l.id) === String(job.libraryId));
+    if (lib) return `Scanning "${lib.name}"…`;
+  }
+  return job.kind === 'library_scan_all' ? 'Scanning all libraries…' : 'Scanning library…';
+}
+
+function scanJobPercent(job: TrackedJob): number {
+  if (!job.total || job.total <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((job.current / job.total) * 100)));
+}
+
+useSseEvent('job.completed', (ev) => {
+  if (isScanJobKind(ev.kind)) {
+    feedback.value = `Library scan finished (job #${ev.job_id}).`;
+    void loadAll();
+  }
+});
+
+useSseEvent('job.failed', (ev) => {
+  if (isScanJobKind(ev.kind)) {
+    error.value = ev.error || `Library scan failed (job #${ev.job_id}).`;
+  }
+});
 
 function toggleNum(list: number[], id: number): void {
   const idx = list.indexOf(id);
@@ -364,7 +427,11 @@ async function confirmDelete(): Promise<void> {
   }
 }
 
-onMounted(() => void loadAll());
+onMounted(() => {
+  jobsStore.wire();
+  void jobsStore.hydrateRunning();
+  void loadAll();
+});
 </script>
 
 <template>
@@ -378,9 +445,67 @@ onMounted(() => void loadAll());
     <p v-if="feedback" class="alert alert-ok font-mono text-xs" role="status">{{ feedback }}</p>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
+    <!-- Live Active Scan Progress Banner -->
+    <div
+      v-if="jobsStore.activeScans.length > 0"
+      class="space-y-2.5 border border-accent/40 bg-card rounded-ui px-4 py-3"
+      role="status"
+      aria-live="polite"
+    >
+      <div
+        v-for="job in jobsStore.activeScans"
+        :key="job.jobId"
+        class="space-y-1.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2 min-w-0 flex-1 font-medium text-fg">
+            <Loader2 class="h-3.5 w-3.5 animate-spin text-accent shrink-0" />
+            <span class="truncate">{{ scanJobLabel(job) }}</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="font-mono tabular-nums text-muted">
+              <template v-if="job.total > 0">
+                {{ job.current }} / {{ job.total }} ({{ scanJobPercent(job) }}%)
+              </template>
+              <template v-else>
+                Starting…
+              </template>
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="cancellingJobId === job.jobId"
+              title="Cancel scan"
+              @click="handleCancelScan(job.jobId)"
+            >
+              <X class="h-3 w-3" />
+              <span>Cancel</span>
+            </button>
+          </div>
+        </div>
+        <div class="h-1.5 w-full bg-obi rounded-full overflow-hidden">
+          <div
+            class="h-full bg-accent transition-all duration-300"
+            :class="{ 'animate-pulse w-1/3': job.total <= 0 }"
+            :style="job.total > 0 ? { width: `${scanJobPercent(job)}%` } : undefined"
+          />
+        </div>
+      </div>
+    </div>
+
     <!-- Physical Libraries -->
     <section v-if="activeTab === 'libraries'" class="space-y-4">
-      <div class="flex justify-end">
+      <div class="flex flex-wrap justify-end gap-2">
+        <button
+          v-if="libraries.length > 0"
+          type="button"
+          class="btn"
+          :disabled="scanningAll"
+          @click="handleScanAll"
+        >
+          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': scanningAll }" />
+          <span>Scan All</span>
+        </button>
         <button type="button" class="btn btn-primary" @click="openCreateLibrary">
           <Plus class="h-3.5 w-3.5" />
           <span>Add Library</span>
@@ -413,9 +538,17 @@ onMounted(() => void loadAll());
             </div>
 
             <div class="flex items-center gap-1.5 shrink-0">
-              <button type="button" class="btn btn-sm" @click="handleScan(lib)">
-                <RefreshCw class="h-3.5 w-3.5" />
-                <span>Scan</span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="Boolean(jobsStore.activeScanForLibrary(String(lib.id)))"
+                @click="handleScan(lib)"
+              >
+                <RefreshCw
+                  class="h-3.5 w-3.5"
+                  :class="{ 'animate-spin': Boolean(jobsStore.activeScanForLibrary(String(lib.id))) }"
+                />
+                <span>{{ jobsStore.activeScanForLibrary(String(lib.id)) ? 'Scanning…' : 'Scan' }}</span>
               </button>
               <button type="button" class="btn btn-sm" @click="openEditLibrary(lib)">
                 <Pencil class="h-3.5 w-3.5" />

@@ -13,6 +13,8 @@ use marquee_integrations::metadata::{
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
+use crate::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK;
+use crate::outbox::OutboxHandler;
 
 pub const CONFIG_KEY_GENERAL: &str = "settings.general";
 pub const CONFIG_KEY_AUTH: &str = "settings.auth";
@@ -995,5 +997,76 @@ impl JobHandler for AnimeMappingSyncJobHandler {
                 "upserted": 0,
             }))),
         }
+    }
+}
+
+/// Outbox consumer for `OUTBOX_TOPIC_CROSS_SEED_WEBHOOK`.
+///
+/// Reads the configured `cross_seed_webhook_url` and encrypted `cross_seed_api_key`
+/// from `SettingsService`, validates SSRF rules, and POSTs `{ "path": ... }` to Cross-Seed.
+pub struct CrossSeedOutboxHandler {
+    settings: SettingsService,
+    http: HttpClientFactory,
+}
+
+impl CrossSeedOutboxHandler {
+    pub fn new(settings: SettingsService, http: HttpClientFactory) -> Self {
+        Self { settings, http }
+    }
+}
+
+#[async_trait]
+impl OutboxHandler for CrossSeedOutboxHandler {
+    async fn dispatch(&self, topic: &str, payload: &Value) -> Result<(), anyhow::Error> {
+        if topic != OUTBOX_TOPIC_CROSS_SEED_WEBHOOK {
+            return Ok(());
+        }
+        let automation = self.settings.get_automation().await?;
+        let Some(webhook_url) = automation
+            .cross_seed_webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let validated_url = validate_base_url(webhook_url, "")
+            .map_err(|e| anyhow::anyhow!("Cross-Seed webhook URL blocked by SSRF policy: {e}"))?;
+        let secrets = self.settings.get_automation_secrets().await?;
+        let path = payload
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let info_hash = payload
+            .get("info_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        let client = self.http.build_no_redirects(false, None)?;
+        let mut req = client
+            .post(&validated_url)
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&json!({
+                "infoHash": info_hash,
+                "path": path,
+            }));
+        if let Some(key) = secrets
+            .cross_seed_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header("X-Api-Key", key);
+        }
+
+        let res = req
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("Cross-Seed webhook request failed: {}", redact_urls_in_text(&e.to_string())))?;
+        if !res.status().is_success() {
+            anyhow::bail!("Cross-Seed webhook returned HTTP {}", res.status());
+        }
+        tracing::info!(path, "dispatched Cross-Seed webhook");
+        Ok(())
     }
 }

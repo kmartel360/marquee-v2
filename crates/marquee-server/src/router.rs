@@ -361,20 +361,22 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(
-            TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
-                let req_id = req
-                    .headers()
-                    .get(&REQUEST_ID_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("-");
-                // Log only the path (strip query parameters such as ?apikey=...).
-                tracing::info_span!(
-                    "http_request",
-                    method = %req.method(),
-                    path = %req.uri().path(),
-                    request_id = %req_id,
-                )
-            }),
+            TraceLayer::new_for_http()
+                .make_span_with(|req: &Request<axum::body::Body>| {
+                    let req_id = req
+                        .headers()
+                        .get(&REQUEST_ID_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-");
+                    // Log only the path (strip query parameters such as ?apikey=...).
+                    tracing::info_span!(
+                        "http_request",
+                        method = %req.method(),
+                        path = %req.uri().path(),
+                        request_id = %req_id,
+                    )
+                })
+                .on_response(log_http_response),
         )
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
@@ -387,4 +389,20 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         ));
 
     base_scoped.with_state(state).layer(outer_layers)
+}
+
+fn log_http_response<B>(
+    response: &axum::http::Response<B>,
+    latency: Duration,
+    _span: &tracing::Span,
+) {
+    let status = response.status();
+    let latency_ms = latency.as_millis() as u64;
+    if status.is_server_error() {
+        tracing::error!(status = status.as_u16(), latency_ms, "http response");
+    } else if status.is_client_error() {
+        tracing::warn!(status = status.as_u16(), latency_ms, "http response");
+    } else {
+        tracing::info!(status = status.as_u16(), latency_ms, "http response");
+    }
 }

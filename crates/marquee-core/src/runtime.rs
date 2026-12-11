@@ -15,14 +15,18 @@ use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::resilience::HttpResilience;
 
 use crate::acquisition::cdh::{
-    CdhJobHandler, MissingUpgradeSweepJobHandler, ProcessDelayedGrabsJobHandler, RssSyncJobHandler,
+    CdhJobHandler, MissingUpgradeSweepJobHandler, ProcessDelayedGrabsJobHandler,
+    ProwlarrSyncJobHandler, RssSyncJobHandler,
 };
 use crate::acquisition::{
     AcquisitionService, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_PROCESS_DELAYED_GRABS, JOB_RSS_SYNC,
+    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
 };
 use crate::auth::AuthService;
-use crate::catalog::CatalogService;
+use crate::catalog::{
+    CatalogService, CollectionSyncJobHandler, JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH,
+    MetadataRefreshJobHandler,
+};
 use crate::config_store::ConfigStore;
 use crate::crypto::{SecretKey, SecretKeySource};
 use crate::events::EventBus;
@@ -37,16 +41,24 @@ use crate::importer::{
 };
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
-use crate::media_fs::{OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH};
+use crate::media_fs::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+};
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
 use crate::notifications::{NotificationOutboxHandler, NotificationService};
 use crate::outbox::{OutboxDispatcher, OutboxHandler, RoutingOutboxHandler};
-use crate::quality::{JOB_RECOMPUTE_PROFILE_CUTOFFS, QualityService};
+use crate::quality::{
+    JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
+};
 use crate::read_models::ReadModelService;
 use crate::scanner::{
-    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, LibraryScanJobHandler, ScannerService,
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
+    ScannerService,
 };
-use crate::settings::{AnimeMappingSyncJobHandler, JOB_ANIME_MAPPING_SYNC, SettingsService};
+use crate::settings::{
+    AnimeMappingSyncJobHandler, CrossSeedOutboxHandler, JOB_ANIME_MAPPING_SYNC, SettingsService,
+};
 use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
 use crate::tags::TagService;
 use crate::targets::TargetService;
@@ -153,11 +165,14 @@ impl AppRuntime {
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let http_resilience = HttpResilience::new();
+        let settings = SettingsService::new(config_store.clone(), http_factory.clone());
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),
             quality.clone(),
+            catalog.clone(),
             targets.clone(),
+            settings.clone(),
             events.clone(),
             ffprobe_semaphore.clone(),
         );
@@ -182,7 +197,6 @@ impl AppRuntime {
             MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone());
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone());
-        let settings = SettingsService::new(config_store.clone(), http_factory.clone());
         let system = SystemService::new(
             db.clone(),
             config_store.clone(),
@@ -205,11 +219,16 @@ impl AppRuntime {
             JOB_RECOMPUTE_PROFILE_CUTOFFS,
             Arc::new(RecomputeProfileCutoffsHandler),
         );
+        jobs.register_handler_sync(JOB_PROFILE_SYNC, Arc::new(ProfileSyncJobHandler));
         jobs.register_handler_sync(JOB_LIBRARY_SCAN, Arc::new(LibraryScanJobHandler));
         jobs.register_handler_sync(JOB_LIBRARY_RESCAN, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_LIBRARY_SCAN_ALL, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_METADATA_REFRESH, Arc::new(MetadataRefreshJobHandler));
+        jobs.register_handler_sync(JOB_COLLECTION_SYNC, Arc::new(CollectionSyncJobHandler));
         jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
         jobs.register_handler_sync(JOB_ORGANIZE_APPLY, Arc::new(OrganizeApplyJobHandler));
         jobs.register_handler_sync(JOB_RSS_SYNC, Arc::new(RssSyncJobHandler));
+        jobs.register_handler_sync(JOB_PROWLARR_SYNC, Arc::new(ProwlarrSyncJobHandler));
         jobs.register_handler_sync(
             JOB_MISSING_UPGRADE_SWEEP,
             Arc::new(MissingUpgradeSweepJobHandler),
@@ -256,8 +275,8 @@ impl AppRuntime {
         }
     }
 
-    /// Build the default topic-routing `OutboxHandler` wired to `MediaServerService`
-    /// and `NotificationService`.
+    /// Build the default topic-routing `OutboxHandler` wired to `MediaServerService`,
+    /// `NotificationService`, and Cross-Seed webhook delivery.
     pub fn default_outbox_handler(&self) -> Arc<dyn OutboxHandler> {
         Arc::new(
             RoutingOutboxHandler::new()
@@ -268,6 +287,13 @@ impl AppRuntime {
                 .register(
                     OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
                     Arc::new(NotificationOutboxHandler::new(self.notifications.clone())),
+                )
+                .register(
+                    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
+                    Arc::new(CrossSeedOutboxHandler::new(
+                        self.settings.clone(),
+                        self.http_factory.clone(),
+                    )),
                 ),
         )
     }

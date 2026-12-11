@@ -40,6 +40,7 @@ pub const JOB_RSS_SYNC: &str = "rss_sync";
 pub const JOB_MISSING_UPGRADE_SWEEP: &str = "missing_upgrade_sweep";
 pub const JOB_COMPLETED_DOWNLOAD_HANDLING: &str = "completed_download_handling";
 pub const JOB_PROCESS_DELAYED_GRABS: &str = "process_delayed_grabs";
+pub const JOB_PROWLARR_SYNC: &str = "prowlarr_sync";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueEntryView {
@@ -1755,6 +1756,53 @@ impl JobHandler for ProcessDelayedGrabsJobHandler {
         Ok(Some(json!({
             "summary": summary,
             "message": format!("Processed {} delayed grab(s)", summary.checked),
+        })))
+    }
+}
+
+pub struct ProwlarrSyncJobHandler;
+#[async_trait]
+impl JobHandler for ProwlarrSyncJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let cfg = ctx.runtime.acquisition.get_prowlarr_config().await?;
+        if !cfg.has_api_key || cfg.base_url.trim().is_empty() {
+            return Ok(Some(json!({
+                "skipped": true,
+                "message": "Prowlarr sync skipped (not configured)",
+            })));
+        }
+        ctx.report_progress(0, 1, Some("Syncing indexers & clients from Prowlarr".to_string()))
+            .await?;
+        let summary = ctx
+            .runtime
+            .acquisition
+            .sync_prowlarr(None, None, None, None)
+            .await?;
+        tracing::info!(
+            indexers_created = summary.indexers_created,
+            indexers_updated = summary.indexers_updated,
+            clients_created = summary.download_clients_created,
+            clients_updated = summary.download_clients_updated,
+            "completed scheduled Prowlarr sync"
+        );
+        ctx.report_progress(
+            1,
+            1,
+            Some(format!(
+                "Prowlarr sync finished (+{} / ~{} indexers, +{} / ~{} clients)",
+                summary.indexers_created,
+                summary.indexers_updated,
+                summary.download_clients_created,
+                summary.download_clients_updated
+            )),
+        )
+        .await?;
+        Ok(Some(json!({
+            "summary": summary,
+            "message": format!(
+                "Prowlarr synced {} indexer(s)",
+                summary.indexers_created + summary.indexers_updated
+            ),
         })))
     }
 }

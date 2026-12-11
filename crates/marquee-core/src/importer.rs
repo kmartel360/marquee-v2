@@ -33,10 +33,10 @@ use crate::error::CoreError;
 use crate::events::{DomainEvent, EventBus};
 use crate::jobs::{JobContext, JobHandler};
 use crate::media_fs::{
-    ExtractedFileMetadata, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
-    cleanup_expired_recycle_bin, ensure_within_root, extract_file_metadata, hash_dedup_key,
-    load_hygiene_policy, load_media_management_config, move_to_recycle_bin,
+    ExtractedFileMetadata, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, RecycleBinCleanupSummary, TransferMode, TransferOutcome,
+    atomic_transfer_file, cleanup_expired_recycle_bin, ensure_within_root, extract_file_metadata,
+    hash_dedup_key, load_hygiene_policy, load_media_management_config, move_to_recycle_bin,
     move_to_recycle_bin_as, normalize_rel_path, prune_empty_dirs_up_to, resolve_target_dir,
     save_hygiene_policy, save_media_management_config,
 };
@@ -599,7 +599,7 @@ impl ImportService {
                         source_title: Set(req_source_title.clone()),
                         quality: Set(clean_opt_len(meta.quality_tier.clone(), 64)),
                         custom_format_score: Set(meta.custom_format_score),
-                        protocol: Set(protocol_str),
+                        protocol: Set(protocol_str.clone()),
                         indexer_name: Set(indexer_name),
                         download_client_name: Set(client_name),
                         details_json: Set(details_json),
@@ -642,6 +642,23 @@ impl ImportService {
                         },
                     )
                     .await?;
+
+                    if protocol_str.as_deref() == Some("torrent") {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
+                                dedup_key: None,
+                                payload: json!({
+                                    "path": dest_parent_str,
+                                    "relative_path": final_rel_path,
+                                    "source_title": req_source_title,
+                                    "tracked_download_id": tracked_download_id,
+                                }),
+                            },
+                        )
+                        .await?;
+                    }
 
                     Ok::<_, CoreError>((saved, ActivityHistoryId::new(history_row.id)))
                 })

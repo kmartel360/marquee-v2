@@ -292,6 +292,12 @@ impl JobEngine {
 
         match outcome {
             InsertOutcome::Inserted(row) => {
+                tracing::info!(
+                    job_id = row.id,
+                    kind = %row.kind,
+                    queue = %row.queue_class,
+                    "enqueued background job"
+                );
                 self.notify.notify_one();
                 Ok(EnqueueJobResult {
                     job_id: JobId::new(row.id),
@@ -300,12 +306,19 @@ impl JobEngine {
                     deduplicated: false,
                 })
             }
-            InsertOutcome::Deduplicated(row) => Ok(EnqueueJobResult {
-                job_id: JobId::new(row.id),
-                kind: row.kind,
-                state: row.state.parse()?,
-                deduplicated: true,
-            }),
+            InsertOutcome::Deduplicated(row) => {
+                tracing::debug!(
+                    job_id = row.id,
+                    kind = %row.kind,
+                    "deduplicated background job enqueue"
+                );
+                Ok(EnqueueJobResult {
+                    job_id: JobId::new(row.id),
+                    kind: row.kind,
+                    state: row.state.parse()?,
+                    deduplicated: true,
+                })
+            }
         }
     }
 
@@ -700,6 +713,12 @@ impl JobEngine {
             cancel.cancel();
         }
 
+        tracing::info!(
+            job_id = %job_id,
+            kind = %kind,
+            attempt = job_attempt,
+            "starting background job"
+        );
         self.events.publish(DomainEvent::JobStarted {
             job_id,
             kind: kind.clone(),
@@ -926,6 +945,13 @@ impl JobEngine {
 
         match final_state {
             JobState::Succeeded => {
+                tracing::info!(
+                    job_id = %job_id,
+                    kind = %kind,
+                    duration_ms,
+                    message = sched_message.as_deref().unwrap_or(""),
+                    "background job succeeded"
+                );
                 self.events.publish(DomainEvent::JobCompleted { job_id, kind });
             }
             JobState::Queued => {
@@ -942,7 +968,20 @@ impl JobEngine {
             JobState::Cancelled | JobState::Failed => {
                 let err_msg = error_message.unwrap_or_else(|| "Job failed".to_string());
                 if final_state == JobState::Failed {
-                    tracing::error!(job_id = %job_id, kind = %kind, error = %err_msg, "job failed");
+                    tracing::error!(
+                        job_id = %job_id,
+                        kind = %kind,
+                        duration_ms,
+                        error = %err_msg,
+                        "background job failed"
+                    );
+                } else {
+                    tracing::info!(
+                        job_id = %job_id,
+                        kind = %kind,
+                        duration_ms,
+                        "background job cancelled"
+                    );
                 }
                 self.events.publish(DomainEvent::JobFailed {
                     job_id,
@@ -969,13 +1008,6 @@ async fn run_builtin_job(ctx: JobContext) -> Result<Option<Value>, anyhow::Error
             Ok(Some(json!({
                 "removed": removed,
                 "message": format!("Pruned {removed} audit log entry(ies) older than 90 days"),
-            })))
-        }
-        "library_scan" | "library_scan_all" => {
-            ctx.report_progress(1, 1, Some("Scan completed (Phase 1B baseline)".to_string()))
-                .await?;
-            Ok(Some(json!({
-                "message": "Library scan completed (Phase 1B baseline)",
             })))
         }
         other => anyhow::bail!("Unknown job kind '{other}' (no handler registered)"),

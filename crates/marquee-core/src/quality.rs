@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use marquee_domain::quality::{
     BadGroupsFeed, CompiledRuleset, CustomFormat, FALLBACK_BAD_GROUPS, FormatCondition,
@@ -38,9 +39,10 @@ use marquee_db::rollups::recompute_target_rollups;
 
 use crate::config_store::ConfigStore;
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
-use crate::jobs::{EnqueueJobRequest, JobEngine};
+use crate::jobs::{EnqueueJobRequest, JobContext, JobEngine, JobHandler};
 
 pub const JOB_RECOMPUTE_PROFILE_CUTOFFS: &str = "recompute_profile_cutoffs";
+pub const JOB_PROFILE_SYNC: &str = "profile_sync";
 const CONFIG_KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
 const BAD_GROUPS_SCHEMA_VERSION: i32 = 1;
 
@@ -2517,3 +2519,126 @@ async fn clear_default_delay_profile(
 // Re-export TransactionTrait usage check cleanly if needed; suppress unused if not directly called.
 #[allow(dead_code)]
 fn _assert_tx_trait<T: TransactionTrait>(_t: &T) {}
+
+/// Scheduled and on-demand job handler for `profile_sync` (TRaSH Guides / Profilarr).
+pub struct ProfileSyncJobHandler;
+
+#[async_trait]
+impl JobHandler for ProfileSyncJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<serde_json::Value>, anyhow::Error> {
+        let single_id = ctx
+            .payload
+            .get("sync_source_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()));
+
+        let all_sources = ctx.runtime.quality.list_sync_sources().await?;
+        let targets: Vec<ProfileSyncSourceView> = if let Some(id) = single_id {
+            all_sources
+                .into_iter()
+                .filter(|s| s.id.as_i64() == id)
+                .collect()
+        } else {
+            all_sources.into_iter().filter(|s| s.enabled).collect()
+        };
+
+        if targets.is_empty() {
+            return Ok(Some(json!({
+                "sources_synced": 0,
+                "message": "No enabled profile sync sources to sync",
+            })));
+        }
+
+        let client = QualitySyncClient::new(ctx.runtime.http_factory.clone())
+            .with_resilience(ctx.runtime.http_resilience.clone());
+        let total = i32::try_from(targets.len()).unwrap_or(i32::MAX);
+        let mut synced = 0usize;
+        let mut formats_total = 0usize;
+        let mut profiles_total = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for (idx, src) in targets.into_iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                anyhow::bail!("Profile sync cancelled");
+            }
+            let cur = i32::try_from(idx).unwrap_or(i32::MAX);
+            let _ = ctx
+                .report_progress(cur, total, Some(format!("Syncing profile source '{}'", src.name)))
+                .await;
+
+            // Fetch all catalog entries for this source, then fetch and apply the sync bundle.
+            let entries_res = client
+                .list_catalog_profiles(&src.kind, &src.repo_url, &src.branch, &src.media_type)
+                .await;
+            match entries_res {
+                Ok(entries) => {
+                    let urls: Vec<String> = entries.into_iter().map(|e| e.download_url).collect();
+                    match client
+                        .fetch_sync_bundle(
+                            &src.kind,
+                            &src.repo_url,
+                            &src.branch,
+                            &src.media_type,
+                            &urls,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(bundle) => match ctx
+                            .runtime
+                            .quality
+                            .apply_sync_bundle(Some(src.id), &bundle)
+                            .await
+                        {
+                            Ok(summary) => {
+                                synced += 1;
+                                formats_total += summary.custom_formats_upserted;
+                                profiles_total += summary.profiles_upserted;
+                                tracing::info!(
+                                    source_id = %src.id,
+                                    source = %src.name,
+                                    formats = summary.custom_formats_upserted,
+                                    profiles = summary.profiles_upserted,
+                                    "synced profile source"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(source = %src.name, error = %err, "failed applying sync bundle");
+                                errors.push(format!("{}: {err}", src.name));
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(source = %src.name, error = %err, "failed fetching sync bundle");
+                            errors.push(format!("{}: {err}", src.name));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(source = %src.name, error = %err, "failed listing sync source catalog");
+                    errors.push(format!("{}: {err}", src.name));
+                }
+            }
+        }
+
+        let _ = ctx
+            .report_progress(
+                total,
+                total,
+                Some(format!(
+                    "Profile sync finished ({synced} source(s), {formats_total} format(s), {profiles_total} profile(s))"
+                )),
+            )
+            .await;
+
+        if synced == 0 && !errors.is_empty() {
+            anyhow::bail!("Profile sync failed: {}", errors.join("; "));
+        }
+
+        Ok(Some(json!({
+            "sources_synced": synced,
+            "custom_formats_upserted": formats_total,
+            "profiles_upserted": profiles_total,
+            "errors": errors,
+            "message": format!("Synced {synced} profile source(s)"),
+        })))
+    }
+}

@@ -15,6 +15,7 @@ import type { MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
 import type { MinimumAvailability, MonitorPreset } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
+import { useJobsStore } from '@/stores/jobs';
 
 type ScanProfileMode = 'none' | 'library_default' | 'explicit';
 
@@ -239,7 +240,12 @@ async function submit(): Promise<void> {
         root_folders: rootFolders,
       });
       if (scanOnAdd.value && rootFolders.length > 0) {
-        void scanLibrary(String(saved.id)).catch(() => {});
+        const jobsStore = useJobsStore();
+        void scanLibrary(String(saved.id))
+          .then((res) => {
+            jobsStore.track(String(res.job_id), 'library_scan', String(saved.id));
+          })
+          .catch(() => {});
       }
       emit('saved', saved);
       emit('close');

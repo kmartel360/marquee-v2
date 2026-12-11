@@ -4,7 +4,8 @@ pub mod search;
 
 pub use cdh::{
     CdhCycleSummary, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_PROCESS_DELAYED_GRABS, JOB_RSS_SYNC, QueueEntryView,
+    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, ProwlarrSyncJobHandler,
+    QueueEntryView,
 };
 pub use grab::{
     DelayedProcessSummary, GrabOutcome, GrabReleaseRequest, PendingDelayedGrabView,

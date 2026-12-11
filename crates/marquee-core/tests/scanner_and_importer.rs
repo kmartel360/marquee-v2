@@ -325,7 +325,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
         .await
         .unwrap();
 
-    // First scan of movies library
+    // First scan of movies library (indexes existing Dune target AND discovers Unmatched Movie)
     let mov_rep1 = rt
         .scanner
         .scan_library(
@@ -335,9 +335,10 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
         )
         .await
         .unwrap();
-    assert_eq!(mov_rep1.targets_scanned, 1);
-    assert_eq!(mov_rep1.files_scanned, 1);
-    assert_eq!(mov_rep1.files_added, 1);
+    assert_eq!(mov_rep1.targets_scanned, 2);
+    assert_eq!(mov_rep1.items_discovered, 1);
+    assert_eq!(mov_rep1.files_scanned, 2);
+    assert_eq!(mov_rep1.files_added, 2);
     assert_eq!(mov_rep1.files_pruned, 0);
     assert_eq!(mov_rep1.unmatched_files.len(), 1);
     assert!(
@@ -351,7 +352,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
     assert_eq!(dune_after.summary.best_resolution.as_deref(), Some("1080p"));
     assert!(!dune_after.summary.cutoff_met); // 1080p < Remux-2160p cutoff
 
-    // Second scan of movies library -> incremental skip
+    // Second scan of movies library -> incremental skip (both targets unchanged)
     let mov_rep2 = rt
         .scanner
         .scan_library(
@@ -361,9 +362,10 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
         )
         .await
         .unwrap();
+    assert_eq!(mov_rep2.items_discovered, 0);
     assert_eq!(mov_rep2.files_added, 0);
     assert_eq!(mov_rep2.files_updated, 0);
-    assert_eq!(mov_rep2.files_unchanged, 1);
+    assert_eq!(mov_rep2.files_unchanged, 2);
 
     // Scan TV library -> multi-episode file covers E01 + E02, E03 still missing, NCOP1 ignored
     let tv_rep = rt

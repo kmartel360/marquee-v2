@@ -23,6 +23,7 @@ pub const CONFIG_KEY_MEDIA_MANAGEMENT: &str = "media_management";
 pub const CONFIG_KEY_HYGIENE_POLICY: &str = "hygiene_policy";
 pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
 pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
+pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
 
 /// Build a fixed-length outbox `dedup_key` (always well below `VARCHAR(255)`).
 pub fn hash_dedup_key(prefix: &str, value: &str) -> String {

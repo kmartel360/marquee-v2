@@ -29,7 +29,8 @@ pub use acquisition::{
     BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary, DownloadClientView,
     EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest, IndexerView,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
-    JOB_RSS_SYNC, PendingDelayedGrabView, ProwlarrConfigView, ProwlarrSyncSummary,
+    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, PendingDelayedGrabView, ProwlarrConfigView,
+    ProwlarrSyncSummary,
     ProwlarrTestResult, QueueEntryView, RemotePathMappingView, RssSyncSummary,
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
     SaveRemotePathMappingInput, SweepSummary, TargetSearchResult, TrackedDownloadView,
@@ -40,7 +41,8 @@ pub use auth::{
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
     CollectionSummary, EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView,
-    MediaAliasView, MediaCatalogFilter, MediaItemDetail, MediaItemSummary, MovieDetailsView,
+    JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH, MediaAliasView, MediaCatalogFilter,
+    MediaItemDetail, MediaItemSummary, MovieDetailsView,
     SeasonWithEpisodesView, SeriesDetailsView, UnmatchedFileView, UnmatchedItemView,
     UnmatchedSummaryView, UpdateCollectionInput, UpsertAliasInput, UpsertCollectionInput,
     UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,
@@ -73,8 +75,9 @@ pub use libraries::{
     UpdateLibraryInput,
 };
 pub use media_fs::{
-    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
-    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, RecycleBinCleanupSummary, TransferMode, TransferOutcome,
+    CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+    RecycleBinCleanupSummary, TransferMode, TransferOutcome,
 };
 pub use media_servers::{
     MediaServerOutboxHandler, MediaServerRefreshOutcome, MediaServerService, MediaServerView,
@@ -89,7 +92,8 @@ pub use outbox::{
     RoutingOutboxHandler,
 };
 pub use quality::{
-    CustomFormatView, DelayProfileView, JOB_RECOMPUTE_PROFILE_CUTOFFS, PreferredProtocol,
+    CustomFormatView, DelayProfileView, JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS,
+    PreferredProtocol,
     ProfileSyncSourceView, QualityDefinitionView, QualityProfileView, QualityService,
     ReleaseProfileView, SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
     SaveQualityProfileInput, SaveReleaseProfileInput, SyncApplySummary,
@@ -103,8 +107,8 @@ pub use read_models::{
 };
 pub use runtime::AppRuntime;
 pub use scanner::{
-    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, LibraryScanReport, ScanOptions, ScannerService,
-    TargetScanReport, UnmatchedFile,
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanReport, ScanOptions,
+    ScannerService, TargetScanReport, UnmatchedFile,
 };
 pub use settings::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,

@@ -390,11 +390,13 @@ onKeyStroke(['ArrowDown', 'ArrowUp'], (e) => {
   inspectedCard.value = items.value[nextIdx] ?? null;
 });
 
-useSseEvent('scan_completed', () => {
-  scanNotice.value = '';
-  void fetchBrowse(false);
+useSseEvent('job.completed', (ev) => {
+  if (ev.kind.includes('scan') || ev.kind.includes('rescan')) {
+    scanNotice.value = '';
+    void fetchBrowse(false);
+  }
 });
-useSseEvent('media_updated', () => {
+useSseEvent('media.updated', () => {
   void fetchBrowse(false);
 });
 

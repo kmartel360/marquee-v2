@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use marquee_domain::parser::make_sort_title;
 use marquee_domain::quality::QualityProfile;
@@ -19,6 +20,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use marquee_db::entities::{
     anime_id_mappings, collection_parts, collections, episodes, genres, libraries, media_aliases,
@@ -30,7 +32,11 @@ use marquee_db::{DbPools, PageRequest, Paginated};
 
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
+use crate::jobs::{JobContext, JobHandler};
 use crate::quality::{QualityService, load_compiled_ruleset_from_db};
+
+pub const JOB_METADATA_REFRESH: &str = "metadata_refresh";
+pub const JOB_COLLECTION_SYNC: &str = "collection_sync";
 
 const FRIBB_INSERT_CHUNK_SIZE: usize = 1000;
 const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
@@ -2674,5 +2680,220 @@ fn build_collection_summary(
         last_synced_at: row.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
         created_at: row.created_at.with_timezone(&Utc),
         updated_at: row.updated_at.with_timezone(&Utc),
+    }
+}
+
+/// Scheduled job handler for `metadata_refresh` (refreshes TMDB metadata for indexed items).
+pub struct MetadataRefreshJobHandler;
+
+#[async_trait]
+impl JobHandler for MetadataRefreshJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await else {
+            return Ok(Some(json!({
+                "skipped": true,
+                "message": "Metadata refresh skipped (TMDB API key not configured)",
+            })));
+        };
+
+        let limit = ctx
+            .payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 5000);
+
+        let item_ids: Vec<(MediaItemId, String)> = {
+            let conn = ctx.runtime.db.read().conn();
+            let ext_ids = media_external_ids::Entity::find()
+                .filter(
+                    media_external_ids::Column::Provider.is_in([
+                        ExternalIdProvider::TmdbMovie.as_str(),
+                        ExternalIdProvider::TmdbTv.as_str(),
+                    ]),
+                )
+                .all(conn)
+                .await?;
+            let matched_set: BTreeSet<i64> = ext_ids.into_iter().map(|e| e.media_item_id).collect();
+            if matched_set.is_empty() {
+                Vec::new()
+            } else {
+                let rows = media_items::Entity::find()
+                    .filter(media_items::Column::Id.is_in(matched_set))
+                    .order_by_asc(media_items::Column::UpdatedAt)
+                    .limit(limit)
+                    .all(conn)
+                    .await?;
+                rows.into_iter()
+                    .map(|r| (MediaItemId::new(r.id), r.title))
+                    .collect()
+            }
+        };
+
+        if item_ids.is_empty() {
+            return Ok(Some(json!({
+                "refreshed": 0,
+                "message": "No TMDB-matched items to refresh",
+            })));
+        }
+
+        let total = i32::try_from(item_ids.len()).unwrap_or(i32::MAX);
+        let mut refreshed = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, (item_id, title)) in item_ids.into_iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                anyhow::bail!("Metadata refresh cancelled");
+            }
+            let cur = i32::try_from(idx).unwrap_or(i32::MAX);
+            let _ = ctx
+                .report_progress(cur, total, Some(format!("Refreshing metadata: {title}")))
+                .await;
+            match ctx
+                .runtime
+                .catalog
+                .refresh_metadata_with_tmdb(item_id, &tmdb, None)
+                .await
+            {
+                Ok(_) => refreshed += 1,
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        media_item_id = %item_id,
+                        title = %title,
+                        error = %err,
+                        "metadata refresh failed for item"
+                    );
+                }
+            }
+        }
+
+        let _ = ctx
+            .report_progress(
+                total,
+                total,
+                Some(format!(
+                    "Metadata refresh finished ({refreshed} refreshed, {failed} failed)"
+                )),
+            )
+            .await;
+
+        tracing::info!(refreshed, failed, "completed scheduled metadata refresh");
+        Ok(Some(json!({
+            "refreshed": refreshed,
+            "failed": failed,
+            "message": format!("Refreshed metadata for {refreshed} item(s)"),
+        })))
+    }
+}
+
+/// Scheduled job handler for `collection_sync` (refreshes TMDB movie collections & parts).
+pub struct CollectionSyncJobHandler;
+
+#[async_trait]
+impl JobHandler for CollectionSyncJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await else {
+            return Ok(Some(json!({
+                "skipped": true,
+                "message": "Collection sync skipped (TMDB API key not configured)",
+            })));
+        };
+
+        let collections = ctx
+            .runtime
+            .catalog
+            .list_collections(PageRequest {
+                page: Some(1),
+                page_size: Some(500),
+            })
+            .await?
+            .items;
+        if collections.is_empty() {
+            return Ok(Some(json!({
+                "synced": 0,
+                "message": "No collections to sync",
+            })));
+        }
+
+        let total = i32::try_from(collections.len()).unwrap_or(i32::MAX);
+        let mut synced = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, col) in collections.into_iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                anyhow::bail!("Collection sync cancelled");
+            }
+            let cur = i32::try_from(idx).unwrap_or(i32::MAX);
+            let _ = ctx
+                .report_progress(cur, total, Some(format!("Syncing collection: {}", col.title)))
+                .await;
+
+            match tmdb.collection_details(col.tmdb_id).await {
+                Ok(details) => {
+                    let parts: Vec<UpsertCollectionPartInput> = details
+                        .parts
+                        .into_iter()
+                        .map(|p| UpsertCollectionPartInput {
+                            tmdb_movie_id: p.tmdb_id,
+                            title: p.title,
+                            year: p.year,
+                            poster_url: p.poster_url,
+                            release_date: p.release_date,
+                        })
+                        .collect();
+                    match ctx
+                        .runtime
+                        .catalog
+                        .upsert_collection(UpsertCollectionInput {
+                            tmdb_id: details.tmdb_id,
+                            title: details.title,
+                            overview: details.overview,
+                            poster_url: details.poster_url,
+                            backdrop_url: details.backdrop_url,
+                            parts,
+                        })
+                        .await
+                    {
+                        Ok(_) => synced += 1,
+                        Err(err) => {
+                            failed += 1;
+                            tracing::warn!(
+                                collection_id = %col.id,
+                                tmdb_id = col.tmdb_id,
+                                error = %err,
+                                "failed updating collection during sync"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        collection_id = %col.id,
+                        tmdb_id = col.tmdb_id,
+                        error = %err,
+                        "failed fetching TMDB collection details"
+                    );
+                }
+            }
+        }
+
+        let _ = ctx
+            .report_progress(
+                total,
+                total,
+                Some(format!(
+                    "Collection sync finished ({synced} synced, {failed} failed)"
+                )),
+            )
+            .await;
+
+        tracing::info!(synced, failed, "completed scheduled collection sync");
+        Ok(Some(json!({
+            "synced": synced,
+            "failed": failed,
+            "message": format!("Synced {synced} collection(s)"),
+        })))
     }
 }

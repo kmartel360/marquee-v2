@@ -1,13 +1,15 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use marquee_db::DbPools;
 use marquee_db::entities::{
-    episodes, libraries, media_file_episodes, media_files, media_items, root_folders,
-    version_target_episodes, version_targets,
+    episodes, import_exclusions, libraries, media_external_ids, media_file_episodes, media_files,
+    media_items, root_folders, version_target_episodes, version_targets,
 };
 use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::parser::{
@@ -15,9 +17,12 @@ use marquee_domain::parser::{
     is_anime_extra_filename, is_video_file, parse_release_name,
 };
 use marquee_domain::{
-    EpisodeId, LibraryId, MediaFileId, MediaItemId, QualityProfileId, RootFolderId, VersionTargetId,
+    EpisodeId, EpisodeOrdering, ExternalIdProvider, LibraryId, MediaFileId, MediaItemId, MediaType,
+    MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, ScanProfileMode,
+    SeriesType, SourceKind, VersionTargetId,
 };
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
+use marquee_integrations::metadata::TmdbClient;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
@@ -26,6 +31,9 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
+use crate::catalog::{
+    CatalogService, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
+};
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::events::{DomainEvent, EventBus};
@@ -35,10 +43,12 @@ use crate::media_fs::{
     load_media_management_config, normalize_rel_path, resolve_target_dir,
 };
 use crate::quality::QualityService;
-use crate::targets::TargetService;
+use crate::settings::SettingsService;
+use crate::targets::{CreateVersionTargetInput, TargetService};
 
 pub const JOB_LIBRARY_SCAN: &str = "library_scan";
 pub const JOB_LIBRARY_RESCAN: &str = "library_rescan";
+pub const JOB_LIBRARY_SCAN_ALL: &str = "library_scan_all";
 
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_UNMATCHED_FILES: usize = 10_000;
@@ -92,6 +102,8 @@ pub struct TargetScanReport {
 pub struct LibraryScanReport {
     pub library_id: LibraryId,
     pub targets_scanned: usize,
+    pub items_discovered: usize,
+    pub tmdb_matched: usize,
     pub files_scanned: usize,
     pub files_added: usize,
     pub files_updated: usize,
@@ -111,22 +123,35 @@ struct DiscoveredVideoFile {
     size_bytes: i64,
 }
 
+#[derive(Debug, Clone)]
+struct DiscoveredCandidate {
+    root_folder_id: RootFolderId,
+    folder_rel: String,
+    is_standalone_file: bool,
+    files: Vec<UnmatchedFile>,
+}
+
 #[derive(Clone)]
 pub struct ScannerService {
     db: DbPools,
     config_store: ConfigStore,
     quality: QualityService,
+    catalog: CatalogService,
     targets: TargetService,
+    settings: SettingsService,
     events: EventBus,
     prober: MediaInfoProber,
 }
 
 impl ScannerService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbPools,
         config_store: ConfigStore,
         quality: QualityService,
+        catalog: CatalogService,
         targets: TargetService,
+        settings: SettingsService,
         events: EventBus,
         ffprobe_semaphore: Arc<Semaphore>,
     ) -> Self {
@@ -134,7 +159,9 @@ impl ScannerService {
             db,
             config_store,
             quality,
+            catalog,
             targets,
+            settings,
             events,
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
         }
@@ -680,7 +707,19 @@ impl ScannerService {
         opts: ScanOptions,
         cancel: CancellationToken,
     ) -> Result<LibraryScanReport, CoreError> {
-        let (library, rfs, targets) = {
+        self.scan_library_with_progress(library_id, opts, cancel, None)
+            .await
+    }
+
+    pub async fn scan_library_with_progress(
+        &self,
+        library_id: LibraryId,
+        opts: ScanOptions,
+        cancel: CancellationToken,
+        progress: Option<&JobContext>,
+    ) -> Result<LibraryScanReport, CoreError> {
+        let scan_started = Instant::now();
+        let (library, rfs, targets, excluded_tmdb_ids) = {
             let conn = self.db.read().conn();
             let library = libraries::Entity::find_by_id(library_id.as_i64())
                 .one(conn)
@@ -698,15 +737,42 @@ impl ScannerService {
                 .order_by_asc(version_targets::Column::Id)
                 .all(conn)
                 .await?;
-            (library, rfs, targets)
+            let excluded_tmdb_ids: HashSet<i32> = import_exclusions::Entity::find()
+                .filter(import_exclusions::Column::MediaType.eq(&library.media_type))
+                .all(conn)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| e.tmdb_id)
+                .collect();
+            (library, rfs, targets, excluded_tmdb_ids)
+        };
+
+        let media_type = MediaType::from_str(&library.media_type).unwrap_or(MediaType::Movie);
+        let scan_profile_mode =
+            ScanProfileMode::from_str(&library.scan_quality_profile_mode).unwrap_or(ScanProfileMode::None);
+        let default_monitor_preset =
+            MonitorPreset::from_str(&library.default_monitor_preset).unwrap_or(MonitorPreset::All);
+        let default_min_avail =
+            MinimumAvailability::from_str(&library.default_minimum_availability)
+                .unwrap_or(MinimumAvailability::Released);
+        let resolved_scan_profile_id = match scan_profile_mode {
+            ScanProfileMode::None => None,
+            ScanProfileMode::LibraryDefault => {
+                library.default_quality_profile_id.map(QualityProfileId::new)
+            }
+            ScanProfileMode::Explicit => library.scan_quality_profile_id.map(QualityProfileId::new),
         };
 
         let cfg = load_media_management_config(&self.config_store).await?;
+        let tmdb_client = self.settings.tmdb_client().await.ok();
         let rf_map: HashMap<i64, String> = rfs.iter().map(|r| (r.id, r.path.clone())).collect();
 
         let mut report = LibraryScanReport {
             library_id: LibraryId::new(library.id),
             targets_scanned: 0,
+            items_discovered: 0,
+            tmdb_matched: 0,
             files_scanned: 0,
             files_added: 0,
             files_updated: 0,
@@ -725,7 +791,7 @@ impl ScannerService {
                     .map(|r| (r.clone(), t.folder_path.clone()))
             })
             .collect();
-        let mut owned_dirs: HashSet<PathBuf> = tokio::task::spawn_blocking(move || {
+        let owned_dirs: HashSet<PathBuf> = tokio::task::spawn_blocking(move || {
             let mut set = HashSet::new();
             for (root_str, folder_str) in target_dir_pairs {
                 if let Ok(td) = resolve_target_dir(Path::new(&root_str), &folder_str) {
@@ -741,10 +807,222 @@ impl ScannerService {
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Resolve target dirs panicked: {e}")))?;
 
-        let _ = &mut owned_dirs;
-        for target in &targets {
+        // Discover unowned video files on disk across all root folders first so we know total work.
+        let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
+        let mut discovered_candidates: Vec<DiscoveredCandidate> = Vec::new();
+        let mut truncated = false;
+        let mut discovered_file_budget = MAX_UNMATCHED_FILES;
+
+        for rf in &rfs {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+            }
+            let rf_path = PathBuf::from(&rf.path);
+            let rf_check_path = rf_path.clone();
+            let rf_accessible = tokio::task::spawn_blocking(move || {
+                rf_check_path.exists() && rf_check_path.is_dir()
+            })
+            .await
+            .unwrap_or(false);
+            if !rf_accessible {
+                tracing::warn!(
+                    library_id = library.id,
+                    library = %library.name,
+                    root_folder = %rf.path,
+                    "root folder missing or inaccessible during library scan"
+                );
+                report.warnings.push(format!(
+                    "Root folder '{}' does not exist or is not a directory",
+                    rf.path
+                ));
+                continue;
+            }
+            if discovered_file_budget == 0 {
+                truncated = true;
+                continue;
+            }
+            let (found, hit_cap) = discover_unmatched_files(
+                RootFolderId::new(rf.id),
+                rf_path,
+                owned_dirs.clone(),
+                recycle_bin.clone(),
+                discovered_file_budget,
+            )
+            .await?;
+            discovered_file_budget = discovered_file_budget.saturating_sub(found.len());
+            if hit_cap {
+                truncated = true;
+            }
+
+            // Group unowned files by top-level folder directly under root (or standalone file for movies).
+            let mut grouped: BTreeMap<(String, bool), Vec<UnmatchedFile>> = BTreeMap::new();
+            for uf in found {
+                if let Some((first_segment, _rest)) = uf.relative_path.split_once('/') {
+                    grouped
+                        .entry((first_segment.to_string(), false))
+                        .or_default()
+                        .push(uf);
+                } else if media_type == MediaType::Movie {
+                    grouped
+                        .entry((uf.relative_path.clone(), true))
+                        .or_default()
+                        .push(uf);
+                } else {
+                    // Standalone video file directly inside a series/anime root without a show folder.
+                    report.unmatched_files.push(uf);
+                }
+            }
+            for ((folder_rel, is_standalone_file), files) in grouped {
+                discovered_candidates.push(DiscoveredCandidate {
+                    root_folder_id: RootFolderId::new(rf.id),
+                    folder_rel,
+                    is_standalone_file,
+                    files,
+                });
+            }
+        }
+        if truncated {
+            report.warnings.push(format!(
+                "Disk discovery capped at {MAX_UNMATCHED_FILES} files"
+            ));
+        }
+
+        let total_work = targets.len() + discovered_candidates.len();
+        let total_i32 = i32::try_from(total_work.max(1)).unwrap_or(i32::MAX);
+        let mut processed: usize = 0;
+
+        tracing::info!(
+            library_id = library.id,
+            library = %library.name,
+            media_type = %library.media_type,
+            root_folders = rfs.len(),
+            existing_targets = targets.len(),
+            new_candidates = discovered_candidates.len(),
+            tmdb_configured = tmdb_client.is_some(),
+            "starting library scan"
+        );
+
+        if let Some(ctx) = progress {
+            let _ = ctx
+                .report_progress(
+                    0,
+                    total_i32,
+                    Some(format!(
+                        "Scanning '{}' ({} item(s))",
+                        library.name, total_work
+                    )),
+                )
+                .await;
+        }
+
+        // 1. Rescan existing targets (retrying TMDB match for any unmatched items when TMDB is configured).
+        let tmdb_matched_items: HashSet<i64> = if tmdb_client.is_some() && !targets.is_empty() {
+            let item_ids: Vec<i64> = targets
+                .iter()
+                .map(|t| t.media_item_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let conn = self.db.read().conn();
+            let mut matched = HashSet::new();
+            for chunk in item_ids.chunks(500) {
+                if let Ok(rows) = media_external_ids::Entity::find()
+                    .filter(media_external_ids::Column::MediaItemId.is_in(chunk.to_vec()))
+                    .filter(media_external_ids::Column::Provider.is_in([
+                        ExternalIdProvider::TmdbMovie.as_str(),
+                        ExternalIdProvider::TmdbTv.as_str(),
+                    ]))
+                    .all(conn)
+                    .await
+                {
+                    matched.extend(rows.into_iter().map(|r| r.media_item_id));
+                }
+            }
+            matched
+        } else {
+            HashSet::new()
+        };
+        let mut attempted_rematch_items: HashSet<i64> = HashSet::new();
+
+        for target in &targets {
+            if cancel.is_cancelled() {
+                tracing::info!(library_id = library.id, library = %library.name, "library scan cancelled");
+                return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
+            }
+            if let Some(ctx) = progress {
+                let cur = i32::try_from(processed).unwrap_or(i32::MAX);
+                let _ = ctx
+                    .report_progress(
+                        cur,
+                        total_i32,
+                        Some(format!("Scanning '{}': {}", library.name, target.folder_path)),
+                    )
+                    .await;
+            }
+            if let Some(ref client) = tmdb_client
+                && !tmdb_matched_items.contains(&target.media_item_id)
+                && attempted_rematch_items.insert(target.media_item_id)
+            {
+                let parsed = parse_release_name(&target.folder_path);
+                let title_hint = if !parsed.title.trim().is_empty() {
+                    parsed.title.as_str()
+                } else {
+                    target.folder_path.as_str()
+                };
+                let embedded_id = extract_embedded_tmdb_id(&target.folder_path);
+                let matched_tid = if let Some(tid) = embedded_id {
+                    Some(tid)
+                } else if media_type == MediaType::Movie {
+                    let mut hits = client
+                        .search_movie(title_hint, parsed.year)
+                        .await
+                        .unwrap_or_default();
+                    if hits.is_empty() && parsed.year.is_some() {
+                        hits = client.search_movie(title_hint, None).await.unwrap_or_default();
+                    }
+                    hits.into_iter().next().map(|h| h.tmdb_id)
+                } else {
+                    let mut hits = client
+                        .search_tv(title_hint, parsed.year)
+                        .await
+                        .unwrap_or_default();
+                    if hits.is_empty() && parsed.year.is_some() {
+                        hits = client.search_tv(title_hint, None).await.unwrap_or_default();
+                    }
+                    hits.into_iter().next().map(|h| h.tmdb_id)
+                };
+
+                if let Some(tid) = matched_tid
+                    && !excluded_tmdb_ids.contains(&tid)
+                {
+                    match self
+                        .catalog
+                        .refresh_metadata_with_tmdb(
+                            MediaItemId::new(target.media_item_id),
+                            client,
+                            Some(tid),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            report.tmdb_matched += 1;
+                            tracing::info!(
+                                media_item_id = target.media_item_id,
+                                tmdb_id = tid,
+                                folder = %target.folder_path,
+                                "auto-matched previously unmatched item via TMDB"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                media_item_id = target.media_item_id,
+                                tmdb_id = tid,
+                                error = %err,
+                                "skipping auto-rematch for existing item"
+                            );
+                        }
+                    }
+                }
             }
             match self
                 .scan_target(VersionTargetId::new(target.id), opts, cancel.clone())
@@ -769,59 +1047,524 @@ impl ScannerService {
                     if cancel.is_cancelled() {
                         return Err(err);
                     }
+                    tracing::warn!(
+                        library_id = library.id,
+                        target_id = target.id,
+                        folder = %target.folder_path,
+                        error = %err,
+                        "target scan failed"
+                    );
                     report.warnings.push(format!(
                         "Target {} ('{}') scan failed: {err}",
                         target.id, target.label
                     ));
                 }
             }
+            processed += 1;
         }
 
-        let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
-        let mut truncated = false;
-        for rf in rfs {
+        // 2. Index newly discovered folders / standalone movie files.
+        for candidate in discovered_candidates {
             if cancel.is_cancelled() {
+                tracing::info!(library_id = library.id, library = %library.name, "library scan cancelled");
                 return Err(CoreError::BadRequest("Library scan cancelled".to_string()));
             }
-            let rf_path = PathBuf::from(&rf.path);
-            let rf_check_path = rf_path.clone();
-            let rf_accessible = tokio::task::spawn_blocking(move || {
-                rf_check_path.exists() && rf_check_path.is_dir()
-            })
-            .await
-            .unwrap_or(false);
-            if !rf_accessible {
-                report.warnings.push(format!(
-                    "Root folder '{}' does not exist or is not a directory",
-                    rf.path
-                ));
-                continue;
+
+            let parsed = parse_release_name(&candidate.folder_rel);
+            let fallback_title = if !parsed.title.trim().is_empty() {
+                parsed.title.clone()
+            } else {
+                candidate
+                    .files
+                    .first()
+                    .map(|f| f.parsed_title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| candidate.folder_rel.clone())
+            };
+            let fallback_year = parsed
+                .year
+                .or_else(|| candidate.files.first().and_then(|f| f.parsed_year));
+            let embedded_tmdb_id = extract_embedded_tmdb_id(&candidate.folder_rel).or_else(|| {
+                candidate
+                    .files
+                    .first()
+                    .and_then(|f| extract_embedded_tmdb_id(&f.relative_path))
+            });
+
+            if let Some(ctx) = progress {
+                let cur = i32::try_from(processed).unwrap_or(i32::MAX);
+                let _ = ctx
+                    .report_progress(
+                        cur,
+                        total_i32,
+                        Some(format!("Scanning '{}': {}", library.name, fallback_title)),
+                    )
+                    .await;
             }
-            let remaining = MAX_UNMATCHED_FILES.saturating_sub(report.unmatched_files.len());
-            if remaining == 0 {
-                truncated = true;
-                continue;
+
+            let upsert_outcome = self
+                .match_and_upsert_discovered_item(
+                    media_type,
+                    &fallback_title,
+                    fallback_year,
+                    embedded_tmdb_id,
+                    tmdb_client.as_ref(),
+                    &excluded_tmdb_ids,
+                )
+                .await;
+
+            let (media_item_id, was_tmdb_matched) = match upsert_outcome {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    // Excluded via import_exclusions
+                    processed += 1;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        library_id = library.id,
+                        folder = %candidate.folder_rel,
+                        error = %err,
+                        "failed to index discovered item"
+                    );
+                    report.warnings.push(format!(
+                        "Failed to index '{}': {err}",
+                        candidate.folder_rel
+                    ));
+                    report.unmatched_files.extend(candidate.files);
+                    processed += 1;
+                    continue;
+                }
+            };
+
+            if was_tmdb_matched {
+                report.tmdb_matched += 1;
+            } else {
+                // Keep unmatched files reported for visibility & Fix Match workflows.
+                report.unmatched_files.extend(candidate.files.clone());
             }
-            let (found, hit_cap) = discover_unmatched_files(
-                RootFolderId::new(rf.id),
-                rf_path,
-                owned_dirs.clone(),
-                recycle_bin.clone(),
-                remaining,
-            )
-            .await?;
-            report.unmatched_files.extend(found);
-            if hit_cap {
-                truncated = true;
+
+            // Pick a unique target label if this media_item already has a target in this library.
+            let target_label = self
+                .pick_target_label(
+                    media_item_id,
+                    LibraryId::new(library.id),
+                    parsed.edition.as_deref(),
+                    &candidate.folder_rel,
+                )
+                .await
+                .unwrap_or_else(|_| "Default".to_string());
+
+            let create_res = self
+                .targets
+                .create_target(CreateVersionTargetInput {
+                    media_item_id,
+                    library_id: LibraryId::new(library.id),
+                    root_folder_id: candidate.root_folder_id,
+                    label: target_label,
+                    folder_path: candidate.folder_rel.clone(),
+                    quality_profile_id: resolved_scan_profile_id,
+                    monitored: library.monitor_on_scan,
+                    monitor_preset: default_monitor_preset,
+                    edition: parsed.edition.clone(),
+                    minimum_availability: default_min_avail,
+                    use_season_folders: if candidate.is_standalone_file {
+                        false
+                    } else {
+                        library.default_use_season_folders
+                    },
+                    source_kind: SourceKind::Scan,
+                    tag_ids: Vec::new(),
+                    inherit_library_defaults: false,
+                })
+                .await;
+
+            match create_res {
+                Ok(created_target) => {
+                    report.items_discovered += 1;
+                    match self
+                        .scan_target(created_target.summary.id, opts, cancel.clone())
+                        .await
+                    {
+                        Ok(target_report) => {
+                            report.targets_scanned += 1;
+                            report.files_scanned += target_report.files_scanned;
+                            report.files_added += target_report.files_added;
+                            report.files_updated += target_report.files_updated;
+                            report.files_unchanged += target_report.files_unchanged;
+                            report.files_probed += target_report.files_probed;
+                            report.files_pruned += target_report.files_pruned;
+                            for unmapped in target_report.unmapped_video_files {
+                                report.warnings.push(format!(
+                                    "Unmapped video file in target {}: {}",
+                                    target_report.target_id, unmapped
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                library_id = library.id,
+                                target_id = %created_target.summary.id,
+                                folder = %candidate.folder_rel,
+                                error = %err,
+                                "failed scanning newly created target"
+                            );
+                            report.warnings.push(format!(
+                                "Newly discovered target '{}' scan failed: {err}",
+                                candidate.folder_rel
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        library_id = library.id,
+                        folder = %candidate.folder_rel,
+                        error = %err,
+                        "failed creating version target during scan"
+                    );
+                    report.warnings.push(format!(
+                        "Failed creating target for '{}': {err}",
+                        candidate.folder_rel
+                    ));
+                }
             }
-        }
-        if truncated {
-            report.warnings.push(format!(
-                "Unmatched discovery capped at {MAX_UNMATCHED_FILES} files"
-            ));
+
+            processed += 1;
         }
 
+        if let Some(ctx) = progress {
+            let _ = ctx
+                .report_progress(
+                    total_i32,
+                    total_i32,
+                    Some(format!(
+                        "Scanned '{}' ({} discovered, {} file(s) added, {} unchanged)",
+                        library.name,
+                        report.items_discovered,
+                        report.files_added,
+                        report.files_unchanged
+                    )),
+                )
+                .await;
+        }
+
+        tracing::info!(
+            library_id = library.id,
+            library = %library.name,
+            targets_scanned = report.targets_scanned,
+            items_discovered = report.items_discovered,
+            tmdb_matched = report.tmdb_matched,
+            files_scanned = report.files_scanned,
+            files_added = report.files_added,
+            files_updated = report.files_updated,
+            files_unchanged = report.files_unchanged,
+            files_pruned = report.files_pruned,
+            unmatched_files = report.unmatched_files.len(),
+            warnings = report.warnings.len(),
+            duration_ms = scan_started.elapsed().as_millis() as u64,
+            "completed library scan"
+        );
+
         Ok(report)
+    }
+
+    async fn pick_target_label(
+        &self,
+        media_item_id: MediaItemId,
+        library_id: LibraryId,
+        edition: Option<&str>,
+        folder_rel: &str,
+    ) -> Result<String, CoreError> {
+        let existing = {
+            let conn = self.db.read().conn();
+            version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
+                .filter(version_targets::Column::LibraryId.eq(library_id.as_i64()))
+                .all(conn)
+                .await?
+        };
+        let used: HashSet<String> = existing
+            .into_iter()
+            .map(|t| t.label.to_ascii_lowercase())
+            .collect();
+
+        let base = edition
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Default");
+        if !used.contains(&base.to_ascii_lowercase()) {
+            return Ok(base.to_string());
+        }
+        let folder_hint: String = folder_rel.chars().take(48).collect();
+        if !used.contains(&folder_hint.to_ascii_lowercase()) {
+            return Ok(folder_hint);
+        }
+        for idx in 2..=999 {
+            let candidate = format!("{base} #{idx}");
+            if !used.contains(&candidate.to_ascii_lowercase()) {
+                return Ok(candidate);
+            }
+        }
+        Ok(format!("{base} ({})", Utc::now().timestamp()))
+    }
+
+    async fn match_and_upsert_discovered_item(
+        &self,
+        media_type: MediaType,
+        fallback_title: &str,
+        fallback_year: Option<i32>,
+        embedded_tmdb_id: Option<i32>,
+        tmdb: Option<&TmdbClient>,
+        excluded_tmdb_ids: &HashSet<i32>,
+    ) -> Result<Option<(MediaItemId, bool)>, CoreError> {
+        if media_type == MediaType::Movie {
+            if let Some(client) = tmdb {
+                let matched_tmdb_id = if let Some(tid) = embedded_tmdb_id {
+                    Some(tid)
+                } else {
+                    let mut hits = client
+                        .search_movie(fallback_title, fallback_year)
+                        .await
+                        .unwrap_or_default();
+                    if hits.is_empty() && fallback_year.is_some() {
+                        hits = client
+                            .search_movie(fallback_title, None)
+                            .await
+                            .unwrap_or_default();
+                    }
+                    hits.into_iter().next().map(|h| h.tmdb_id)
+                };
+
+                if let Some(tid) = matched_tmdb_id {
+                    if excluded_tmdb_ids.contains(&tid) {
+                        tracing::info!(
+                            title = %fallback_title,
+                            tmdb_id = tid,
+                            "skipping excluded movie during library scan"
+                        );
+                        return Ok(None);
+                    }
+                    match client.movie_details(tid).await {
+                        Ok(details) => {
+                            let mut external_ids = vec![(
+                                ExternalIdProvider::TmdbMovie,
+                                details.tmdb_id.to_string(),
+                            )];
+                            if let Some(ref imdb) = details.imdb_id {
+                                external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
+                            }
+                            let item = self
+                                .catalog
+                                .upsert_movie(UpsertMovieInput {
+                                    title: details.title,
+                                    year: details.year.or(fallback_year),
+                                    overview: details.overview,
+                                    status: Some(details.status),
+                                    poster_url: details.poster_url,
+                                    backdrop_url: details.backdrop_url,
+                                    runtime_mins: details.runtime_mins,
+                                    content_rating: details.content_rating,
+                                    original_language: details.original_language,
+                                    collection_id: None,
+                                    in_cinemas_date: details.in_cinemas_date,
+                                    digital_release_date: details.digital_release_date,
+                                    physical_release_date: details.physical_release_date,
+                                    external_ids,
+                                    aliases: Vec::new(),
+                                    genres: details.genres,
+                                    synced_now: true,
+                                })
+                                .await?;
+                            return Ok(Some((item.id, true)));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                title = %fallback_title,
+                                tmdb_id = tid,
+                                error = %err,
+                                "failed fetching TMDB movie details during scan; creating unmatched item"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let item = self
+                .catalog
+                .upsert_movie(UpsertMovieInput {
+                    title: fallback_title.to_string(),
+                    year: fallback_year,
+                    overview: None,
+                    status: Some("released".to_string()),
+                    poster_url: None,
+                    backdrop_url: None,
+                    runtime_mins: None,
+                    content_rating: None,
+                    original_language: None,
+                    collection_id: None,
+                    in_cinemas_date: None,
+                    digital_release_date: None,
+                    physical_release_date: None,
+                    external_ids: Vec::new(),
+                    aliases: Vec::new(),
+                    genres: Vec::new(),
+                    synced_now: false,
+                })
+                .await?;
+            return Ok(Some((item.id, false)));
+        }
+
+        // Series / Anime
+        let series_type = if media_type == MediaType::Anime {
+            SeriesType::Anime
+        } else {
+            SeriesType::Standard
+        };
+
+        if let Some(client) = tmdb {
+            let matched_tmdb_id = if let Some(tid) = embedded_tmdb_id {
+                Some(tid)
+            } else {
+                let mut hits = client
+                    .search_tv(fallback_title, fallback_year)
+                    .await
+                    .unwrap_or_default();
+                if hits.is_empty() && fallback_year.is_some() {
+                    hits = client
+                        .search_tv(fallback_title, None)
+                        .await
+                        .unwrap_or_default();
+                }
+                hits.into_iter().next().map(|h| h.tmdb_id)
+            };
+
+            if let Some(tid) = matched_tmdb_id {
+                if excluded_tmdb_ids.contains(&tid) {
+                    tracing::info!(
+                        title = %fallback_title,
+                        tmdb_id = tid,
+                        "skipping excluded series during library scan"
+                    );
+                    return Ok(None);
+                }
+                match client.tv_details(tid).await {
+                    Ok(details) => {
+                        // Fetch season episodes outside any DB transaction.
+                        let mut seasons_input = Vec::new();
+                        for s in &details.seasons {
+                            let eps = client
+                                .tv_season_episodes(tid, s.season_number)
+                                .await
+                                .unwrap_or_default();
+                            seasons_input.push(UpsertSeasonInput {
+                                season_number: s.season_number,
+                                name: s.name.clone(),
+                                overview: s.overview.clone(),
+                                poster_url: s.poster_url.clone(),
+                                air_date: s.air_date.clone(),
+                                episodes: eps
+                                    .into_iter()
+                                    .map(|e| UpsertEpisodeInput {
+                                        episode_number: e.episode_number,
+                                        absolute_number: None,
+                                        scene_season_number: None,
+                                        scene_episode_number: None,
+                                        scene_absolute_number: None,
+                                        title: e.title,
+                                        overview: e.overview,
+                                        air_date: e.air_date,
+                                        air_timestamp: None,
+                                        runtime_mins: e.runtime_mins,
+                                    })
+                                    .collect(),
+                            });
+                        }
+
+                        let mut external_ids =
+                            vec![(ExternalIdProvider::TmdbTv, details.tmdb_id.to_string())];
+                        if let Some(tvdb) = details.tvdb_id {
+                            external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
+                        }
+                        if let Some(ref imdb) = details.imdb_id {
+                            external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
+                        }
+                        let item = self
+                            .catalog
+                            .upsert_series(UpsertSeriesInput {
+                                media_type,
+                                title: details.title,
+                                year: details.year.or(fallback_year),
+                                overview: details.overview,
+                                status: Some(details.status),
+                                poster_url: details.poster_url,
+                                backdrop_url: details.backdrop_url,
+                                runtime_mins: details.runtime_mins,
+                                content_rating: details.content_rating,
+                                original_language: details.original_language,
+                                series_type,
+                                broadcast_type: None,
+                                network_name: None,
+                                episode_ordering: EpisodeOrdering::TmdbAired,
+                                tmdb_episode_group_id: None,
+                                external_ids,
+                                aliases: Vec::new(),
+                                genres: details.genres,
+                                synced_now: true,
+                            })
+                            .await?;
+                        if !seasons_input.is_empty() {
+                            let _ = self
+                                .catalog
+                                .sync_seasons_and_episodes(
+                                    item.id,
+                                    seasons_input,
+                                    Some(&self.quality),
+                                )
+                                .await;
+                        }
+                        return Ok(Some((item.id, true)));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            title = %fallback_title,
+                            tmdb_id = tid,
+                            error = %err,
+                            "failed fetching TMDB TV details during scan; creating unmatched item"
+                        );
+                    }
+                }
+            }
+        }
+
+        let item = self
+            .catalog
+            .upsert_series(UpsertSeriesInput {
+                media_type,
+                title: fallback_title.to_string(),
+                year: fallback_year,
+                overview: None,
+                status: Some("continuing".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: None,
+                content_rating: None,
+                original_language: None,
+                series_type,
+                broadcast_type: None,
+                network_name: None,
+                episode_ordering: EpisodeOrdering::TmdbAired,
+                tmdb_episode_group_id: None,
+                external_ids: Vec::new(),
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await?;
+        Ok(Some((item.id, false)))
     }
 
     async fn apply_unmonitor_deleted(
@@ -975,25 +1718,22 @@ impl JobHandler for LibraryScanJobHandler {
             .get("library_id")
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
         {
-            ctx.report_progress(0, 1, Some(format!("Scanning library {lid}")))
-                .await?;
             let report = ctx
                 .runtime
                 .scanner
-                .scan_library(LibraryId::new(lid), opts, ctx.cancel.clone())
+                .scan_library_with_progress(
+                    LibraryId::new(lid),
+                    opts,
+                    ctx.cancel.clone(),
+                    Some(&ctx),
+                )
                 .await?;
-            ctx.report_progress(
-                1,
-                1,
-                Some(format!(
-                    "Library scan completed ({} target(s), {} added, {} pruned)",
-                    report.targets_scanned, report.files_added, report.files_pruned
-                )),
-            )
-            .await?;
             return Ok(Some(json!({
                 "report": report,
-                "message": format!("Scanned library {lid}"),
+                "message": format!(
+                    "Scanned library {} ({} discovered, {} file(s) added, {} pruned)",
+                    lid, report.items_discovered, report.files_added, report.files_pruned
+                ),
             })));
         }
 
@@ -1017,7 +1757,12 @@ impl JobHandler for LibraryScanJobHandler {
             let report = ctx
                 .runtime
                 .scanner
-                .scan_library(LibraryId::new(lib.id), opts, ctx.cancel.clone())
+                .scan_library_with_progress(
+                    LibraryId::new(lib.id),
+                    opts,
+                    ctx.cancel.clone(),
+                    Some(&ctx),
+                )
                 .await?;
             reports.push(report);
         }
@@ -1053,6 +1798,31 @@ async fn discover_video_files_in_dir(
             .file_name()
             .and_then(|s| s.to_str())
             .map(str::to_string);
+
+        // Support standalone movie files placed directly in a root folder (where target_dir is a file).
+        if target_canon.is_file() {
+            let file_name = target_canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            if ensure_within_root(&root_canon, &target_canon).is_ok()
+                && is_video_file(&target_canon)
+                && let Some(file_name) = file_name
+                && !is_anime_extra_filename(&file_name)
+            {
+                let size_bytes = std::fs::metadata(&target_canon)
+                    .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
+                    .unwrap_or(0);
+                return Ok(vec![DiscoveredVideoFile {
+                    abs_path: target_canon,
+                    relative_path: file_name.clone(),
+                    file_name,
+                    parent_dir_name: None,
+                    size_bytes,
+                }]);
+            }
+            return Ok(Vec::new());
+        }
 
         let mut files = Vec::new();
         let walker = WalkDir::new(&target_canon)
@@ -1176,6 +1946,9 @@ async fn discover_unmatched_files(
                 continue;
             }
             let path = entry.path();
+            if owned_dirs.contains(path) {
+                continue;
+            }
             if ensure_within_root(&rf_canon, path).is_err() || !is_video_file(path) {
                 continue;
             }
@@ -1319,4 +2092,23 @@ fn clean_opt_len_str(raw: Option<String>, max_len: usize) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(max_len).collect())
+}
+
+/// Extracts an embedded TMDB numeric ID from folder or file names such as
+/// `{tmdb-438631}`, `[tmdbid-438631]`, or `{tmdb=438631}`.
+fn extract_embedded_tmdb_id(text: &str) -> Option<i32> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["{tmdb-", "[tmdb-", "{tmdbid-", "[tmdbid-", "{tmdb=", "[tmdb=", "tmdbid-"] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && let Ok(id) = digits.parse::<i32>()
+                && id > 0
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
 }

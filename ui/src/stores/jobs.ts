@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import type { SseEventMap } from '@/api/events';
+import { listJobs } from '@/api/system';
 import { useShellStore } from './shell';
 
 export type TrackedJobState = 'running' | 'completed' | 'failed';
@@ -85,6 +86,27 @@ export const useJobsStore = defineStore('jobs', () => {
     });
   }
 
+  /** Hydrate currently running jobs from the server (e.g. after a page reload mid-scan). */
+  async function hydrateRunning(): Promise<void> {
+    try {
+      const page = await listJobs({ state: 'running', page_size: 50 });
+      for (const j of page.items) {
+        const payload = (j.payload ?? {}) as Record<string, unknown>;
+        const libId = payload.library_id != null ? String(payload.library_id) : null;
+        upsert(String(j.id), {
+          kind: j.kind,
+          libraryId: libId,
+          current: j.progress_current ?? 0,
+          total: j.progress_total ?? 0,
+          message: j.progress_message ?? null,
+          state: 'running',
+        });
+      }
+    } catch {
+      // Best-effort hydration; SSE will still stream live updates.
+    }
+  }
+
   /** Seed a job returned by a `202 Accepted` response so UIs can show it immediately. */
   function track(jobId: string, kind: string, libraryId: string | null = null): void {
     if (!jobs.value[jobId]) upsert(jobId, { kind, libraryId, state: 'running' });
@@ -104,5 +126,5 @@ export const useJobsStore = defineStore('jobs', () => {
     return activeScans.value.find((j) => j.libraryId === String(libraryId)) ?? null;
   }
 
-  return { jobs, wire, track, get, activeScans, activeScanForLibrary };
+  return { jobs, wire, hydrateRunning, track, get, activeScans, activeScanForLibrary };
 });
