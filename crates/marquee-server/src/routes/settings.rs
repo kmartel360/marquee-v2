@@ -1089,6 +1089,7 @@ async fn list_jellyfin_auth_users(
 )]
 async fn grant_external_auth_user(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(provider): Path<String>,
     Json(body): Json<GrantExternalUserBody>,
@@ -1113,6 +1114,9 @@ async fn grant_external_auth_user(
                 marquee_user_id: body.marquee_user_id,
                 role: body.role,
             },
+            Some(principal.user_id),
+            ctx.client_ip_string(),
+            ctx.user_agent,
         )
         .await?;
     Ok(Json(linked.into()))
@@ -1131,6 +1135,7 @@ async fn grant_external_auth_user(
 )]
 async fn revoke_external_auth_user(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path((provider, external_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
@@ -1144,7 +1149,13 @@ async fn revoke_external_auth_user(
     state
         .runtime
         .external_auth
-        .revoke_external_user_access(&provider, &external_id)
+        .revoke_external_user_access(
+            &provider,
+            &external_id,
+            Some(principal.user_id),
+            ctx.client_ip_string(),
+            ctx.user_agent,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

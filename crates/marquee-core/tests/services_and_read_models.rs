@@ -665,7 +665,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     assert_eq!(dash.total_movies, 2);
     assert_eq!(dash.total_series, 1);
     assert_eq!(dash.missing_monitored_movies, 1);
-    assert_eq!(dash.missing_monitored_episodes, 2);
+    assert_eq!(dash.missing_monitored_episodes, 1); // Only aired S01E01; S01E02 (+3d) is unaired
     assert_eq!(dash.cutoff_unmet_targets, 1);
     assert!(dash.upcoming.len() >= 2); // Arrival digital release + Severance S01E02
 
@@ -798,14 +798,62 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
             .is_err()
     );
 
-    // 2. Custom role + second user + permission overrides
+    // 2. Built-in role protection (cannot delete or rename Viewer/User/Moderator, but can edit permissions)
+    let roles = runtime.iam.list_roles().await.expect("list roles");
+    let viewer = roles
+        .iter()
+        .find(|r| r.name == "Viewer")
+        .expect("Viewer built-in role");
+    assert!(
+        runtime
+            .iam
+            .delete_role(viewer.id, Some(admin.user_id))
+            .await
+            .is_err(),
+        "built-in Viewer role must not be deletable"
+    );
+    assert!(
+        runtime
+            .iam
+            .update_role(
+                viewer.id,
+                SaveRoleInput {
+                    name: "RenamedViewer".to_string(),
+                    description: viewer.description.clone(),
+                    permissions: viewer.permissions.clone(),
+                },
+                Some(admin.user_id),
+            )
+            .await
+            .is_err(),
+        "built-in Viewer role must not be renameable"
+    );
+    let viewer_updated = runtime
+        .iam
+        .update_role(
+            viewer.id,
+            SaveRoleInput {
+                name: "Viewer".to_string(),
+                description: Some("Customized read-only access".to_string()),
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+        )
+        .await
+        .expect("updating permissions on built-in non-system role must succeed");
+    assert_eq!(viewer_updated.permissions, vec!["library.view".to_string()]);
+
+    // 2b. Custom role + second user + permission overrides
     let custom_role = runtime
         .iam
-        .create_role(SaveRoleInput {
-            name: "Curator".to_string(),
-            description: Some("Can view and manage library".to_string()),
-            permissions: vec!["library.view".to_string(), "library.manage".to_string()],
-        })
+        .create_role(
+            SaveRoleInput {
+                name: "Curator".to_string(),
+                description: Some("Can view and manage library".to_string()),
+                permissions: vec!["library.view".to_string(), "library.manage".to_string()],
+            },
+            None,
+        )
         .await
         .expect("create role");
 
@@ -891,21 +939,33 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
         .expect("jellyfin login");
     assert_eq!(jf_principal.username, "bob_jf");
 
-    // 3c. OIDC PKCE flow against wiremock
+    // 3c. OIDC PKCE flow against wiremock (AUD-B1-006: requires verified id_token)
+    const TEST_ED25519_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH0KFRVI1322hGatXszw4hURkZEdAax1owkoRdKr5f0C\n-----END PRIVATE KEY-----\n";
+    const TEST_ED25519_X: &str = "_CaMrINlCa2FlXb3g7oek3YmLnIiNYH1aDogF6Oakck";
+
     Mock::given(method("GET"))
         .and(path("/.well-known/openid-configuration"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": mock.uri(),
             "authorization_endpoint": format!("{}/authorize", mock.uri()),
             "token_endpoint": format!("{}/token", mock.uri()),
-            "userinfo_endpoint": format!("{}/userinfo", mock.uri())
+            "userinfo_endpoint": format!("{}/userinfo", mock.uri()),
+            "jwks_uri": format!("{}/jwks", mock.uri())
         })))
         .mount(&mock)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path("/token"))
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": "oidc-access-123"
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": "test-ed-1",
+                "alg": "EdDSA",
+                "use": "sig",
+                "x": TEST_ED25519_X
+            }]
         })))
         .mount(&mock)
         .await;
@@ -920,12 +980,69 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
         .mount(&mock)
         .await;
 
+    // First verify that an OIDC token response without `id_token` is rejected.
+    let no_id_token_guard = Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "oidc-access-123"
+        })))
+        .mount_as_scoped(&mock)
+        .await;
+
+    let oidc_start_reject = runtime
+        .external_auth
+        .oidc_start("https://marquee.example.com/api/v1/auth/oidc/callback")
+        .await
+        .expect("oidc start (reject)");
+    let missing_id_tok_err = runtime
+        .external_auth
+        .oidc_callback(&oidc_start_reject.state, "auth-code-xyz", None, None)
+        .await
+        .expect_err("userinfo-only OIDC login without id_token must be rejected");
+    assert!(matches!(
+        missing_id_tok_err,
+        marquee_core::CoreError::Unauthorized(_)
+    ));
+    drop(no_id_token_guard);
+
+    // Now return a properly signed EdDSA id_token matching the flow's nonce, iss, and aud.
     let oidc_start = runtime
         .external_auth
         .oidc_start("https://marquee.example.com/api/v1/auth/oidc/callback")
         .await
         .expect("oidc start");
     assert!(oidc_start.authorize_url.contains("code_challenge_method=S256"));
+    let parsed_auth_url = url::Url::parse(&oidc_start.authorize_url).expect("parse authorize_url");
+    let nonce = parsed_auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "nonce")
+        .map(|(_, v)| v.to_string())
+        .expect("nonce in authorize_url");
+    let mut jwt_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    jwt_header.kid = Some("test-ed-1".to_string());
+    let id_token = jsonwebtoken::encode(
+        &jwt_header,
+        &json!({
+            "iss": mock.uri(),
+            "aud": "marquee-client",
+            "sub": "sub-carol-42",
+            "nonce": nonce,
+            "exp": (Utc::now().timestamp() + 300),
+            "preferred_username": "carol",
+            "email": "carol@example.com"
+        }),
+        &jsonwebtoken::EncodingKey::from_ed_pem(TEST_ED25519_PEM.as_bytes()).expect("ed pem"),
+    )
+    .expect("sign id_token");
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "oidc-access-123",
+            "id_token": id_token
+        })))
+        .mount(&mock)
+        .await;
 
     let (oidc_principal, _oidc_token) = runtime
         .external_auth
@@ -933,6 +1050,134 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
         .await
         .expect("oidc callback");
     assert_eq!(oidc_principal.username, "carol");
+
+    // 3d. AUD-B1-002, AUD-B1-003, AUD-B1-004, AUD-B1-007, AUD-B1-008 regressions:
+    // list_users matches get_user effective permissions for system Admin.
+    let admin_detail = runtime.iam.get_user(admin.user_id).await.expect("get admin");
+    let listed_admin = runtime
+        .iam
+        .list_users()
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.id == admin.user_id)
+        .expect("admin in list_users");
+    assert_eq!(listed_admin.permissions, admin_detail.permissions);
+
+    // Grant external Plex access (create mode), issue session, then revoke -> session invalidated & audit log well-formed.
+    let granted = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-77".to_string(),
+                external_username: "plex_friend".to_string(),
+                external_email: Some("friend@example.com".to_string()),
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            Some("10.0.0.5".to_string()),
+            Some("TestUA/1.0".to_string()),
+        )
+        .await
+        .expect("grant plex access");
+    let granted_uid: marquee_domain::UserId = granted.user_id.parse().expect("valid v7 uid");
+    let (_p, friend_tok) = runtime
+        .auth
+        .issue_session_for_user(granted_uid, "plex", None, None, Some(7))
+        .await
+        .expect("issue session");
+    assert!(runtime.auth.authenticate_session(&friend_tok).await.is_ok());
+
+    // Duplicate email on external create maps to Conflict (not 500).
+    let dup_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-78".to_string(),
+                external_username: "plex_friend_dup".to_string(),
+                external_email: Some("friend@example.com".to_string()),
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            None,
+            None,
+        )
+        .await
+        .expect_err("duplicate email must fail with Conflict");
+    assert!(matches!(dup_err, marquee_core::CoreError::Conflict(_)));
+
+    // Revoke external access -> active session must be invalidated immediately.
+    runtime
+        .external_auth
+        .revoke_external_user_access(
+            "plex",
+            "plex-sub-77",
+            Some(admin.user_id),
+            Some("10.0.0.5".to_string()),
+            Some("TestUA/1.0".to_string()),
+        )
+        .await
+        .expect("revoke plex access");
+    assert!(
+        runtime.auth.authenticate_session(&friend_tok).await.is_err(),
+        "Revoking external access must invalidate active sessions"
+    );
+
+    // Verify audit log for external revoke has actor user_id, provider="plex", real IP, and target_user_id in details.
+    let revoke_audits = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.plex_access_revoked".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("revoke audit logs");
+    assert_eq!(revoke_audits.items.len(), 1);
+    let rev_entry = &revoke_audits.items[0];
+    assert_eq!(rev_entry.user_id.as_deref(), Some(admin.user_id.to_string().as_str()));
+    assert_eq!(rev_entry.provider.as_deref(), Some("plex"));
+    assert_eq!(rev_entry.ip_address.as_deref(), Some("10.0.0.5"));
+    assert_eq!(
+        rev_entry.details.as_ref().and_then(|d| d.get("target_user_id")).and_then(|v| v.as_str()),
+        Some(granted.user_id.as_str())
+    );
+
+    // Email > 254 chars rejected in IAM create_user.
+    let long_email_err = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "long_email_user".to_string(),
+                email: Some(format!("{}@example.com", "a".repeat(250))),
+                password: None,
+                role_ids: vec![],
+                disabled: false,
+            },
+            Some(admin.user_id),
+        )
+        .await
+        .expect_err("email > 254 chars must fail validation");
+    assert!(matches!(
+        long_email_err,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    // Role CRUD audit log recorded (AUD-B1-008).
+    let role_audits = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("iam.role_created".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("role_created audit logs");
+    assert!(!role_audits.items.is_empty());
 
     // 4. Audit logs recorded & admin recovery works
     let audit = runtime

@@ -35,10 +35,11 @@ use crate::jobs::{JobContext, JobHandler};
 use crate::media_fs::{
     ExtractedFileMetadata, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
     OUTBOX_TOPIC_NOTIFICATION_DISPATCH, RecycleBinCleanupSummary, TransferMode, TransferOutcome,
-    atomic_transfer_file, cleanup_expired_recycle_bin, ensure_within_root, extract_file_metadata,
-    hash_dedup_key, load_hygiene_policy, load_media_management_config, move_to_recycle_bin,
-    move_to_recycle_bin_as, normalize_rel_path, prune_empty_dirs_up_to, resolve_target_dir,
-    save_hygiene_policy, save_media_management_config,
+    atomic_transfer_file, check_minimum_free_space, cleanup_expired_recycle_bin,
+    ensure_within_root, extract_file_metadata, hash_dedup_key, load_hygiene_policy,
+    load_media_management_config, move_to_recycle_bin, move_to_recycle_bin_as, normalize_rel_path,
+    prune_empty_dirs_up_to, resolve_target_base_dir, save_hygiene_policy,
+    save_media_management_config,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::quality::QualityService;
@@ -381,7 +382,19 @@ impl ImportService {
         let cfg_clone = cfg.clone();
         let compiled_hygiene_clone = compiled_hygiene.clone();
         let prep_and_transfer = tokio::task::spawn_blocking(move || {
-            let target_dir = resolve_target_dir(&root_path_clone, &target_folder_rel)?;
+            let (target_dir, is_standalone_file) =
+                resolve_target_base_dir(&root_path_clone, &target_folder_rel)?;
+            let extra_space_bytes = if transfer_mode == TransferMode::Copy {
+                u64::try_from(size_bytes).unwrap_or(0)
+            } else {
+                0
+            };
+            check_minimum_free_space(
+                &target_dir,
+                cfg_clone.minimum_free_space_mb,
+                extra_space_bytes,
+            )?;
+
             let source_canon = std::fs::canonicalize(&source_path_clone).ok();
             let mut superseded_paths_abs: HashSet<PathBuf> = HashSet::new();
             let mut replaced_abs_paths: Vec<PathBuf> = Vec::new();
@@ -413,6 +426,17 @@ impl ImportService {
                 &superseded_paths_abs,
             )?;
 
+            let updated_standalone_folder_path = if is_standalone_file {
+                let root_canon = std::fs::canonicalize(&root_path_clone)
+                    .unwrap_or_else(|_| root_path_clone.clone());
+                dest_abs
+                    .strip_prefix(&root_canon)
+                    .ok()
+                    .and_then(|p| normalize_rel_path(p).ok())
+            } else {
+                None
+            };
+
             let disk_transfer = transfer_primary_and_sidecars(
                 &root_path_clone,
                 &source_path_clone,
@@ -427,6 +451,7 @@ impl ImportService {
             Ok::<_, CoreError>((
                 dest_abs,
                 final_rel_path,
+                updated_standalone_folder_path,
                 replaced_abs_paths,
                 other_superseded_ids,
                 other_replaced_rels,
@@ -440,6 +465,7 @@ impl ImportService {
         let (
             dest_abs,
             final_rel_path,
+            updated_standalone_folder_path,
             replaced_abs_paths,
             other_superseded_ids,
             replaced_rel_paths,
@@ -566,6 +592,17 @@ impl ImportService {
                             .filter(media_files::Column::Id.is_in(delete_ids))
                             .exec(tx)
                             .await?;
+                    }
+
+                    if let Some(ref new_folder_path) = updated_standalone_folder_path
+                        && let Some(target_row) =
+                            version_targets::Entity::find_by_id(target_id).one(tx).await?
+                        && target_row.folder_path != *new_folder_path
+                    {
+                        let mut active: version_targets::ActiveModel = target_row.into();
+                        active.folder_path = Set(new_folder_path.clone());
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
                     }
 
                     recompute_target_rollups(
@@ -1027,9 +1064,11 @@ impl ImportService {
         let preview_clone = preview.clone();
         let root_clone = root_path.clone();
         let cfg_clone = cfg.clone();
-        let (planned_moves, initial_skipped) = tokio::task::spawn_blocking(move || {
-            let target_dir = resolve_target_dir(&root_clone, &folder_rel)?;
-            let target_dir_canon = ensure_within_root(&root_clone, &target_dir)?;
+        let (planned_moves, initial_skipped, updated_standalone_folder_path) =
+            tokio::task::spawn_blocking(move || {
+                let (target_dir, is_standalone_file) =
+                    resolve_target_base_dir(&root_clone, &folder_rel)?;
+                let target_dir_canon = ensure_within_root(&root_clone, &target_dir)?;
 
             struct CandidateMove {
                 media_file_id: i64,
@@ -1118,14 +1157,29 @@ impl ImportService {
             }
 
             if active.is_empty() {
-                return Ok::<_, CoreError>((active, skipped));
+                return Ok::<_, CoreError>((active, skipped, None));
             }
 
             let perms = cfg_clone
                 .set_permissions
                 .then_some((cfg_clone.chmod_folder.as_str(), cfg_clone.chmod_file.as_str()));
             run_two_phase_moves(&active, perms)?;
-            Ok((active, skipped))
+
+            let updated_folder = if is_standalone_file
+                && let Some(first_mv) = active.first()
+            {
+                let root_canon =
+                    std::fs::canonicalize(&root_clone).unwrap_or_else(|_| root_clone.clone());
+                first_mv
+                    .dest_abs
+                    .strip_prefix(&root_canon)
+                    .ok()
+                    .and_then(|p| normalize_rel_path(p).ok())
+            } else {
+                None
+            };
+
+            Ok((active, skipped, updated_folder))
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("Organize rename panicked: {e}")))??;
@@ -1208,6 +1262,18 @@ impl ImportService {
                                 },
                             )
                             .await?;
+                        }
+                        if let Some(ref new_folder_path) = updated_standalone_folder_path
+                            && let Some(target_row) =
+                                version_targets::Entity::find_by_id(target_id_i64)
+                                    .one(tx)
+                                    .await?
+                            && target_row.folder_path != *new_folder_path
+                        {
+                            let mut active: version_targets::ActiveModel = target_row.into();
+                            active.folder_path = Set(new_folder_path.clone());
+                            active.updated_at = Set(now);
+                            active.update(tx).await?;
                         }
                         Ok::<(), CoreError>(())
                     })
@@ -1338,15 +1404,17 @@ impl ImportService {
         let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
         if !existing_files.is_empty() {
             let fids: Vec<i64> = existing_files.iter().map(|f| f.id).collect();
-            let joins = media_file_episodes::Entity::find()
-                .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
-                .all(conn)
-                .await?;
-            for j in joins {
-                file_ep_map
-                    .entry(j.media_file_id)
-                    .or_default()
-                    .push(j.episode_id);
+            for chunk in fids.chunks(250) {
+                let joins = media_file_episodes::Entity::find()
+                    .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+                    .all(conn)
+                    .await?;
+                for j in joins {
+                    file_ep_map
+                        .entry(j.media_file_id)
+                        .or_default()
+                        .push(j.episode_id);
+                }
             }
         }
         let sibling_target_count = version_targets::Entity::find()
@@ -1919,7 +1987,7 @@ impl JobHandler for OrganizeApplyJobHandler {
         let target_id = ctx
             .payload
             .get("target_id")
-            .and_then(Value::as_i64)
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
             .ok_or_else(|| anyhow::anyhow!("organize_apply payload missing target_id"))?;
         let report = ctx
             .runtime

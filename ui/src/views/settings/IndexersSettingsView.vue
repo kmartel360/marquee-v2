@@ -557,6 +557,15 @@ onMounted(() => void loadAll());
                 · {{ idx.consecutive_failures }} consecutive failure(s)
               </span>
             </div>
+            <div v-if="idx.tag_ids?.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <span
+                v-for="tid in idx.tag_ids"
+                :key="String(tid)"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-muted rounded-chip"
+              >
+                #{{ tagNameMap[String(tid)] ?? tid }}
+              </span>
+            </div>
             <div v-if="idx.last_error" class="font-mono text-[11px] text-err break-words">{{ idx.last_error }}</div>
           </div>
 
@@ -938,6 +947,7 @@ onMounted(() => void loadAll());
       :open="idxModalOpen"
       :editing="idxEditing"
       :download-clients="downloadClients"
+      :tags="tags"
       @close="idxModalOpen = false"
       @saved="loadAll()"
     />

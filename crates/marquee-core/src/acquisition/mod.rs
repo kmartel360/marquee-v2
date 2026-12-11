@@ -13,20 +13,21 @@ pub use grab::{
 };
 pub use search::{EvaluatedReleaseView, RssSyncSummary, SweepSummary, TargetSearchResult};
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
-    activity_history, download_blocklist, download_clients, indexers, media_items,
-    remote_path_mappings, version_targets,
+    activity_history, download_blocklist, download_client_tags, download_clients, indexer_tags,
+    indexers, media_items, remote_path_mappings, tags, version_targets,
 };
 use marquee_db::{DbPools, PageRequest, Paginated};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientType,
     DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, LibraryId,
-    MediaItemId, MediaType, RemotePathMappingId, TrackedDownloadId, VersionTargetId,
+    MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
     ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
@@ -85,6 +86,7 @@ pub struct SaveDownloadClientInput {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub tag_ids: Vec<TagId>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +108,7 @@ pub struct DownloadClientView {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub tag_ids: Vec<TagId>,
     pub source: String,
     pub last_error: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
@@ -155,6 +158,7 @@ pub struct SaveIndexerInput {
     pub season_pack_seed_time_mins: Option<i32>,
     pub freeleech_mode: FreeleechMode,
     pub skip_stalled_strikes: bool,
+    pub tag_ids: Vec<TagId>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +194,7 @@ pub struct IndexerView {
     pub season_pack_seed_time_mins: Option<i32>,
     pub freeleech_mode: FreeleechMode,
     pub skip_stalled_strikes: bool,
+    pub tag_ids: Vec<TagId>,
     pub last_rss_guid: Option<String>,
     pub last_rss_pub_date: Option<DateTime<Utc>>,
     pub source: String,
@@ -411,16 +416,33 @@ impl AcquisitionService {
     }
 
     pub async fn list_download_clients(&self) -> Result<Vec<DownloadClientView>, CoreError> {
+        let conn = self.db.read().conn();
         let rows = download_clients::Entity::find()
             .order_by_asc(download_clients::Column::Priority)
             .order_by_asc(download_clients::Column::Name)
-            .all(self.db.read().conn())
+            .all(conn)
             .await?;
+        let mut tags_map: HashMap<i64, Vec<TagId>> = HashMap::new();
+        if !rows.is_empty() {
+            let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+            for jt in download_client_tags::Entity::find()
+                .filter(download_client_tags::Column::DownloadClientId.is_in(ids))
+                .order_by_asc(download_client_tags::Column::TagId)
+                .all(conn)
+                .await?
+            {
+                tags_map
+                    .entry(jt.download_client_id)
+                    .or_default()
+                    .push(TagId::new(jt.tag_id));
+            }
+        }
         let prowlarr = self.load_prowlarr_stored().await;
         Ok(rows
             .into_iter()
             .map(|r| {
-                let mut v = model_to_client_view(r);
+                let tag_ids = tags_map.remove(&r.id).unwrap_or_default();
+                let mut v = model_to_client_view(r, tag_ids);
                 if prowlarr.synced_download_client_ids.contains(&v.id.as_i64()) {
                     v.source = "prowlarr".to_string();
                 }
@@ -433,14 +455,23 @@ impl AcquisitionService {
         &self,
         id: DownloadClientId,
     ) -> Result<DownloadClientView, CoreError> {
+        let conn = self.db.read().conn();
         let row = download_clients::Entity::find_by_id(id.as_i64())
-            .one(self.db.read().conn())
+            .one(conn)
             .await?
             .ok_or_else(|| {
                 CoreError::NotFound(format!("Download client {} not found", id.as_i64()))
             })?;
+        let tag_ids = download_client_tags::Entity::find()
+            .filter(download_client_tags::Column::DownloadClientId.eq(row.id))
+            .order_by_asc(download_client_tags::Column::TagId)
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|jt| TagId::new(jt.tag_id))
+            .collect();
         let prowlarr = self.load_prowlarr_stored().await;
-        let mut v = model_to_client_view(row);
+        let mut v = model_to_client_view(row, tag_ids);
         if prowlarr.synced_download_client_ids.contains(&v.id.as_i64()) {
             v.source = "prowlarr".to_string();
         }
@@ -461,6 +492,7 @@ impl AcquisitionService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let seed_relocate = validate_optional_path(input.seed_relocate_path.as_deref())?;
+        let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
 
@@ -475,8 +507,11 @@ impl AcquisitionService {
                 let cat_tv = normalize_category(input.category_tv.as_deref(), "tv");
                 let cat_anime = normalize_category(input.category_anime.as_deref(), "anime");
                 let seed_relocate = seed_relocate.clone();
+                let dedup_tags = dedup_tags.clone();
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
+                    ensure_tags_exist(tx, &dedup_tags).await?;
+
                     let mut inserted = download_clients::ActiveModel {
                         name: Set(name),
                         client_type: Set(input.client_type.as_str().to_string()),
@@ -516,12 +551,20 @@ impl AcquisitionService {
                         active.secret_enc = Set(Some(enc));
                         inserted = active.update(tx).await?;
                     }
+                    for tid in &dedup_tags {
+                        download_client_tags::ActiveModel {
+                            download_client_id: Set(inserted.id),
+                            tag_id: Set(tid.as_i64()),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
                     Ok::<_, CoreError>(inserted)
                 })
             })
             .await?;
 
-        Ok(model_to_client_view(saved))
+        Ok(model_to_client_view(saved, dedup_tags))
     }
 
     pub async fn update_download_client(
@@ -541,6 +584,7 @@ impl AcquisitionService {
             )),
         };
         let seed_relocate = validate_optional_path(input.seed_relocate_path.as_deref())?;
+        let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -554,6 +598,7 @@ impl AcquisitionService {
                 let cat_tv = normalize_category(input.category_tv.as_deref(), "tv");
                 let cat_anime = normalize_category(input.category_anime.as_deref(), "anime");
                 let seed_relocate = seed_relocate.clone();
+                let dedup_tags = dedup_tags.clone();
                 Box::pin(async move {
                     let Some(row) = download_clients::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -574,6 +619,8 @@ impl AcquisitionService {
                             Some("secret"),
                         ));
                     }
+                    ensure_tags_exist(tx, &dedup_tags).await?;
+
                     let mut active: download_clients::ActiveModel = row.into();
                     active.name = Set(name);
                     active.client_type = Set(input.client_type.as_str().to_string());
@@ -594,18 +641,32 @@ impl AcquisitionService {
                     active.ignore_tls_errors = Set(input.ignore_tls_errors);
                     active.seed_relocate_path = Set(seed_relocate);
                     active.updated_at = Set(now);
-                    active.update(tx).await.map_err(|e| {
+                    let updated = active.update(tx).await.map_err(|e| {
                         if is_unique_violation(&e) {
                             CoreError::Conflict("A download client with that name already exists".into())
                         } else {
                             CoreError::from(e)
                         }
-                    })
+                    })?;
+
+                    download_client_tags::Entity::delete_many()
+                        .filter(download_client_tags::Column::DownloadClientId.eq(updated.id))
+                        .exec(tx)
+                        .await?;
+                    for tid in &dedup_tags {
+                        download_client_tags::ActiveModel {
+                            download_client_id: Set(updated.id),
+                            tag_id: Set(tid.as_i64()),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                    Ok::<_, CoreError>(updated)
                 })
             })
             .await?;
 
-        Ok(model_to_client_view(saved))
+        Ok(model_to_client_view(saved, dedup_tags))
     }
 
     pub async fn delete_download_client(&self, id: DownloadClientId) -> Result<(), CoreError> {
@@ -875,17 +936,34 @@ impl AcquisitionService {
     }
 
     pub async fn list_indexers(&self) -> Result<Vec<IndexerView>, CoreError> {
+        let conn = self.db.read().conn();
         let rows = indexers::Entity::find()
             .order_by_asc(indexers::Column::Priority)
             .order_by_asc(indexers::Column::Name)
-            .all(self.db.read().conn())
+            .all(conn)
             .await?;
+        let mut tags_map: HashMap<i64, Vec<TagId>> = HashMap::new();
+        if !rows.is_empty() {
+            let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+            for jt in indexer_tags::Entity::find()
+                .filter(indexer_tags::Column::IndexerId.is_in(ids))
+                .order_by_asc(indexer_tags::Column::TagId)
+                .all(conn)
+                .await?
+            {
+                tags_map
+                    .entry(jt.indexer_id)
+                    .or_default()
+                    .push(TagId::new(jt.tag_id));
+            }
+        }
         let prowlarr = self.load_prowlarr_stored().await;
         let prowlarr_prefix = normalized_prowlarr_prefix(&prowlarr.base_url);
         Ok(rows
             .into_iter()
             .map(|r| {
-                let mut v = model_to_indexer_view(r);
+                let tag_ids = tags_map.remove(&r.id).unwrap_or_default();
+                let mut v = model_to_indexer_view(r, tag_ids);
                 if is_prowlarr_indexer(&v, &prowlarr.synced_indexer_ids, &prowlarr_prefix) {
                     v.source = "prowlarr".to_string();
                 }
@@ -895,13 +973,22 @@ impl AcquisitionService {
     }
 
     pub async fn get_indexer(&self, id: IndexerId) -> Result<IndexerView, CoreError> {
+        let conn = self.db.read().conn();
         let row = indexers::Entity::find_by_id(id.as_i64())
-            .one(self.db.read().conn())
+            .one(conn)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Indexer {} not found", id.as_i64())))?;
+        let tag_ids = indexer_tags::Entity::find()
+            .filter(indexer_tags::Column::IndexerId.eq(row.id))
+            .order_by_asc(indexer_tags::Column::TagId)
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|jt| TagId::new(jt.tag_id))
+            .collect();
         let prowlarr = self.load_prowlarr_stored().await;
         let prowlarr_prefix = normalized_prowlarr_prefix(&prowlarr.base_url);
-        let mut v = model_to_indexer_view(row);
+        let mut v = model_to_indexer_view(row, tag_ids);
         if is_prowlarr_indexer(&v, &prowlarr.synced_indexer_ids, &prowlarr_prefix) {
             v.source = "prowlarr".to_string();
         }
@@ -920,6 +1007,7 @@ impl AcquisitionService {
         let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
         let api_path = validate_api_path(input.api_path.as_deref())?;
         let additional_params = validate_additional_params(input.additional_params.as_deref())?;
+        let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
 
@@ -932,6 +1020,7 @@ impl AcquisitionService {
                 let cats_json = cats_json.clone();
                 let api_path = api_path.clone();
                 let additional_params = additional_params.clone();
+                let dedup_tags = dedup_tags.clone();
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
                     if let Some(dc_id) = input.download_client_id
@@ -945,6 +1034,7 @@ impl AcquisitionService {
                             Some("download_client_id"),
                         ));
                     }
+                    ensure_tags_exist(tx, &dedup_tags).await?;
 
                     let mut inserted = indexers::ActiveModel {
                         name: Set(name),
@@ -1001,12 +1091,20 @@ impl AcquisitionService {
                         active.api_key_enc = Set(Some(enc));
                         inserted = active.update(tx).await?;
                     }
+                    for tid in &dedup_tags {
+                        indexer_tags::ActiveModel {
+                            indexer_id: Set(inserted.id),
+                            tag_id: Set(tid.as_i64()),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
                     Ok::<_, CoreError>(inserted)
                 })
             })
             .await?;
 
-        Ok(model_to_indexer_view(saved))
+        Ok(model_to_indexer_view(saved, dedup_tags))
     }
 
     pub async fn update_indexer(
@@ -1027,6 +1125,7 @@ impl AcquisitionService {
         let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
         let api_path = validate_api_path(input.api_path.as_deref())?;
         let additional_params = validate_additional_params(input.additional_params.as_deref())?;
+        let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -1038,6 +1137,7 @@ impl AcquisitionService {
                 let cats_json = cats_json.clone();
                 let api_path = api_path.clone();
                 let additional_params = additional_params.clone();
+                let dedup_tags = dedup_tags.clone();
                 Box::pin(async move {
                     let Some(row) = indexers::Entity::find_by_id(id.as_i64()).one(tx).await? else {
                         return Err(CoreError::NotFound(format!(
@@ -1065,6 +1165,7 @@ impl AcquisitionService {
                             Some("download_client_id"),
                         ));
                     }
+                    ensure_tags_exist(tx, &dedup_tags).await?;
 
                     let mut active: indexers::ActiveModel = row.into();
                     active.name = Set(name);
@@ -1096,18 +1197,32 @@ impl AcquisitionService {
                     active.freeleech_mode = Set(input.freeleech_mode.as_str().to_string());
                     active.skip_stalled_strikes = Set(input.skip_stalled_strikes);
                     active.updated_at = Set(now);
-                    active.update(tx).await.map_err(|e| {
+                    let updated = active.update(tx).await.map_err(|e| {
                         if is_unique_violation(&e) {
                             CoreError::Conflict("An indexer with that name already exists".into())
                         } else {
                             CoreError::from(e)
                         }
-                    })
+                    })?;
+
+                    indexer_tags::Entity::delete_many()
+                        .filter(indexer_tags::Column::IndexerId.eq(updated.id))
+                        .exec(tx)
+                        .await?;
+                    for tid in &dedup_tags {
+                        indexer_tags::ActiveModel {
+                            indexer_id: Set(updated.id),
+                            tag_id: Set(tid.as_i64()),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                    Ok::<_, CoreError>(updated)
                 })
             })
             .await?;
 
-        Ok(model_to_indexer_view(saved))
+        Ok(model_to_indexer_view(saved, dedup_tags))
     }
 
     pub async fn delete_indexer(&self, id: IndexerId) -> Result<(), CoreError> {
@@ -1440,6 +1555,7 @@ impl AcquisitionService {
                         .map(|m| m.freeleech_mode)
                         .unwrap_or(FreeleechMode::None),
                     skip_stalled_strikes: matched.is_some_and(|m| m.skip_stalled_strikes),
+                    tag_ids: matched.map(|m| m.tag_ids.clone()).unwrap_or_default(),
                 };
                 if let Some(m) = matched {
                     match self.update_indexer(m.id, input).await {
@@ -1496,6 +1612,7 @@ impl AcquisitionService {
                     add_paused: remote.add_paused,
                     ignore_tls_errors: false,
                     seed_relocate_path: None,
+                    tag_ids: matched.map(|m| m.tag_ids.clone()).unwrap_or_default(),
                 };
                 if let Some(m) = matched {
                     match self.update_download_client(m.id, input).await {
@@ -2068,7 +2185,33 @@ pub(crate) fn clean_opt(raw: Option<String>, max_len: usize) -> Option<String> {
         .map(|s| s.chars().take(max_len).collect())
 }
 
-fn model_to_client_view(r: download_clients::Model) -> DownloadClientView {
+fn dedup_tag_ids(raw: &[TagId]) -> Vec<TagId> {
+    let uniq: BTreeSet<i64> = raw.iter().map(|t| t.as_i64()).collect();
+    uniq.into_iter().map(TagId::new).collect()
+}
+
+async fn ensure_tags_exist(
+    tx: &sea_orm::DatabaseTransaction,
+    tag_ids: &[TagId],
+) -> Result<(), CoreError> {
+    if tag_ids.is_empty() {
+        return Ok(());
+    }
+    let raw_ids: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
+    let count = tags::Entity::find()
+        .filter(tags::Column::Id.is_in(raw_ids))
+        .count(tx)
+        .await?;
+    if count as usize != tag_ids.len() {
+        return Err(CoreError::validation(
+            "One or more tag_ids do not exist",
+            Some("tag_ids"),
+        ));
+    }
+    Ok(())
+}
+
+fn model_to_client_view(r: download_clients::Model, tag_ids: Vec<TagId>) -> DownloadClientView {
     let client_type = r
         .client_type
         .parse::<DownloadClientType>()
@@ -2095,6 +2238,7 @@ fn model_to_client_view(r: download_clients::Model) -> DownloadClientView {
         add_paused: r.add_paused,
         ignore_tls_errors: r.ignore_tls_errors,
         seed_relocate_path: r.seed_relocate_path,
+        tag_ids,
         source: "manual".to_string(),
         last_error: r.last_error,
         last_checked_at: r.last_checked_at.map(|dt| dt.with_timezone(&Utc)),
@@ -2114,7 +2258,7 @@ fn model_to_mapping_view(r: remote_path_mappings::Model) -> RemotePathMappingVie
     }
 }
 
-fn model_to_indexer_view(r: indexers::Model) -> IndexerView {
+fn model_to_indexer_view(r: indexers::Model, tag_ids: Vec<TagId>) -> IndexerView {
     let protocol = r
         .protocol
         .parse::<IndexerProtocol>()
@@ -2159,6 +2303,7 @@ fn model_to_indexer_view(r: indexers::Model) -> IndexerView {
         season_pack_seed_time_mins: r.season_pack_seed_time_mins,
         freeleech_mode,
         skip_stalled_strikes: r.skip_stalled_strikes,
+        tag_ids,
         last_rss_guid: r.last_rss_guid,
         last_rss_pub_date: r.last_rss_pub_date.map(|dt| dt.with_timezone(&Utc)),
         source: "manual".to_string(),

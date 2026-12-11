@@ -201,8 +201,18 @@ async fn error_request_id_middleware(
     if !is_json {
         return res;
     }
+    if res
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|len| len > 64 * 1024)
+    {
+        return res;
+    }
     let (mut parts, body) = res.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        parts.headers.remove(header::CONTENT_LENGTH);
         return Response::from_parts(parts, axum::body::Body::empty());
     };
     if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -299,7 +309,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
             csrf_guard_middleware,
         ));
 
-    // Mount SSE outside the 30-second HTTP request timeout layer.
+    // Mount SSE outside the 120-second HTTP request timeout layer.
     let api_v1 = v1_sse_router
         .merge(api_v1_timed)
         .layer(middleware::from_fn(error_request_id_middleware));
@@ -353,7 +363,11 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
     let base_scoped = if proxy_arc.base_path.is_empty() {
         core_app
     } else {
-        Router::new().nest(&proxy_arc.base_path, core_app)
+        // Keep `/healthz` reachable at the root for container HEALTHCHECK probes
+        // in addition to `{base_path}/healthz`.
+        Router::new()
+            .route("/healthz", get(healthz))
+            .nest(&proxy_arc.base_path, core_app)
     };
 
     let outer_layers = ServiceBuilder::new()

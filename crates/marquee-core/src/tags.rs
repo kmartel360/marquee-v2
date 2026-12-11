@@ -11,8 +11,8 @@ use serde::Serialize;
 use marquee_db::{
     DbPools,
     entities::{
-        delay_profile_tags, library_default_tags, release_profile_tags, release_profiles, tags,
-        version_target_tags,
+        delay_profile_tags, download_client_tags, indexer_tags, library_default_tags,
+        release_profile_tags, release_profiles, tags, version_target_tags,
     },
 };
 use marquee_domain::TagId;
@@ -26,6 +26,8 @@ pub struct TagSummary {
     pub name: String,
     pub libraries: u64,
     pub version_targets: u64,
+    pub indexers: u64,
+    pub download_clients: u64,
     pub delay_profiles: u64,
     pub release_profiles: u64,
     pub total_usages: u64,
@@ -102,6 +104,29 @@ impl TagService {
                 .all(conn)
                 .await?,
         );
+        let idx_counts = group_counts(
+            indexer_tags::Entity::find()
+                .select_only()
+                .column(indexer_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(indexer_tags::Column::IndexerId)), "cnt")
+                .group_by(indexer_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let dc_counts = group_counts(
+            download_client_tags::Entity::find()
+                .select_only()
+                .column(download_client_tags::Column::TagId)
+                .expr_as(
+                    Func::count(Expr::col(download_client_tags::Column::DownloadClientId)),
+                    "cnt",
+                )
+                .group_by(download_client_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
         let dp_counts = group_counts(
             delay_profile_tags::Entity::find()
                 .select_only()
@@ -128,14 +153,23 @@ impl TagService {
             .map(|r| {
                 let libraries = lib_counts.get(&r.id).copied().unwrap_or(0);
                 let version_targets = vt_counts.get(&r.id).copied().unwrap_or(0);
+                let indexers = idx_counts.get(&r.id).copied().unwrap_or(0);
+                let download_clients = dc_counts.get(&r.id).copied().unwrap_or(0);
                 let delay_profiles = dp_counts.get(&r.id).copied().unwrap_or(0);
                 let release_profiles = rp_counts.get(&r.id).copied().unwrap_or(0);
-                let total_usages = libraries + version_targets + delay_profiles + release_profiles;
+                let total_usages = libraries
+                    + version_targets
+                    + indexers
+                    + download_clients
+                    + delay_profiles
+                    + release_profiles;
                 TagSummary {
                     id: TagId::new(r.id),
                     name: r.name,
                     libraries,
                     version_targets,
+                    indexers,
+                    download_clients,
                     delay_profiles,
                     release_profiles,
                     total_usages,
@@ -177,6 +211,8 @@ impl TagService {
             name: inserted.name,
             libraries: 0,
             version_targets: 0,
+            indexers: 0,
+            download_clients: 0,
             delay_profiles: 0,
             release_profiles: 0,
             total_usages: 0,
@@ -285,6 +321,14 @@ async fn single_tag_usage(
         .filter(version_target_tags::Column::TagId.eq(raw_id))
         .count(conn)
         .await?;
+    let indexers = indexer_tags::Entity::find()
+        .filter(indexer_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let download_clients = download_client_tags::Entity::find()
+        .filter(download_client_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
     let delay_profiles = delay_profile_tags::Entity::find()
         .filter(delay_profile_tags::Column::TagId.eq(raw_id))
         .count(conn)
@@ -293,12 +337,15 @@ async fn single_tag_usage(
         .filter(release_profile_tags::Column::TagId.eq(raw_id))
         .count(conn)
         .await?;
-    let total_usages = libraries + version_targets + delay_profiles + release_profiles;
+    let total_usages =
+        libraries + version_targets + indexers + download_clients + delay_profiles + release_profiles;
     Ok(TagSummary {
         id,
         name: tag_row.name,
         libraries,
         version_targets,
+        indexers,
+        download_clients,
         delay_profiles,
         release_profiles,
         total_usages,

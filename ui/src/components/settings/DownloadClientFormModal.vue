@@ -17,6 +17,7 @@ import {
   type DownloadClientResponse,
   type DownloadClientType,
 } from '@/api/acquisition';
+import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 
 interface ClientPresetInfo {
@@ -126,8 +127,9 @@ const props = withDefaults(
     open: boolean;
     editing?: DownloadClientResponse | null;
     initialType?: DownloadClientType | null;
+    tags?: TagResponse[];
   }>(),
-  { editing: null, initialType: null },
+  { editing: null, initialType: null, tags: () => [] },
 );
 
 const emit = defineEmits<{
@@ -161,7 +163,14 @@ const form = reactive({
   add_paused: false,
   ignore_tls_errors: false,
   seed_relocate_path: '',
+  tag_ids: [] as string[],
 });
+
+function toggleTag(tagId: string): void {
+  const idx = form.tag_ids.indexOf(tagId);
+  if (idx >= 0) form.tag_ids.splice(idx, 1);
+  else form.tag_ids.push(tagId);
+}
 
 const activePreset = computed(() => PRESETS[form.client_type]);
 const isBlackhole = computed(() => Boolean(activePreset.value.isBlackhole));
@@ -220,6 +229,7 @@ watch(
       form.add_paused = c.add_paused;
       form.ignore_tls_errors = c.ignore_tls_errors;
       form.seed_relocate_path = c.seed_relocate_path ?? '';
+      form.tag_ids = (c.tag_ids ?? []).map((id) => String(id));
       qbitAuthMode.value = c.client_type === 'qbittorrent' && !c.username ? 'api_key' : 'login';
       categoriesOpen.value = false;
       advancedOpen.value = Boolean(c.seed_relocate_path || c.add_paused || c.ignore_tls_errors);
@@ -241,6 +251,7 @@ watch(
       form.add_paused = false;
       form.ignore_tls_errors = false;
       form.seed_relocate_path = '';
+      form.tag_ids = [];
       qbitAuthMode.value = 'login';
       categoriesOpen.value = false;
       advancedOpen.value = false;
@@ -301,6 +312,7 @@ async function submit(): Promise<void> {
     add_paused: form.add_paused,
     ignore_tls_errors: form.ignore_tls_errors,
     seed_relocate_path: form.seed_relocate_path.trim() || null,
+    tag_ids: form.tag_ids,
   };
   try {
     const saved = props.editing
@@ -440,6 +452,30 @@ async function submit(): Promise<void> {
           </span>
           <input v-model="form.secret" type="password" class="field font-mono text-base sm:text-sm" autocomplete="off" />
         </label>
+      </div>
+
+      <!-- Tag Routing -->
+      <div class="space-y-1.5 border-t border-border pt-3">
+        <span class="micro-label">Apply to Tags (optional)</span>
+        <div v-if="tags.length > 0" class="flex flex-wrap gap-1.5">
+          <button
+            v-for="tag in tags"
+            :key="String(tag.id)"
+            type="button"
+            class="px-2 py-1 text-xs font-mono border rounded-chip transition-colors cursor-pointer"
+            :class="
+              form.tag_ids.includes(String(tag.id))
+                ? 'border-accent bg-accent text-accent-fg'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="toggleTag(String(tag.id))"
+          >
+            #{{ tag.name }}
+          </button>
+        </div>
+        <p class="text-[11px] text-muted">
+          {{ tags.length > 0 ? 'Leave empty for a general-purpose client, or select tags to route matching titles here.' : 'No tags configured yet. Create tags in Settings → Libraries to route downloads by tag.' }}
+        </p>
       </div>
 
       <!-- Collapsible Categories -->

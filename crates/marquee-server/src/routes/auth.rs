@@ -28,6 +28,7 @@ use crate::middleware::{
 use crate::proxy::RequestContext;
 
 const OIDC_STATE_COOKIE_NAME: &str = "marquee_oidc_state";
+const PLEX_PIN_COOKIE_NAME: &str = "marquee_plex_pin";
 const MAX_EMAIL_LEN: usize = 254;
 const MAX_PREFERENCES_JSON_BYTES: usize = 64 * 1024;
 
@@ -119,6 +120,27 @@ fn build_oidc_state_cookie(state_val: String, cookie_path: &str, is_https: bool)
 
 fn clear_oidc_state_cookie(cookie_path: &str, is_https: bool) -> Cookie<'static> {
     let mut c = Cookie::build((OIDC_STATE_COOKIE_NAME, ""))
+        .path(cookie_path.to_string())
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .build();
+    c.make_removal();
+    c
+}
+
+fn build_plex_pin_cookie(pin_id: i64, cookie_path: &str, is_https: bool) -> Cookie<'static> {
+    Cookie::build((PLEX_PIN_COOKIE_NAME, pin_id.to_string()))
+        .path(cookie_path.to_string())
+        .max_age(time::Duration::minutes(10))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .into()
+}
+
+fn clear_plex_pin_cookie(cookie_path: &str, is_https: bool) -> Cookie<'static> {
+    let mut c = Cookie::build((PLEX_PIN_COOKIE_NAME, ""))
         .path(cookie_path.to_string())
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -558,9 +580,16 @@ async fn oidc_callback(
 )]
 async fn plex_start(
     State(state): State<Arc<ServerState>>,
-) -> Result<Json<PlexLoginPinDto>, ApiError> {
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
+) -> Result<(CookieJar, Json<PlexLoginPinDto>), ApiError> {
     let pin = state.runtime.external_auth.plex_start().await?;
-    Ok(Json(pin.into()))
+    let jar = jar.add(build_plex_pin_cookie(
+        pin.pin_id,
+        state.proxy.cookie_path(),
+        ctx.is_https,
+    ));
+    Ok((jar, Json(pin.into())))
 }
 
 #[utoipa::path(
@@ -568,7 +597,10 @@ async fn plex_start(
     path = "/auth/plex/poll",
     tag = "Auth",
     request_body = PlexPollBody,
-    responses((status = 200, description = "Plex PIN authorization status", body = PlexLoginPollDto))
+    responses(
+        (status = 200, description = "Plex PIN authorization status", body = PlexLoginPollDto),
+        (status = 401, description = "Missing or mismatched Plex PIN cookie", body = ErrorEnvelope)
+    )
 )]
 async fn plex_poll(
     State(state): State<Arc<ServerState>>,
@@ -576,6 +608,15 @@ async fn plex_poll(
     jar: CookieJar,
     Json(body): Json<PlexPollBody>,
 ) -> Result<(CookieJar, Json<PlexLoginPollDto>), ApiError> {
+    let expected_pin = body.pin_id.to_string();
+    let cookie_pin = jar
+        .get(PLEX_PIN_COOKIE_NAME)
+        .map(|c| c.value().to_string());
+    if cookie_pin.as_deref() != Some(expected_pin.as_str()) {
+        return Err(ApiError::Unauthorized(
+            "Missing or mismatched Plex PIN cookie".to_string(),
+        ));
+    }
     let (res, token_opt) = state
         .runtime
         .external_auth
@@ -589,7 +630,11 @@ async fn plex_poll(
             .await
             .map(|a| a.settings.session_lifetime_days)
             .unwrap_or(30);
-        jar.add(build_session_cookie(
+        jar.add(clear_plex_pin_cookie(
+            state.proxy.cookie_path(),
+            ctx.is_https,
+        ))
+        .add(build_session_cookie(
             raw_token,
             state.proxy.cookie_path(),
             ctx.is_https,
@@ -710,8 +755,10 @@ async fn forward_auth_login(
 
 #[derive(Deserialize, ToSchema)]
 pub struct ChangePasswordBody {
-    pub current_password: Option<String>,
-    pub new_password: String,
+    #[schema(value_type = Option<String>)]
+    pub current_password: Option<SecretString>,
+    #[schema(value_type = String)]
+    pub new_password: SecretString,
 }
 
 impl std::fmt::Debug for ChangePasswordBody {
@@ -736,7 +783,8 @@ impl std::fmt::Debug for ChangePasswordBody {
         (status = 204, description = "Password updated and other sessions revoked"),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
         (status = 401, description = "Current password incorrect", body = ErrorEnvelope),
-        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
 )]
 async fn change_password(
@@ -758,8 +806,8 @@ async fn change_password(
         .auth
         .change_password(
             principal.user_id,
-            body.current_password.as_deref(),
-            &body.new_password,
+            body.current_password.as_ref().map(|s| s.expose_secret()),
+            body.new_password.expose_secret(),
             keep_token.as_deref(),
             client_ip.as_deref(),
             ctx.user_agent.as_deref(),
@@ -772,6 +820,7 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
     let limited = OpenApiRouter::new()
         .routes(routes!(setup))
         .routes(routes!(login))
+        .routes(routes!(change_password))
         .routes(routes!(jellyfin_login))
         .routes(routes!(plex_start))
         .routes(routes!(plex_poll))
@@ -788,7 +837,6 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
         .routes(routes!(auth_providers))
         .routes(routes!(logout))
         .routes(routes!(me))
-        .routes(routes!(change_password))
         .routes(routes!(get_my_preferences, update_my_preferences))
         .merge(limited)
 }

@@ -235,7 +235,7 @@ pub async fn fetch_queue(
     // 2. History (completed & failed)
     let hist_val = rpc_call(http, conn, "history", json!([false])).await?;
     if let Some(hist) = hist_val.as_array() {
-        for h in hist.iter().take(30) {
+        for h in hist.iter().take(150) {
             let nzb_id_num = h.get("NZBID").and_then(Value::as_i64).unwrap_or(0);
             if nzb_id_num > 0 && seen_ids.contains(&nzb_id_num) {
                 continue;

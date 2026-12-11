@@ -3316,6 +3316,7 @@ export interface components {
             remove_failed: boolean;
             seed_relocate_path?: string | null;
             source: string;
+            tag_ids: components["schemas"]["TagId"][];
             /** Format: date-time */
             updated_at: string;
             username?: string | null;
@@ -3701,6 +3702,7 @@ export interface components {
             seed_time_limit_mins?: number | null;
             skip_stalled_strikes: boolean;
             source: string;
+            tag_ids: components["schemas"]["TagId"][];
             /** Format: int64 */
             total_failures: number;
             /** Format: int64 */
@@ -4840,6 +4842,7 @@ export interface components {
             remove_failed?: boolean;
             secret?: string | null;
             seed_relocate_path?: string | null;
+            tag_ids?: components["schemas"]["TagId"][];
             username?: string | null;
         };
         SaveIndexerBody: {
@@ -4872,6 +4875,7 @@ export interface components {
             /** Format: int32 */
             seed_time_limit_mins?: number | null;
             skip_stalled_strikes?: boolean;
+            tag_ids?: components["schemas"]["TagId"][];
             use_proxy?: boolean;
         };
         SaveMediaServerBody: {
@@ -5140,7 +5144,11 @@ export interface components {
         TagResponse: {
             /** Format: date-time */
             created_at: string;
+            /** Format: int64 */
+            download_clients: number;
             id: components["schemas"]["TagId"];
+            /** Format: int64 */
+            indexers: number;
             /** Format: int64 */
             libraries: number;
             name: string;
@@ -5659,6 +5667,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     forward_auth_login: {
@@ -6013,6 +6030,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlexLoginPollDto"];
+                };
+            };
+            /** @description Missing or mismatched Plex PIN cookie */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

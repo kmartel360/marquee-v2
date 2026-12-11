@@ -261,9 +261,11 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    if add.torrent_bytes.is_none() {
-        crate::downloads::validate_download_url(&add.download_url, true)?;
-    }
+    let valid_url = if add.torrent_bytes.is_none() {
+        Some(crate::downloads::validate_download_url(&add.download_url, true)?)
+    } else {
+        None
+    };
     let options = json!({ "add_paused": add.paused });
 
     let (method, params) = if let Some(bytes) = &add.torrent_bytes {
@@ -288,10 +290,13 @@ pub async fn add_download(
             "core.add_torrent_file",
             json!([filename, BASE64_STANDARD.encode(bytes), options]),
         )
-    } else if starts_with_ascii_ci(add.download_url.trim(), b"magnet:") {
-        ("core.add_torrent_magnet", json!([add.download_url, options]))
     } else {
-        ("core.add_torrent_url", json!([add.download_url, options]))
+        let trimmed_url = valid_url.unwrap_or(add.download_url.trim());
+        if starts_with_ascii_ci(trimmed_url, b"magnet:") {
+            ("core.add_torrent_magnet", json!([trimmed_url, options]))
+        } else {
+            ("core.add_torrent_url", json!([trimmed_url, options]))
+        }
     };
 
     let hash_val = rpc_call(http, factory, conn, method, params).await?;

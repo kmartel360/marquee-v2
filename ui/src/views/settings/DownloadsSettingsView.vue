@@ -20,6 +20,7 @@ import {
   putAutomationSettings,
   type AutomationSettingsDto,
 } from '@/api/settings';
+import { listTags, type TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 
 const activeTab = ref<'clients' | 'mappings' | 'handling'>('clients');
@@ -29,6 +30,12 @@ const feedback = ref('');
 
 const clients = ref<DownloadClientResponse[]>([]);
 const mappings = ref<RemotePathMappingResponse[]>([]);
+const tags = ref<TagResponse[]>([]);
+const tagNameMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const t of tags.value) map[String(t.id)] = t.name;
+  return map;
+});
 const testingId = ref<string | null>(null);
 
 const clientModalOpen = ref(false);
@@ -65,13 +72,15 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [c, m, auto] = await Promise.all([
+    const [c, m, auto, tagList] = await Promise.all([
       listDownloadClients(),
       listRemotePathMappings(),
       getAutomationSettings().catch(() => null),
+      listTags().catch(() => [] as TagResponse[]),
     ]);
     clients.value = c;
     mappings.value = m;
+    tags.value = tagList;
     if (auto) {
       automationBase.value = auto;
       handling.cdh_interval_seconds = auto.cdh_interval_seconds;
@@ -296,6 +305,15 @@ onMounted(() => void loadAll());
               <span>Priority {{ c.priority }}</span>
               <span>· Categories: {{ c.category_movies }} / {{ c.category_tv }} / {{ c.category_anime }}</span>
             </div>
+            <div v-if="c.tag_ids?.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <span
+                v-for="tid in c.tag_ids"
+                :key="String(tid)"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-muted rounded-chip"
+              >
+                #{{ tagNameMap[String(tid)] ?? tid }}
+              </span>
+            </div>
             <div v-if="c.last_error" class="font-mono text-[11px] text-err break-words">{{ c.last_error }}</div>
           </div>
 
@@ -455,6 +473,7 @@ onMounted(() => void loadAll());
     <DownloadClientFormModal
       :open="clientModalOpen"
       :editing="clientEditing"
+      :tags="tags"
       @close="clientModalOpen = false"
       @saved="loadAll()"
     />

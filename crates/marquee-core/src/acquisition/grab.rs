@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
-    active_download_claims, activity_history, download_clients, episodes, indexers,
-    media_file_episodes, media_files, media_items, pending_delayed_grab_episodes,
+    active_download_claims, activity_history, download_client_tags, download_clients, episodes,
+    indexers, media_file_episodes, media_files, media_items, pending_delayed_grab_episodes,
     pending_delayed_grabs, tracked_download_episodes, tracked_downloads, version_target_episodes,
     version_target_tags, version_targets,
 };
@@ -55,6 +55,32 @@ pub struct GrabReleaseRequest {
     pub info_hash: Option<String>,
     pub is_season_pack: bool,
     pub bypass_delay: bool,
+}
+
+/// Arr-style download client tag routing (candidates pre-sorted by priority, id):
+/// 1. Prefer the highest-priority enabled client whose tags overlap with `target_tags`.
+/// 2. Otherwise fall back to the highest-priority untagged client.
+///
+/// Clients with tags that do not overlap `target_tags` are never selected.
+pub(crate) fn select_download_client_by_tags(
+    candidates: Vec<download_clients::Model>,
+    client_tags: &HashMap<i64, Vec<TagId>>,
+    target_tags: &[TagId],
+) -> Option<download_clients::Model> {
+    if !target_tags.is_empty()
+        && let Some(pos) = candidates.iter().position(|c| {
+            client_tags
+                .get(&c.id)
+                .is_some_and(|tags| !tags.is_empty() && tags.iter().any(|t| target_tags.contains(t)))
+        })
+    {
+        return Some(candidates.into_iter().nth(pos).unwrap());
+    }
+    candidates.into_iter().find(|c| {
+        client_tags
+            .get(&c.id)
+            .is_none_or(|tags| tags.is_empty())
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -241,16 +267,41 @@ impl AcquisitionService {
                 }
                 c
             } else {
-                download_clients::Entity::find()
+                let target_tags: Vec<TagId> = version_target_tags::Entity::find()
+                    .filter(version_target_tags::Column::VersionTargetId.eq(target.id))
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|r| TagId::new(r.tag_id))
+                    .collect();
+                let candidates = download_clients::Entity::find()
                     .filter(download_clients::Column::Enabled.eq(true))
                     .filter(download_clients::Column::Protocol.eq(req.protocol.as_str()))
                     .order_by_asc(download_clients::Column::Priority)
                     .order_by_asc(download_clients::Column::Id)
-                    .one(conn)
-                    .await?
+                    .all(conn)
+                    .await?;
+                let mut client_tags_map: HashMap<i64, Vec<TagId>> = HashMap::new();
+                if !candidates.is_empty() {
+                    let cids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
+                    for jt in download_client_tags::Entity::find()
+                        .filter(download_client_tags::Column::DownloadClientId.is_in(cids))
+                        .all(conn)
+                        .await?
+                    {
+                        client_tags_map
+                            .entry(jt.download_client_id)
+                            .or_default()
+                            .push(TagId::new(jt.tag_id));
+                    }
+                }
+                select_download_client_by_tags(candidates, &client_tags_map, &target_tags)
                     .ok_or_else(|| {
                         CoreError::validation(
-                            format!("No enabled '{}' download client configured", req.protocol),
+                            format!(
+                                "No enabled '{}' download client configured matching target tags",
+                                req.protocol
+                            ),
                             Some("protocol"),
                         )
                     })?

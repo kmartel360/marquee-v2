@@ -25,7 +25,7 @@ use marquee_domain::quality::MatchedFormat;
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DelayedGrabState, DownloadClientId,
     DownloadClientType, DownloadProtocol, DownloadState, EpisodeId, FreeleechMode, IndexerId,
-    IndexerProtocol, MediaItemId, PendingDelayedGrabId, QueueClass, RemotePathMappingId,
+    IndexerProtocol, MediaItemId, PendingDelayedGrabId, QueueClass, RemotePathMappingId, TagId,
     TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::{ClientTestResult, IndexerCapabilities, QueueItem};
@@ -81,6 +81,7 @@ pub struct IndexerResponse {
     pub season_pack_seed_time_mins: Option<i32>,
     pub freeleech_mode: FreeleechMode,
     pub skip_stalled_strikes: bool,
+    pub tag_ids: Vec<TagId>,
     pub last_rss_guid: Option<String>,
     pub last_rss_pub_date: Option<DateTime<Utc>>,
     pub source: String,
@@ -122,6 +123,7 @@ impl From<IndexerView> for IndexerResponse {
             season_pack_seed_time_mins: v.season_pack_seed_time_mins,
             freeleech_mode: v.freeleech_mode,
             skip_stalled_strikes: v.skip_stalled_strikes,
+            tag_ids: v.tag_ids,
             last_rss_guid: v.last_rss_guid,
             last_rss_pub_date: v.last_rss_pub_date,
             source: v.source,
@@ -168,6 +170,8 @@ pub struct SaveIndexerBody {
     pub freeleech_mode: FreeleechMode,
     #[serde(default)]
     pub skip_stalled_strikes: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
 }
 
 impl From<SaveIndexerBody> for SaveIndexerInput {
@@ -196,6 +200,7 @@ impl From<SaveIndexerBody> for SaveIndexerInput {
             season_pack_seed_time_mins: b.season_pack_seed_time_mins,
             freeleech_mode: b.freeleech_mode,
             skip_stalled_strikes: b.skip_stalled_strikes,
+            tag_ids: b.tag_ids,
         }
     }
 }
@@ -219,6 +224,7 @@ pub struct DownloadClientResponse {
     pub add_paused: bool,
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    pub tag_ids: Vec<TagId>,
     pub source: String,
     pub last_error: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
@@ -246,6 +252,7 @@ impl From<DownloadClientView> for DownloadClientResponse {
             add_paused: v.add_paused,
             ignore_tls_errors: v.ignore_tls_errors,
             seed_relocate_path: v.seed_relocate_path,
+            tag_ids: v.tag_ids,
             source: v.source,
             last_error: v.last_error,
             last_checked_at: v.last_checked_at,
@@ -278,6 +285,8 @@ pub struct SaveDownloadClientBody {
     #[serde(default)]
     pub ignore_tls_errors: bool,
     pub seed_relocate_path: Option<String>,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
 }
 
 impl From<SaveDownloadClientBody> for SaveDownloadClientInput {
@@ -298,6 +307,7 @@ impl From<SaveDownloadClientBody> for SaveDownloadClientInput {
             add_paused: b.add_paused,
             ignore_tls_errors: b.ignore_tls_errors,
             seed_relocate_path: b.seed_relocate_path,
+            tag_ids: b.tag_ids,
         }
     }
 }

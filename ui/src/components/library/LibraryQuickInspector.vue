@@ -99,7 +99,7 @@ async function toggleMonitor(): Promise<void> {
   try {
     const next = !(target.value?.summary.monitored ?? props.card.monitored);
     target.value = await updateTarget(String(props.card.version_target_id), { monitored: next });
-    actionFeedback.value = next ? 'Monitoring enabled.' : 'Monitoring paused.';
+    actionFeedback.value = next ? 'Monitoring enabled.' : 'Monitoring disabled.';
     emit('updated');
   } catch (err) {
     actionError.value = err instanceof ApiClientError ? err.message : 'Failed to update monitoring.';

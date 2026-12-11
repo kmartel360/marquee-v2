@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -108,7 +109,8 @@ impl From<UserView> for UserResponse {
 pub struct CreateUserBody {
     pub username: String,
     pub email: Option<String>,
-    pub password: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub password: Option<SecretString>,
     #[serde(default)]
     pub role_ids: Vec<RoleId>,
     #[serde(default)]
@@ -133,9 +135,22 @@ pub struct UpdateUserBody {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
     pub email: Option<Option<String>>,
-    pub password: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub password: Option<SecretString>,
     pub role_ids: Option<Vec<RoleId>>,
     pub disabled: Option<bool>,
+}
+
+impl std::fmt::Debug for UpdateUserBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateUserBody")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("role_ids", &self.role_ids)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -216,7 +231,7 @@ async fn create_user(
             CreateUserInput {
                 username: body.username,
                 email: body.email,
-                password: body.password,
+                password: body.password.map(|s| s.expose_secret().to_string()),
                 role_ids: body.role_ids,
                 disabled: body.disabled,
             },
@@ -274,7 +289,7 @@ async fn update_user(
             UpdateUserInput {
                 username: body.username,
                 email: body.email,
-                password: body.password,
+                password: body.password.map(|s| s.expose_secret().to_string()),
                 role_ids: body.role_ids,
                 disabled: body.disabled,
             },
@@ -370,11 +385,14 @@ async fn create_role(
     let saved = state
         .runtime
         .iam
-        .create_role(SaveRoleInput {
-            name: body.name,
-            description: body.description,
-            permissions: body.permissions,
-        })
+        .create_role(
+            SaveRoleInput {
+                name: body.name,
+                description: body.description,
+                permissions: body.permissions,
+            },
+            Some(principal.user_id),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
@@ -405,6 +423,7 @@ async fn update_role(
                 description: body.description,
                 permissions: body.permissions,
             },
+            Some(principal.user_id),
         )
         .await?;
     Ok(Json(updated.into()))
@@ -424,7 +443,11 @@ async fn delete_role(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.users")?;
-    state.runtime.iam.delete_role(RoleId::new(id)).await?;
+    state
+        .runtime
+        .iam
+        .delete_role(RoleId::new(id), Some(principal.user_id))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

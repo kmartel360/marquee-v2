@@ -527,6 +527,7 @@ fn evaluate_condition(
             };
             if cond.condition.negate { !matched } else { matched }
         }
+        ConditionKind::Other(_) => false,
         kind => {
             if !cond.compiled_pattern.is_valid() {
                 return false;
@@ -542,8 +543,10 @@ fn evaluate_condition(
                 ConditionKind::AudioCodec => parsed.audio_codec.as_deref(),
                 ConditionKind::VideoCodec => parsed.video_codec.as_deref(),
                 ConditionKind::Edition => parsed.edition.as_deref(),
-                ConditionKind::Other(_) => Some(raw_title),
-                ConditionKind::Language | ConditionKind::Size | ConditionKind::IndexerFlag => {
+                ConditionKind::Language
+                | ConditionKind::Size
+                | ConditionKind::IndexerFlag
+                | ConditionKind::Other(_) => {
                     unreachable!()
                 }
             };
@@ -760,6 +763,25 @@ mod tests {
                 t.group = Some("WEB 1080p".to_string());
             }
         }
+        let flux_cf = CustomFormat {
+            id: CustomFormatId::new(200),
+            name: "FLUX".to_string(),
+            description: None,
+            category: "release_group".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "FLUX".to_string(),
+                condition_type: "release_group".to_string(),
+                pattern: "^FLUX$".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "custom".to_string(),
+            external_id: None,
+        };
+        let mut format_scores = BTreeMap::new();
+        format_scores.insert(flux_cf.id, 600);
+
         let mut profile = QualityProfile {
             id: QualityProfileId::new(2),
             name: "Grouped WEB 1080p".to_string(),
@@ -770,18 +792,12 @@ mod tests {
             cutoff_format_score: 500,
             min_upgrade_increment: 1,
             qualities: tiers,
-            format_scores: BTreeMap::new(),
-            source: "simple".to_string(),
+            format_scores,
+            source: "custom".to_string(),
             external_id: None,
-            simple_config: Some(SimpleProfileConfig {
-                enabled: true,
-                prefer_hdr: true,
-                prefer_surround: true,
-                prefer_groups: vec!["FLUX".to_string()],
-                ..Default::default()
-            }),
+            simple_config: None,
         };
-        let ruleset = CompiledRuleset::default();
+        let ruleset = CompiledRuleset::from_custom_formats(&[flux_cf]);
 
         let plain_webdl = score_release(
             "Show.S01E01.1080p.WEB-DL.x264-OTHER",
@@ -1113,6 +1129,47 @@ mod tests {
         );
         assert!(dual.accepted, "Dual Audio must not be rejected by english_only");
         assert!(is_upgrade(&subbed, &dual, &profile).should_upgrade);
+    }
+
+    #[test]
+    fn unknown_condition_kind_fails_closed_even_when_negated() {
+        let cf_pos = CompiledCustomFormat::compile(CustomFormat {
+            id: CustomFormatId::new(94),
+            name: "Future Spec".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Unknown Spec".to_string(),
+                condition_type: "future_radarr_spec".to_string(),
+                pattern: "2".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        });
+        let cf_neg = CompiledCustomFormat::compile(CustomFormat {
+            id: CustomFormatId::new(95),
+            name: "Negated Future Spec".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Unknown Spec".to_string(),
+                condition_type: "future_radarr_spec".to_string(),
+                pattern: "2".to_string(),
+                negate: true,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        });
+
+        let raw = "Movie.2024.1080p.WEB-DL.x264-GRP";
+        let parsed = parse_release_name(raw);
+        assert!(!matches_custom_format(raw, &parsed, &cf_pos));
+        assert!(!matches_custom_format(raw, &parsed, &cf_neg));
     }
 
     #[test]

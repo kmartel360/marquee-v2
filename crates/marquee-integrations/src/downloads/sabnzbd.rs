@@ -242,7 +242,7 @@ pub async fn fetch_queue(
     let h_val = sab_get(
         http,
         conn,
-        &[("mode", "history".to_string()), ("limit", "30".to_string())],
+        &[("mode", "history".to_string()), ("limit", "150".to_string())],
     )
     .await?;
     if let Some(slots) = h_val

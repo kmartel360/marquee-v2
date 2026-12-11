@@ -355,7 +355,7 @@ pub fn render_movie_filename(
     } else {
         ctx.original_filename
             .as_deref()
-            .and_then(|f| std::path::Path::new(f).file_stem().and_then(|s| s.to_str()))
+            .map(crate::parser::strip_known_extension)
             .map(|s| sanitize_segment(s, config))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| fallback_title_year(&ctx.title, ctx.year, config))
@@ -434,7 +434,7 @@ pub fn render_episode_filename(
     } else {
         ctx.original_filename
             .as_deref()
-            .and_then(|f| std::path::Path::new(f).file_stem().and_then(|s| s.to_str()))
+            .map(crate::parser::strip_known_extension)
             .map(|s| sanitize_segment(s, config))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| fallback_episode_name(ctx, config))
@@ -878,11 +878,7 @@ fn resolve_token(
         "custom formats" => ctx.custom_formats.join(" "),
         "original title" => {
             let orig_name = ctx.original_filename.as_deref().unwrap_or("");
-            std::path::Path::new(orig_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(orig_name)
-                .to_string()
+            crate::parser::strip_known_extension(orig_name).to_string()
         }
         "original filename" => ctx.original_filename.clone().unwrap_or_default(),
         _ => {
@@ -1234,5 +1230,45 @@ mod tests {
         let deep = format!("{}{}", "{".repeat(20_000), "}".repeat(20_000));
         let rendered = render_template(&deep, &cfg, &ctx);
         assert!(rendered.len() <= deep.len());
+    }
+
+    #[test]
+    fn original_title_and_unrenamed_files_preserve_dotted_release_titles_and_windows_paths() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.rename_movies = false;
+        cfg.rename_episodes = false;
+
+        let dotted_ctx = NamingContext {
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            original_filename: Some("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_movie_filename(&cfg, &dotted_ctx, "mkv"),
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR.mkv"
+        );
+        assert_eq!(
+            render_template("{Original Title}", &cfg, &dotted_ctx),
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR"
+        );
+
+        let win_ep_ctx = NamingContext {
+            title: "Show".into(),
+            season: Some(1),
+            episode: Some(1),
+            original_filename: Some(
+                r"C:\Downloads\Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv".into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_episode_filename(&cfg, &win_ep_ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv"
+        );
+        assert_eq!(
+            render_template("{Original Title}", &cfg, &win_ep_ctx),
+            "Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb"
+        );
     }
 }

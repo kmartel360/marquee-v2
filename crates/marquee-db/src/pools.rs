@@ -62,7 +62,9 @@ impl DbPools {
         ReadDb(&self.reader)
     }
 
-    pub fn writer_conn(&self) -> &DatabaseConnection {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn writer_conn(&self) -> &DatabaseConnection {
         &self.writer
     }
 
@@ -320,15 +322,24 @@ fn build_postgres_reader_url(raw: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
+fn sqlite_path_from_url(url: &str) -> Option<&str> {
+    let without_scheme = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let without_file = without_scheme
+        .strip_prefix("file:")
+        .unwrap_or(without_scheme);
+    let path_only = without_file.split('?').next().unwrap_or(without_file);
+    if path_only.is_empty() || path_only == ":memory:" {
+        return None;
+    }
+    Some(path_only)
+}
+
 fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
-    let without_scheme = url.strip_prefix("sqlite://").or_else(|| url.strip_prefix("sqlite:"));
-    let Some(raw_path) = without_scheme else {
+    let Some(path_only) = sqlite_path_from_url(url) else {
         return Ok(());
     };
-    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
-    if path_only.is_empty() || path_only == ":memory:" {
-        return Ok(());
-    }
     if let Some(parent) = Path::new(path_only).parent()
         && !parent.as_os_str().is_empty()
     {
@@ -340,4 +351,24 @@ fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sqlite_path_from_url;
+
+    #[test]
+    fn sqlite_path_from_url_handles_standard_and_file_uri_forms() {
+        assert_eq!(
+            sqlite_path_from_url("sqlite:///data/marquee.db?mode=rwc"),
+            Some("/data/marquee.db")
+        );
+        assert_eq!(
+            sqlite_path_from_url("sqlite:file:/data/marquee.db?mode=rwc"),
+            Some("/data/marquee.db")
+        );
+        assert_eq!(sqlite_path_from_url("sqlite::memory:"), None);
+        assert_eq!(sqlite_path_from_url("sqlite:file::memory:?cache=shared"), None);
+        assert_eq!(sqlite_path_from_url("postgres://user:pass@host/db"), None);
+    }
 }

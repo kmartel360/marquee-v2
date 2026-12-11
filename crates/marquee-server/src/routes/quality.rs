@@ -28,7 +28,7 @@ use marquee_domain::{
     QualityDefinitionId, QualityProfileId, QueueClass, ReleaseProfileId, TagId, VirtualMediaType,
 };
 use marquee_integrations::quality_sync::{
-    BadGroupsFeedOverrides, QualitySyncClient, fetch_bad_groups_feed,
+    BadGroupsFeedOverrides, QualitySyncClient, fetch_bad_groups_feed_with_resilience,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
@@ -1400,8 +1400,9 @@ async fn update_bad_groups_feed(
     };
 
     if body.refresh {
-        match fetch_bad_groups_feed(
+        match fetch_bad_groups_feed_with_resilience(
             &state.runtime.http_factory,
+            &state.runtime.http_resilience,
             &feed.source,
             feed.custom_url.as_deref(),
             BadGroupsFeedOverrides::default(),
@@ -1441,8 +1442,9 @@ async fn refresh_bad_groups_feed(
 ) -> Result<Json<BadGroupsFeed>, ApiError> {
     principal.require_permission("system.settings")?;
     let mut feed = state.runtime.quality.get_bad_groups_feed().await?;
-    match fetch_bad_groups_feed(
+    match fetch_bad_groups_feed_with_resilience(
         &state.runtime.http_factory,
+        &state.runtime.http_resilience,
         &feed.source,
         feed.custom_url.as_deref(),
         BadGroupsFeedOverrides::default(),

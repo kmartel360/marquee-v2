@@ -220,9 +220,11 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    if add.torrent_bytes.is_none() {
-        crate::downloads::validate_download_url(&add.download_url, true)?;
-    }
+    let valid_url = if add.torrent_bytes.is_none() {
+        Some(crate::downloads::validate_download_url(&add.download_url, true)?)
+    } else {
+        None
+    };
     let url = format!("{}/api/v2/torrents/add", clean_base(conn));
     let clean_tags = normalize_client_tags(&add.tags);
 
@@ -252,7 +254,10 @@ pub async fn add_download(
                 .expect("static MIME type is valid");
             form = form.part("torrents", part);
         } else {
-            form = form.text("urls", add.download_url.clone());
+            form = form.text(
+                "urls",
+                valid_url.unwrap_or(add.download_url.trim()).to_string(),
+            );
         }
 
         if !add.category.trim().is_empty() {

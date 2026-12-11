@@ -19,6 +19,7 @@ import {
   type IndexerProtocol,
   type IndexerResponse,
 } from '@/api/acquisition';
+import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
 
 interface IndexerPreset {
@@ -54,8 +55,9 @@ const props = withDefaults(
     open: boolean;
     editing?: IndexerResponse | null;
     downloadClients?: DownloadClientResponse[];
+    tags?: TagResponse[];
   }>(),
-  { editing: null, downloadClients: () => [] },
+  { editing: null, downloadClients: () => [], tags: () => [] },
 );
 
 const emit = defineEmits<{
@@ -97,7 +99,14 @@ const form = reactive({
   skip_stalled_strikes: false,
   allow_insecure_tls: false,
   use_proxy: false,
+  tag_ids: [] as string[],
 });
+
+function toggleTag(tagId: string): void {
+  const idx = form.tag_ids.indexOf(tagId);
+  if (idx >= 0) form.tag_ids.splice(idx, 1);
+  else form.tag_ids.push(tagId);
+}
 
 const isTorrent = computed(() => form.protocol === 'torznab' || form.protocol === 'torrent_rss');
 const isRssOnly = computed(() => form.protocol === 'torrent_rss');
@@ -174,6 +183,7 @@ watch(
       form.skip_stalled_strikes = i.skip_stalled_strikes;
       form.allow_insecure_tls = i.allow_insecure_tls;
       form.use_proxy = i.use_proxy;
+      form.tag_ids = (i.tag_ids ?? []).map((id) => String(id));
     } else {
       selectedPresetId.value = 'torznab';
       form.name = '';
@@ -199,6 +209,7 @@ watch(
       form.skip_stalled_strikes = false;
       form.allow_insecure_tls = false;
       form.use_proxy = false;
+      form.tag_ids = [];
     }
   },
   { immediate: true },
@@ -277,6 +288,7 @@ async function submit(): Promise<void> {
     skip_stalled_strikes: isTorrent.value ? form.skip_stalled_strikes : false,
     allow_insecure_tls: form.allow_insecure_tls,
     use_proxy: form.use_proxy,
+    tag_ids: form.tag_ids,
   };
   try {
     const saved = props.editing
@@ -503,6 +515,30 @@ async function submit(): Promise<void> {
             </label>
           </template>
         </div>
+      </div>
+
+      <!-- Tag Routing -->
+      <div class="space-y-1.5 border-t border-border pt-3">
+        <span class="micro-label">Apply to Tags (optional)</span>
+        <div v-if="tags.length > 0" class="flex flex-wrap gap-1.5">
+          <button
+            v-for="tag in tags"
+            :key="String(tag.id)"
+            type="button"
+            class="px-2 py-1 text-xs font-mono border rounded-chip transition-colors cursor-pointer"
+            :class="
+              form.tag_ids.includes(String(tag.id))
+                ? 'border-accent bg-accent text-accent-fg'
+                : 'border-border bg-bg text-muted hover:text-fg'
+            "
+            @click="toggleTag(String(tag.id))"
+          >
+            #{{ tag.name }}
+          </button>
+        </div>
+        <p class="text-[11px] text-muted">
+          {{ tags.length > 0 ? 'Leave empty to use this indexer for all titles, or select tags to restrict it to matching titles.' : 'No tags configured yet. Create tags in Settings → Libraries to route indexers by tag.' }}
+        </p>
       </div>
 
       <!-- Collapsible Advanced -->

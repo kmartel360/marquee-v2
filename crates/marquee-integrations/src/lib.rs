@@ -52,7 +52,7 @@ pub use quality_sync::{
     ParsedRawPayload, QualitySyncClient, QualitySyncResult, SeaDexClient, SeaDexEntry,
     SeaDexRelease, SyncedCustomFormat, SyncedQualityProfile, extract_groups_from_custom_body,
     extract_groups_from_dictionarry_yaml, extract_groups_from_trash_json, fetch_bad_groups_feed,
-    map_arr_numeric_field, map_trash_implementation, match_release_to_seadex, slug_from_url,
-    slugify,
+    fetch_bad_groups_feed_with_resilience, map_arr_numeric_field, map_trash_implementation,
+    match_release_to_seadex, slug_from_url, slugify,
 };
 pub use resilience::{HttpResilience, TransientError, is_transient_status};

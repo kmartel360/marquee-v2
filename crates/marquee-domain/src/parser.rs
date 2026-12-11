@@ -217,7 +217,7 @@ pub fn is_video_file(path: &Path) -> bool {
 
 /// Strip a leading path and trailing media/archive extension if present, without truncating
 /// dotted scene release titles like `Movie.2024.2160p.BluRay.REMUX-FraMeSToR`.
-fn strip_known_extension(raw_name: &str) -> &str {
+pub fn strip_known_extension(raw_name: &str) -> &str {
     let trimmed = raw_name.trim();
     let basename = trimmed
         .rsplit_once(['/', '\\'])
@@ -344,12 +344,13 @@ pub fn parse_release_name(raw_name: &str) -> ParsedRelease {
         0
     };
     // Title ends at the earliest structural or technical marker after any leading `[Group]`.
+    // When no structural/technical marker exists, gate ambiguous short metadata tokens off.
     let metadata_start = [season_idx, air_date_idx, year_idx, first_tech_idx]
         .into_iter()
         .flatten()
         .filter(|&idx| idx >= post_group_start)
         .min()
-        .unwrap_or(post_group_start);
+        .unwrap_or(upper.len());
 
     let resolution = if tokens_has(&tokens, "2160P")
         || upper.contains("3840X2160")
@@ -1143,13 +1144,25 @@ fn extract_air_date_with_pos(stem: &str) -> Option<(usize, String)> {
             stem[i + 5..i + 7].parse::<u32>(),
             stem[i + 8..i + 10].parse::<u32>(),
         ) && (1950..=2035).contains(&y)
-            && (1..=12).contains(&m)
-            && (1..=31).contains(&d)
+            && is_valid_calendar_date(y, m, d)
         {
             return Some((i, format!("{y:04}-{m:02}-{d:02}")));
         }
     }
     None
+}
+
+fn is_valid_calendar_date(year: i32, month: u32, day: u32) -> bool {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 /// Extract `PROPER`, `REPACK`, `REPACK2`, `RERIP`, `REAL`, and anime `v2`/`v3` revision metadata.
@@ -1366,7 +1379,7 @@ fn extract_year_with_pos(stem: &str) -> Option<(usize, i32)> {
             && bytes[i + 1..i + 5].iter().all(|b| b.is_ascii_digit())
             && let Ok(slice) = std::str::from_utf8(&bytes[i + 1..i + 5])
             && let Ok(y) = slice.parse::<i32>()
-            && (1920..=2035).contains(&y)
+            && (1888..=2035).contains(&y)
         {
             paren_year = Some((i, y));
         }
@@ -1394,7 +1407,7 @@ fn extract_year_with_pos(stem: &str) -> Option<(usize, i32)> {
                 if !prev_is_x
                     && !next_is_res
                     && let Ok(y) = stem[start..i].parse::<i32>()
-                    && (1920..=2035).contains(&y)
+                    && (1888..=2035).contains(&y)
                 {
                     found = Some((start, y));
                 }
@@ -2068,5 +2081,40 @@ mod tests {
 
         let anime = parse_release_name("[Judas] One Piece 1071v2 [1080p][DEADBEEF].mkv");
         assert_eq!(anime.title, "One Piece");
+    }
+
+    #[test]
+    fn yearless_titles_do_not_false_match_ambiguous_metadata_tokens() {
+        let chi = parse_release_name("The Chi.mkv");
+        assert_eq!(chi.languages, vec!["English"]);
+
+        let real_steel = parse_release_name("Real Steel.mkv");
+        assert_eq!(real_steel.revision.real, 0);
+        assert!(!real_steel.revision.is_proper());
+
+        let cam = parse_release_name("The Cam.mkv");
+        assert_eq!(cam.quality_source, None);
+
+        let web = parse_release_name("Web of Lies.mkv");
+        assert_eq!(web.quality_source, None);
+    }
+
+    #[test]
+    fn parses_pre_1920_years_and_rejects_impossible_air_dates() {
+        let moon = parse_release_name("A Trip to the Moon (1902).mkv");
+        assert_eq!(moon.year, Some(1902));
+        assert_eq!(moon.title, "A Trip to the Moon");
+
+        let intolerance = parse_release_name("Intolerance.1916.1080p.BluRay.x264-GRP.mkv");
+        assert_eq!(intolerance.year, Some(1916));
+        assert_eq!(intolerance.title, "Intolerance");
+
+        assert_eq!(parse_release_name("Show.2024-02-31.1080p.WEB-DL.mkv").air_date, None);
+        assert_eq!(parse_release_name("Show.2024-04-31.1080p.WEB-DL.mkv").air_date, None);
+        assert_eq!(parse_release_name("Show.2023-02-29.1080p.WEB-DL.mkv").air_date, None);
+        assert_eq!(
+            parse_release_name("Show.2024-02-29.1080p.WEB-DL.mkv").air_date.as_deref(),
+            Some("2024-02-29")
+        );
     }
 }

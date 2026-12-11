@@ -18,7 +18,9 @@ use marquee_db::{
 };
 use marquee_domain::{
     AuditLogId, PermissionEffect, RoleId, SessionId, UserId, UserIdentityId,
-    permissions::{ALL_PERMISSIONS, ROLE_ADMIN},
+    permissions::{
+        ALL_PERMISSIONS, PermissionOverride, ROLE_ADMIN, RolePolicy, compute_effective_permissions,
+    },
 };
 
 use crate::auth::{AuthService, ensure_not_last_admin, load_principal_conn, record_audit_tx};
@@ -27,6 +29,7 @@ use crate::jobs::{JobContext, JobHandler};
 
 pub const JOB_SESSION_CLEANUP: &str = "session_cleanup";
 pub const JOB_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
+const MAX_EMAIL_LEN: usize = 254;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserIdentityView {
@@ -226,8 +229,10 @@ impl IamService {
 
         // Batch-load all roles, permissions, overrides, and external identities in 5 constant queries.
         let all_roles = roles::Entity::find().all(conn).await?;
-        let role_name_by_id: HashMap<i64, String> =
-            all_roles.into_iter().map(|r| (r.id, r.name)).collect();
+        let role_info_by_id: HashMap<i64, (String, bool)> = all_roles
+            .into_iter()
+            .map(|r| (r.id, (r.name, r.is_system)))
+            .collect();
 
         let all_role_perms = role_permissions::Entity::find().all(conn).await?;
         let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
@@ -283,28 +288,26 @@ impl IamService {
                 .map_err(|e| CoreError::Internal(anyhow::anyhow!("Invalid user UUID: {e}")))?;
             let rids = roles_by_user.remove(&user.id).unwrap_or_default();
             let mut role_names = BTreeSet::new();
-            let mut effective_perms = BTreeSet::new();
+            let mut role_policies = Vec::with_capacity(rids.len());
             for rid in rids {
-                if let Some(name) = role_name_by_id.get(&rid) {
+                if let Some((name, is_system)) = role_info_by_id.get(&rid) {
                     role_names.insert(name.clone());
-                }
-                if let Some(perms) = perms_by_role.get(&rid) {
-                    for p in perms {
-                        effective_perms.insert(p.clone());
-                    }
+                    role_policies.push(RolePolicy {
+                        name: name.clone(),
+                        is_system: *is_system,
+                        permissions: perms_by_role.get(&rid).cloned().unwrap_or_default(),
+                    });
                 }
             }
             let overrides = overrides_by_user.remove(&user.id).unwrap_or_default();
-            for ov in &overrides {
-                match ov.effect {
-                    PermissionEffect::Grant => {
-                        effective_perms.insert(ov.permission.clone());
-                    }
-                    PermissionEffect::Deny => {
-                        effective_perms.remove(&ov.permission);
-                    }
-                }
-            }
+            let domain_overrides: Vec<PermissionOverride> = overrides
+                .iter()
+                .map(|ov| PermissionOverride {
+                    permission: ov.permission.clone(),
+                    effect: ov.effect,
+                })
+                .collect();
+            let effective_perms = compute_effective_permissions(&role_policies, &domain_overrides);
             let identities = identities_by_user.remove(&user.id).unwrap_or_default();
             out.push(UserView {
                 id: uid,
@@ -352,6 +355,14 @@ impl IamService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(ref em) = email
+            && em.len() > MAX_EMAIL_LEN
+        {
+            return Err(CoreError::validation(
+                format!("Email must be at most {MAX_EMAIL_LEN} characters"),
+                Some("email"),
+            ));
+        }
         let password_hash = match input.password.as_deref().filter(|s| !s.is_empty()) {
             Some(pw) => Some(self.auth.hash_password_for_user(pw).await?),
             None => None,
@@ -496,6 +507,14 @@ impl IamService {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        if let Some(ref em) = cleaned
+                            && em.len() > MAX_EMAIL_LEN
+                        {
+                            return Err(CoreError::validation(
+                                format!("Email must be at most {MAX_EMAIL_LEN} characters"),
+                                Some("email"),
+                            ));
+                        }
                         am.email = Set(cleaned);
                     }
                     let should_revoke_sessions =
@@ -762,7 +781,11 @@ impl IamService {
             .collect())
     }
 
-    pub async fn create_role(&self, input: SaveRoleInput) -> Result<RoleView, CoreError> {
+    pub async fn create_role(
+        &self,
+        input: SaveRoleInput,
+        actor_id: Option<UserId>,
+    ) -> Result<RoleView, CoreError> {
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 64 {
             return Err(CoreError::validation(
@@ -772,6 +795,7 @@ impl IamService {
         }
         let perms = Self::validate_permissions(&input.permissions)?;
         let now = Utc::now().fixed_offset();
+        let actor_str = actor_id.map(|u| u.to_string());
 
         let saved = self
             .db
@@ -779,9 +803,10 @@ impl IamService {
                 let name = name.clone();
                 let desc = input.description.clone();
                 let perms = perms.clone();
+                let actor_str = actor_str.clone();
                 Box::pin(async move {
                     let row = roles::ActiveModel {
-                        name: Set(name),
+                        name: Set(name.clone()),
                         description: Set(desc.unwrap_or_default()),
                         is_system: Set(false),
                         created_at: Set(now),
@@ -797,14 +822,24 @@ impl IamService {
                             CoreError::from(e)
                         }
                     })?;
-                    for p in perms {
+                    for p in &perms {
                         role_permissions::ActiveModel {
                             role_id: Set(row.id),
-                            permission: Set(p),
+                            permission: Set(p.clone()),
                         }
                         .insert(tx)
                         .await?;
                     }
+                    record_audit_tx(
+                        tx,
+                        actor_str.as_deref(),
+                        "iam.role_created",
+                        None,
+                        None,
+                        None,
+                        Some(json!({ "role_id": row.id, "role_name": name, "permissions": perms })),
+                    )
+                    .await?;
                     Ok::<_, CoreError>(row)
                 })
             })
@@ -829,6 +864,7 @@ impl IamService {
         &self,
         id: RoleId,
         input: SaveRoleInput,
+        actor_id: Option<UserId>,
     ) -> Result<RoleView, CoreError> {
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 64 {
@@ -839,6 +875,7 @@ impl IamService {
         }
         let perms = Self::validate_permissions(&input.permissions)?;
         let now = Utc::now().fixed_offset();
+        let actor_str = actor_id.map(|u| u.to_string());
 
         let saved = self
             .db
@@ -846,6 +883,7 @@ impl IamService {
                 let name = name.clone();
                 let desc = input.description.clone();
                 let perms = perms.clone();
+                let actor_str = actor_str.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -856,8 +894,15 @@ impl IamService {
                             "System roles cannot be modified".to_string(),
                         ));
                     }
+                    if marquee_domain::permissions::is_builtin_role(&existing.name)
+                        && existing.name != name
+                    {
+                        return Err(CoreError::Conflict(
+                            "Built-in roles cannot be renamed".to_string(),
+                        ));
+                    }
                     let mut am: roles::ActiveModel = existing.into();
-                    am.name = Set(name);
+                    am.name = Set(name.clone());
                     am.description = Set(desc.unwrap_or_default());
                     am.updated_at = Set(now);
                     let row = am.update(tx).await.map_err(|e| {
@@ -872,14 +917,24 @@ impl IamService {
                         .filter(role_permissions::Column::RoleId.eq(row.id))
                         .exec(tx)
                         .await?;
-                    for p in perms {
+                    for p in &perms {
                         role_permissions::ActiveModel {
                             role_id: Set(row.id),
-                            permission: Set(p),
+                            permission: Set(p.clone()),
                         }
                         .insert(tx)
                         .await?;
                     }
+                    record_audit_tx(
+                        tx,
+                        actor_str.as_deref(),
+                        "iam.role_updated",
+                        None,
+                        None,
+                        None,
+                        Some(json!({ "role_id": row.id, "role_name": name, "permissions": perms })),
+                    )
+                    .await?;
                     Ok::<_, CoreError>(row)
                 })
             })
@@ -902,20 +957,39 @@ impl IamService {
         })
     }
 
-    pub async fn delete_role(&self, id: RoleId) -> Result<(), CoreError> {
+    pub async fn delete_role(
+        &self,
+        id: RoleId,
+        actor_id: Option<UserId>,
+    ) -> Result<(), CoreError> {
+        let actor_str = actor_id.map(|u| u.to_string());
         self.db
             .write_tx(|tx| {
+                let actor_str = actor_str.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;
-                    if existing.is_system {
+                    if existing.is_system
+                        || marquee_domain::permissions::is_builtin_role(&existing.name)
+                    {
                         return Err(CoreError::Conflict(
-                            "System roles cannot be deleted".to_string(),
+                            "Built-in and system roles cannot be deleted".to_string(),
                         ));
                     }
+                    let role_name = existing.name.clone();
                     roles::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
+                    record_audit_tx(
+                        tx,
+                        actor_str.as_deref(),
+                        "iam.role_deleted",
+                        None,
+                        None,
+                        None,
+                        Some(json!({ "role_id": id.as_i64(), "role_name": role_name })),
+                    )
+                    .await?;
                     Ok::<(), CoreError>(())
                 })
             })
@@ -978,12 +1052,19 @@ impl IamService {
         &self,
         session_id: SessionId,
         expected_user_id: Option<UserId>,
+        actor_id: Option<UserId>,
+        ip: Option<String>,
+        user_agent: Option<String>,
     ) -> Result<(), CoreError> {
         let sid_str = session_id.to_string();
+        let actor_str = actor_id.map(|u| u.to_string());
         let token_hash = self
             .db
             .write_tx(|tx| {
                 let sid_str = sid_str.clone();
+                let actor_str = actor_str.clone();
+                let ip = ip.clone();
+                let ua = user_agent.clone();
                 Box::pin(async move {
                     let row = sessions::Entity::find_by_id(&sid_str)
                         .one(tx)
@@ -996,8 +1077,19 @@ impl IamService {
                             "Cannot revoke another user's session".into(),
                         ));
                     }
+                    let target_uid = row.user_id.clone();
                     let hash = row.token_hash.clone();
                     sessions::Entity::delete_by_id(&sid_str).exec(tx).await?;
+                    record_audit_tx(
+                        tx,
+                        actor_str.as_deref(),
+                        "auth.session_revoked",
+                        None,
+                        ip.as_deref(),
+                        ua.as_deref(),
+                        Some(json!({ "session_id": sid_str, "target_user_id": target_uid })),
+                    )
+                    .await?;
                     Ok::<String, CoreError>(hash)
                 })
             })
@@ -1010,6 +1102,8 @@ impl IamService {
         &self,
         user_id: UserId,
         keep_session_id: Option<SessionId>,
+        ip: Option<String>,
+        user_agent: Option<String>,
     ) -> Result<u64, CoreError> {
         let uid_str = user_id.to_string();
         let keep_str = keep_session_id.map(|s| s.to_string());
@@ -1018,6 +1112,8 @@ impl IamService {
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let keep_str = keep_str.clone();
+                let ip = ip.clone();
+                let ua = user_agent.clone();
                 Box::pin(async move {
                     let mut q =
                         sessions::Entity::find().filter(sessions::Column::UserId.eq(&uid_str));
@@ -1027,12 +1123,23 @@ impl IamService {
                     let rows = q.all(tx).await?;
                     let hashes: Vec<String> = rows.iter().map(|r| r.token_hash.clone()).collect();
                     let ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
+                    let revoked_count = ids.len() as u64;
                     if !ids.is_empty() {
                         sessions::Entity::delete_many()
                             .filter(sessions::Column::Id.is_in(ids))
                             .exec(tx)
                             .await?;
                     }
+                    record_audit_tx(
+                        tx,
+                        Some(&uid_str),
+                        "auth.sessions_revoked_others",
+                        None,
+                        ip.as_deref(),
+                        ua.as_deref(),
+                        Some(json!({ "revoked_count": revoked_count })),
+                    )
+                    .await?;
                     Ok::<Vec<String>, CoreError>(hashes)
                 })
             })

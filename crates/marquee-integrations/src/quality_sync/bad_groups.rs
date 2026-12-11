@@ -189,6 +189,18 @@ pub async fn fetch_bad_groups_feed(
     custom_url: Option<&str>,
     overrides: BadGroupsFeedOverrides<'_>,
 ) -> Result<BadGroupsFetchResult> {
+    let resilience = HttpResilience::new();
+    fetch_bad_groups_feed_with_resilience(http, &resilience, source, custom_url, overrides).await
+}
+
+/// Fetch fresh community bad release groups using a caller-owned [`HttpResilience`] instance.
+pub async fn fetch_bad_groups_feed_with_resilience(
+    http: &HttpClientFactory,
+    resilience: &HttpResilience,
+    source: &str,
+    custom_url: Option<&str>,
+    overrides: BadGroupsFeedOverrides<'_>,
+) -> Result<BadGroupsFetchResult> {
     let normalized = source.trim().to_ascii_lowercase();
     if !matches!(
         normalized.as_str(),
@@ -222,10 +234,8 @@ pub async fn fetch_bad_groups_feed(
         targets.push((url, FeedFormat::Custom));
     }
 
-    let resilience = HttpResilience::new();
-    let results = join_all(targets.into_iter().map(|(url, fmt)| {
-        let resilience = &resilience;
-        async move { (fmt, fetch_feed_text(http, resilience, url).await) }
+    let results = join_all(targets.into_iter().map(|(url, fmt)| async move {
+        (fmt, fetch_feed_text(http, resilience, url).await)
     }))
     .await;
 

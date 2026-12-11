@@ -1,10 +1,7 @@
-use std::path::Path;
-
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use marquee_domain::MediaServerType;
-use marquee_domain::parser::is_video_file;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, reject_cloud_metadata_url,
@@ -275,15 +272,34 @@ async fn refresh_plex(
 }
 
 fn is_media_or_sidecar_filename(name: &str) -> bool {
-    if is_video_file(Path::new(name)) {
-        return true;
-    }
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "srt" | "ass" | "ssa" | "sub" | "idx" | "vtt" | "nfo" | "jpg" | "jpeg" | "png" | "webp"
+        "mkv"
+            | "mp4"
+            | "m4v"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "ts"
+            | "m2ts"
+            | "webm"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+            | "srt"
+            | "ass"
+            | "ssa"
+            | "sub"
+            | "idx"
+            | "vtt"
+            | "nfo"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
     )
 }
 
@@ -474,4 +490,25 @@ async fn refresh_jellyfin_emby(
     }
 
     Ok("Triggered full Jellyfin/Emby library refresh".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_for_plex_scan_strips_all_video_and_sidecar_extensions() {
+        assert_eq!(
+            directory_for_plex_scan("/media/Movies/Dune (2024)/sample.mkv"),
+            "/media/Movies/Dune (2024)"
+        );
+        assert_eq!(
+            directory_for_plex_scan("/media/Anime/Frieren/NCOP01.mkv"),
+            "/media/Anime/Frieren"
+        );
+        assert_eq!(
+            directory_for_plex_scan("/media/TV/Mr. Robot"),
+            "/media/TV/Mr. Robot"
+        );
+    }
 }

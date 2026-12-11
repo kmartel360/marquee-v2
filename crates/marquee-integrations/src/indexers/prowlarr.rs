@@ -128,6 +128,7 @@ pub struct SyncedProwlarrDownloadClient {
     pub anime_category: String,
     pub add_paused: bool,
     pub priority: i32,
+    pub prowlarr_remote_labels: Vec<String>,
 }
 
 impl std::fmt::Debug for SyncedProwlarrDownloadClient {
@@ -145,6 +146,7 @@ impl std::fmt::Debug for SyncedProwlarrDownloadClient {
             .field("anime_category", &self.anime_category)
             .field("add_paused", &self.add_paused)
             .field("priority", &self.priority)
+            .field("prowlarr_remote_labels", &self.prowlarr_remote_labels)
             .finish()
     }
 }
@@ -358,6 +360,11 @@ impl ProwlarrClient {
                 .or(fallback_cat)
                 .unwrap_or_else(|| "marquee-anime".to_string());
             let add_paused = field_bool(&raw.fields, "addPaused").unwrap_or(false);
+            let prowlarr_remote_labels: Vec<String> = raw
+                .tags
+                .iter()
+                .filter_map(|id| tag_map.get(id).cloned())
+                .collect();
 
             download_clients.push(SyncedProwlarrDownloadClient {
                 name: raw.name,
@@ -372,6 +379,7 @@ impl ProwlarrClient {
                 anime_category,
                 add_paused,
                 priority: raw.priority.clamp(1, 50),
+                prowlarr_remote_labels,
             });
         }
 

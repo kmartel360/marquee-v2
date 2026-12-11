@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use moka::future::Cache;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
@@ -165,7 +166,7 @@ pub struct JobEngine {
     events: EventBus,
     notify: Arc<Notify>,
     active_cancellations: Arc<RwLock<HashMap<JobId, CancellationToken>>>,
-    pending_cancellations: Arc<RwLock<HashSet<JobId>>>,
+    pending_cancellations: Cache<JobId, ()>,
     handlers: Arc<RwLock<HashMap<String, Arc<dyn JobHandler>>>>,
 }
 
@@ -176,7 +177,10 @@ impl JobEngine {
             events,
             notify: Arc::new(Notify::new()),
             active_cancellations: Arc::new(RwLock::new(HashMap::new())),
-            pending_cancellations: Arc::new(RwLock::new(HashSet::new())),
+            pending_cancellations: Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(StdDuration::from_secs(60))
+                .build(),
             handlers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -391,16 +395,10 @@ impl JobEngine {
         } else if updated.state == JobState::Running.as_str() {
             // Close the window between `claim_next` committing `running` and `execute_claimed_job`
             // inserting its `CancellationToken`.
-            {
-                let mut pending = self.pending_cancellations.write().await;
-                if pending.len() >= 1024 {
-                    pending.clear();
-                }
-                pending.insert(id);
-            }
+            self.pending_cancellations.insert(id, ()).await;
             if let Some(token) = self.active_cancellations.read().await.get(&id) {
                 token.cancel();
-                self.pending_cancellations.write().await.remove(&id);
+                self.pending_cancellations.invalidate(&id).await;
             } else {
                 // Re-verify DB state so a concurrent completion does not strand `id`.
                 let still_running = jobs::Entity::find_by_id(id.as_i64())
@@ -408,7 +406,7 @@ impl JobEngine {
                     .await?
                     .is_some_and(|r| r.state == JobState::Running.as_str());
                 if !still_running {
-                    self.pending_cancellations.write().await.remove(&id);
+                    self.pending_cancellations.invalidate(&id).await;
                 }
             }
         }
@@ -533,11 +531,8 @@ impl JobEngine {
 
         let recovered = recovered_ids.len() as u64;
         if !recovered_ids.is_empty() {
-            {
-                let mut pending = self.pending_cancellations.write().await;
-                for jid in &recovered_ids {
-                    pending.remove(jid);
-                }
+            for jid in &recovered_ids {
+                self.pending_cancellations.invalidate(jid).await;
             }
             tracing::warn!(recovered, "recovered stale running jobs");
             self.notify.notify_one();
@@ -709,7 +704,7 @@ impl JobEngine {
             .write()
             .await
             .insert(job_id, cancel.clone());
-        if self.pending_cancellations.write().await.remove(&job_id) {
+        if self.pending_cancellations.remove(&job_id).await.is_some() {
             cancel.cancel();
         }
 
@@ -798,7 +793,7 @@ impl JobEngine {
 
         heartbeat_handle.abort();
         self.active_cancellations.write().await.remove(&job_id);
-        self.pending_cancellations.write().await.remove(&job_id);
+        self.pending_cancellations.invalidate(&job_id).await;
 
         let duration_ms = started.elapsed().as_millis() as i64;
         let finished_at = Utc::now().fixed_offset();

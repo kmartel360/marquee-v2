@@ -6,6 +6,7 @@ pub use bad_groups::{
     BadGroupsFeedOverrides, BadGroupsFetchResult, DICTIONARRY_BANNED_GROUPS_URL,
     TRASH_BAD_DUAL_URL, TRASH_LQ_URL, extract_groups_from_custom_body,
     extract_groups_from_dictionarry_yaml, extract_groups_from_trash_json, fetch_bad_groups_feed,
+    fetch_bad_groups_feed_with_resilience,
 };
 pub use seadex::{
     DEFAULT_SEADEX_BASE_URL, SeaDexClient, SeaDexEntry, SeaDexRelease, match_release_to_seadex,

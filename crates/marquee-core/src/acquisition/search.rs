@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use marquee_db::entities::{
-    download_blocklist, episodes, indexers, media_aliases, media_external_ids, media_file_episodes,
-    media_files, media_items, version_target_episodes, version_target_tags, version_targets,
+    download_blocklist, episodes, indexer_tags, indexers, media_aliases, media_external_ids,
+    media_file_episodes, media_files, media_items, version_target_episodes, version_target_tags,
+    version_targets,
 };
 use marquee_domain::parser::{ParsedRelease, parse_release_name};
 use marquee_domain::quality::release_profiles::evaluate_release_profiles;
@@ -30,6 +31,15 @@ use crate::error::CoreError;
 
 use super::grab::{GrabOutcome, GrabReleaseRequest};
 use super::{AcquisitionService, classify_indexer_error};
+
+/// Arr-style indexer tag routing: untagged indexers apply to all targets; tagged indexers
+/// only apply to targets that share at least one tag.
+pub(crate) fn indexer_matches_target_tags(indexer_tags: &[TagId], target_tags: &[TagId]) -> bool {
+    if indexer_tags.is_empty() {
+        return true;
+    }
+    indexer_tags.iter().any(|t| target_tags.contains(t))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvaluatedReleaseView {
@@ -188,11 +198,32 @@ impl AcquisitionService {
                 idx_q = idx_q.filter(indexers::Column::EnableAutomaticSearch.eq(true));
             }
             let all_enabled = idx_q.all(conn).await?;
+            let mut idx_tags_map: HashMap<i64, Vec<TagId>> = HashMap::new();
+            if !all_enabled.is_empty() {
+                let idx_ids: Vec<i64> = all_enabled.iter().map(|i| i.id).collect();
+                for jt in indexer_tags::Entity::find()
+                    .filter(indexer_tags::Column::IndexerId.is_in(idx_ids))
+                    .all(conn)
+                    .await?
+                {
+                    idx_tags_map
+                        .entry(jt.indexer_id)
+                        .or_default()
+                        .push(TagId::new(jt.tag_id));
+                }
+            }
             let eligible_indexers: Vec<indexers::Model> = all_enabled
                 .into_iter()
                 .filter(|idx| {
                     idx.backoff_until
                         .is_none_or(|dt| dt.with_timezone(&Utc) <= now)
+                })
+                .filter(|idx| {
+                    let itags = idx_tags_map
+                        .get(&idx.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    indexer_matches_target_tags(itags, &tag_ids)
                 })
                 .collect();
 
@@ -521,6 +552,7 @@ impl AcquisitionService {
         let now = Utc::now();
         let (
             rss_indexers,
+            tags_by_indexer,
             targets,
             items_by_id,
             alias_map,
@@ -621,6 +653,19 @@ impl AcquisitionService {
                 ext_ids_by_item.insert(iid, parsed_ext);
             }
 
+            let mut tags_by_indexer: HashMap<i64, Vec<TagId>> = HashMap::new();
+            let rss_idx_ids: Vec<i64> = rss_indexers.iter().map(|i| i.id).collect();
+            for jt in indexer_tags::Entity::find()
+                .filter(indexer_tags::Column::IndexerId.is_in(rss_idx_ids))
+                .all(conn)
+                .await?
+            {
+                tags_by_indexer
+                    .entry(jt.indexer_id)
+                    .or_default()
+                    .push(TagId::new(jt.tag_id));
+            }
+
             let mut tags_by_target: HashMap<i64, Vec<TagId>> = HashMap::new();
             for jt in version_target_tags::Entity::find()
                 .filter(version_target_tags::Column::VersionTargetId.is_in(target_ids))
@@ -661,6 +706,7 @@ impl AcquisitionService {
 
             (
                 rss_indexers,
+                tags_by_indexer,
                 targets,
                 items_by_id,
                 alias_map,
@@ -846,6 +892,13 @@ impl AcquisitionService {
                             .get(&target.id)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
+                        let idx_tags = tags_by_indexer
+                            .get(&idx_row.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if !indexer_matches_target_tags(idx_tags, tag_ids) {
+                            continue;
+                        }
                         if !evaluate_release_profiles(
                             &rel.title,
                             Some(IndexerId::new(idx_row.id)),

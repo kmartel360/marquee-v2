@@ -69,10 +69,8 @@ impl PlexDiscoveryStore {
         if session.user_id != user_id {
             return None;
         }
-        if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(server_tok) = session.server_tokens.get(mid)
-        {
-            return Some(server_tok.clone());
+        if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return session.server_tokens.get(mid).cloned();
         }
         Some(session.account_auth_token)
     }
@@ -596,4 +594,46 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_token_does_not_fallback_to_account_token_for_unknown_machine_id() {
+        let store = PlexDiscoveryStore::new();
+        let mut server_tokens = HashMap::new();
+        server_tokens.insert("machine-1".to_string(), "server-scoped-token".to_string());
+        store
+            .sessions
+            .insert(
+                "disc-1".to_string(),
+                DiscoveredPlexSession {
+                    user_id: "user-a".to_string(),
+                    account_auth_token: "full-account-token".to_string(),
+                    client_identifier: "marquee-test".to_string(),
+                    api_base_url: "https://plex.tv".to_string(),
+                    server_tokens,
+                },
+            )
+            .await;
+
+        assert_eq!(
+            store.resolve_token("user-a", "disc-1", Some("machine-1")).await.as_deref(),
+            Some("server-scoped-token")
+        );
+        assert_eq!(
+            store.resolve_token("user-a", "disc-1", Some("unknown-machine")).await,
+            None
+        );
+        assert_eq!(
+            store.resolve_token("user-a", "disc-1", None).await.as_deref(),
+            Some("full-account-token")
+        );
+        assert_eq!(
+            store.resolve_token("user-b", "disc-1", Some("machine-1")).await,
+            None
+        );
+    }
 }

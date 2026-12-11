@@ -32,7 +32,7 @@ use marquee_integrations::media_servers::{
 
 use crate::auth::{AuthPrincipal, AuthService, record_audit_tx};
 use crate::crypto::{SecretKey, generate_opaque_token};
-use crate::error::CoreError;
+use crate::error::{CoreError, is_unique_violation};
 use crate::settings::SettingsService;
 
 const MEDIA_SERVER_TOKEN_AAD: &[u8] = b"marquee:media_server:api_token";
@@ -477,27 +477,26 @@ impl ExternalAuthService {
             .await
             .map_err(|e| CoreError::External(format!("Invalid OIDC token response: {e}")))?;
 
-        // Cryptographically verify id_token whenever present (signature via jwks_uri, iss, aud, exp, nonce).
-        let verified_id_claims = if let Some(ref id_tok) = token.id_token {
-            let jwks_uri = pending.jwks_uri.as_deref().ok_or_else(|| {
-                CoreError::External(
-                    "OIDC discovery document missing jwks_uri required to verify id_token".into(),
-                )
-            })?;
-            Some(
-                self.verify_oidc_id_token(
-                    &client,
-                    jwks_uri,
-                    id_tok,
-                    &pending.expected_issuer,
-                    cfg.oidc.client_id.trim(),
-                    &pending.nonce,
-                )
-                .await?,
+        // Per OpenID Connect Core 1.0 §3.1.3.3, an id_token is required in the Authorization Code flow
+        // and must be cryptographically verified (JWKS signature, iss, aud, exp, nonce).
+        let id_tok = token.id_token.as_deref().ok_or_else(|| {
+            CoreError::Unauthorized("OIDC provider did not return an id_token".into())
+        })?;
+        let jwks_uri = pending.jwks_uri.as_deref().ok_or_else(|| {
+            CoreError::External(
+                "OIDC discovery document missing jwks_uri required to verify id_token".into(),
             )
-        } else {
-            None
-        };
+        })?;
+        let id_claims = self
+            .verify_oidc_id_token(
+                &client,
+                jwks_uri,
+                id_tok,
+                &pending.expected_issuer,
+                cfg.oidc.client_id.trim(),
+                &pending.nonce,
+            )
+            .await?;
 
         let claims: OidcClaims = if let Some(ref userinfo_url) = pending.userinfo_endpoint {
             reject_cloud_metadata_url(userinfo_url)
@@ -519,29 +518,23 @@ impl ExternalAuthService {
             let mut ui_claims: OidcClaims = read_limited_json(ui_res, DEFAULT_MAX_RESPONSE_BYTES)
                 .await
                 .map_err(|e| CoreError::External(format!("Invalid OIDC userinfo JSON: {e}")))?;
-            if let Some(id_claims) = verified_id_claims {
-                if ui_claims.sub != id_claims.sub {
-                    return Err(CoreError::Unauthorized(
-                        "OIDC userinfo subject does not match verified id_token subject".into(),
-                    ));
-                }
-                if ui_claims.preferred_username.is_none() {
-                    ui_claims.preferred_username = id_claims.preferred_username;
-                }
-                if ui_claims.name.is_none() {
-                    ui_claims.name = id_claims.name;
-                }
-                if ui_claims.email.is_none() {
-                    ui_claims.email = id_claims.email;
-                }
+            if ui_claims.sub != id_claims.sub {
+                return Err(CoreError::Unauthorized(
+                    "OIDC userinfo subject does not match verified id_token subject".into(),
+                ));
+            }
+            if ui_claims.preferred_username.is_none() {
+                ui_claims.preferred_username = id_claims.preferred_username;
+            }
+            if ui_claims.name.is_none() {
+                ui_claims.name = id_claims.name;
+            }
+            if ui_claims.email.is_none() {
+                ui_claims.email = id_claims.email;
             }
             ui_claims
-        } else if let Some(id_claims) = verified_id_claims {
-            id_claims
         } else {
-            return Err(CoreError::External(
-                "OIDC provider returned neither userinfo_endpoint nor id_token".into(),
-            ));
+            id_claims
         };
 
         let username = claims
@@ -1273,6 +1266,9 @@ impl ExternalAuthService {
         &self,
         raw_provider: &str,
         input: GrantExternalUserInput,
+        actor_id: Option<UserId>,
+        ip: Option<String>,
+        user_agent: Option<String>,
     ) -> Result<ExternalLinkedUserView, CoreError> {
         let provider = normalize_external_provider(raw_provider)?;
         let external_id = input.external_id.trim().to_string();
@@ -1291,6 +1287,7 @@ impl ExternalAuthService {
             .map(str::to_string);
         let mode = input.mode.trim().to_ascii_lowercase();
         let now = Utc::now().fixed_offset();
+        let actor_str = actor_id.map(|u| u.to_string());
 
         let meta_json = serde_json::to_string(&json!({
             "username": external_username,
@@ -1298,7 +1295,7 @@ impl ExternalAuthService {
         }))
         .ok();
 
-        let (user_id, username, email, role_names) = self
+        let (user_id, username, email, role_names, reassigned_from) = self
             .db
             .write_tx(|tx| {
                 let external_id = external_id.clone();
@@ -1308,6 +1305,9 @@ impl ExternalAuthService {
                 let marquee_user_id = input.marquee_user_id.clone();
                 let role_opt = input.role.clone();
                 let meta_json = meta_json.clone();
+                let actor_str = actor_str.clone();
+                let ip = ip.clone();
+                let ua = user_agent.clone();
                 Box::pin(async move {
                     let target_user = if mode == "link" {
                         let uid = marquee_user_id
@@ -1352,6 +1352,7 @@ impl ExternalAuthService {
                             base
                         };
                         let mut candidate = base.clone();
+                        let mut found_free = false;
                         for suffix in 1..=20 {
                             let taken = users::Entity::find()
                                 .filter(users::Column::Username.eq(&candidate))
@@ -1359,23 +1360,35 @@ impl ExternalAuthService {
                                 .await?
                                 .is_some();
                             if !taken {
+                                found_free = true;
                                 break;
                             }
                             candidate = format!("{base}_{suffix}");
                         }
-                        let new_uid = Uuid::new_v4().to_string();
+                        if !found_free {
+                            let short = &Uuid::new_v4().simple().to_string()[..8];
+                            candidate = format!("{base}_{short}");
+                        }
+                        let new_uid = UserId::new_v7().to_string();
                         let created = users::ActiveModel {
-                            id: Set(new_uid.clone()),
+                            id: Set(new_uid),
                             username: Set(candidate),
                             email: Set(external_email.clone()),
                             password_hash: Set(None),
                             disabled: Set(false),
+                            preferences_json: Set("{}".to_string()),
                             created_at: Set(now),
                             updated_at: Set(now),
-                            ..Default::default()
                         }
                         .insert(tx)
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            if is_unique_violation(&e) {
+                                CoreError::Conflict("Username or email already exists".into())
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
 
                         user_roles::ActiveModel {
                             user_id: Set(created.id.clone()),
@@ -1393,12 +1406,20 @@ impl ExternalAuthService {
                         ));
                     };
 
+                    let mut reassigned_from: Option<String> = None;
                     if let Some(existing_ident) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(provider))
                         .filter(user_identities::Column::ProviderSubject.eq(&external_id))
                         .one(tx)
                         .await?
                     {
+                        if existing_ident.user_id != target_user.id {
+                            sessions::Entity::delete_many()
+                                .filter(sessions::Column::UserId.eq(&existing_ident.user_id))
+                                .exec(tx)
+                                .await?;
+                            reassigned_from = Some(existing_ident.user_id.clone());
+                        }
                         let mut active: user_identities::ActiveModel = existing_ident.into();
                         active.user_id = Set(target_user.id.clone());
                         active.metadata_json = Set(meta_json);
@@ -1431,12 +1452,17 @@ impl ExternalAuthService {
 
                     record_audit_tx(
                         tx,
-                        None,
+                        actor_str.as_deref(),
                         &format!("auth.{provider}_access_granted"),
-                        Some("user"),
-                        Some(&target_user.id),
-                        None,
-                        Some(json!({ "provider": provider, "external_id": external_id, "mode": mode })),
+                        Some(provider),
+                        ip.as_deref(),
+                        ua.as_deref(),
+                        Some(json!({
+                            "provider": provider,
+                            "external_id": external_id,
+                            "mode": mode,
+                            "target_user_id": target_user.id,
+                        })),
                     )
                     .await?;
 
@@ -1445,10 +1471,17 @@ impl ExternalAuthService {
                         target_user.username,
                         target_user.email,
                         role_names,
+                        reassigned_from,
                     ))
                 })
             })
             .await?;
+
+        if let Some(prev_uid_str) = reassigned_from
+            && let Ok(prev_uid) = prev_uid_str.parse::<UserId>()
+        {
+            self.auth.sessions().invalidate_user(prev_uid).await;
+        }
 
         Ok(ExternalLinkedUserView {
             provider: provider.to_string(),
@@ -1471,12 +1504,20 @@ impl ExternalAuthService {
         &self,
         raw_provider: &str,
         external_id: &str,
+        actor_id: Option<UserId>,
+        ip: Option<String>,
+        user_agent: Option<String>,
     ) -> Result<(), CoreError> {
         let provider = normalize_external_provider(raw_provider)?;
         let subject = external_id.trim().to_string();
-        self.db
+        let actor_str = actor_id.map(|u| u.to_string());
+        let revoked_uid = self
+            .db
             .write_tx(|tx| {
                 let subject = subject.clone();
+                let actor_str = actor_str.clone();
+                let ip = ip.clone();
+                let ua = user_agent.clone();
                 Box::pin(async move {
                     let Some(existing) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(provider))
@@ -1492,20 +1533,33 @@ impl ExternalAuthService {
                     user_identities::Entity::delete_by_id(existing.id)
                         .exec(tx)
                         .await?;
+                    sessions::Entity::delete_many()
+                        .filter(sessions::Column::UserId.eq(&uid))
+                        .exec(tx)
+                        .await?;
                     record_audit_tx(
                         tx,
-                        None,
+                        actor_str.as_deref(),
                         &format!("auth.{provider}_access_revoked"),
-                        Some("user"),
-                        Some(&uid),
-                        None,
-                        Some(json!({ "provider": provider, "external_id": subject })),
+                        Some(provider),
+                        ip.as_deref(),
+                        ua.as_deref(),
+                        Some(json!({
+                            "provider": provider,
+                            "external_id": subject,
+                            "target_user_id": uid,
+                        })),
                     )
                     .await?;
-                    Ok::<_, CoreError>(())
+                    Ok::<String, CoreError>(uid)
                 })
             })
-            .await
+            .await?;
+
+        if let Ok(parsed_uid) = revoked_uid.parse::<UserId>() {
+            self.auth.sessions().invalidate_user(parsed_uid).await;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1596,7 +1650,14 @@ impl ExternalAuthService {
                         updated_at: Set(now),
                     }
                     .insert(tx)
-                    .await?;
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict("Username or email already exists".into())
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })?;
 
                     user_identities::ActiveModel {
                         user_id: Set(new_uid.to_string()),

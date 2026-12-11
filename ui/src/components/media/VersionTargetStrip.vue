@@ -3,7 +3,6 @@ import { computed, reactive, ref, watch } from 'vue';
 import {
   Eye,
   EyeOff,
-  FolderOpen,
   FolderSync,
   Loader2,
   Pencil,
@@ -330,30 +329,11 @@ async function toggleActiveMonitor(): Promise<void> {
           v-if="activeTarget"
           class="border border-border bg-bg rounded-ui p-3.5 space-y-3"
         >
-          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
-            <div class="min-w-0 space-y-1">
-              <div class="flex items-center gap-1.5 text-xs text-muted">
-                <FolderOpen class="h-3.5 w-3.5 shrink-0 text-subtle" aria-hidden="true" />
-                <span class="font-mono break-all text-fg">{{ activeTarget.summary.folder_path }}</span>
-              </div>
-              <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted">
-                <span v-if="activeTarget.summary.edition" class="px-1.5 py-0.5 border border-border bg-card rounded-chip">
-                  Edition: {{ activeTarget.summary.edition }}
-                </span>
-                <span class="px-1.5 py-0.5 border border-border bg-card rounded-chip">
-                  {{ activeTarget.summary.file_count }} {{ activeTarget.summary.file_count === 1 ? 'file' : 'files' }}
-                </span>
-                <span
-                  v-for="tid in activeTarget.summary.tag_ids"
-                  :key="String(tid)"
-                  class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
-                >
-                  #{{ tagNameMap[String(tid)] ?? tid }}
-                </span>
-              </div>
-            </div>
-
-            <div v-if="canManage" class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div
+            v-if="canManage || activeTarget.summary.edition || activeTarget.summary.tag_ids.length > 0"
+            class="flex flex-wrap items-center justify-between gap-2.5 min-w-0"
+          >
+            <div v-if="canManage" class="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 class="btn btn-sm"
@@ -363,7 +343,7 @@ async function toggleActiveMonitor(): Promise<void> {
                 <Loader2 v-if="togglingMonitor" class="h-3.5 w-3.5 animate-spin" />
                 <Eye v-else-if="activeTarget.summary.monitored" class="h-3.5 w-3.5 text-ok" />
                 <EyeOff v-else class="h-3.5 w-3.5 text-subtle" />
-                <span>{{ activeTarget.summary.monitored ? 'Monitored' : 'Paused' }}</span>
+                <span>{{ activeTarget.summary.monitored ? 'Monitored' : 'Unmonitored' }}</span>
               </button>
 
               <button
@@ -415,6 +395,22 @@ async function toggleActiveMonitor(): Promise<void> {
               >
                 <Trash2 class="h-3.5 w-3.5" />
               </button>
+            </div>
+
+            <div
+              v-if="activeTarget.summary.edition || activeTarget.summary.tag_ids.length > 0"
+              class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted"
+            >
+              <span v-if="activeTarget.summary.edition" class="px-1.5 py-0.5 border border-border bg-card rounded-chip">
+                Edition: {{ activeTarget.summary.edition }}
+              </span>
+              <span
+                v-for="tid in activeTarget.summary.tag_ids"
+                :key="String(tid)"
+                class="px-1.5 py-0.5 border border-border bg-obi text-fg rounded-chip"
+              >
+                #{{ tagNameMap[String(tid)] ?? tid }}
+              </span>
             </div>
           </div>
 

@@ -275,19 +275,22 @@ impl QualityProfile {
     ///
     /// Simple Lifecycle Mode profiles do not expose a user-configurable CF score cutoff and only
     /// award small preference bonuses (historically seeded with `10000` from TRaSH defaults), so
-    /// once the target quality tier is met they should be considered cutoff-met (`0`), except for
-    /// the anime `dual_audio` preset which explicitly targets a `+2000` Dual Audio upgrade.
+    /// once the target quality tier is met they should be considered cutoff-met (`0`), except for:
+    /// - SeaDex-enabled Simple profiles (`prefer_seadex` or `archival_bd`), which target SeaDex
+    ///   Best (`+3000`);
+    /// - Anime `dual_audio` without SeaDex preference, which targets Dual Audio (`+2000`).
     ///
     /// In Custom Format Mode, if no positive Custom Format scores are configured on the profile,
     /// an unreachable positive `cutoff_format_score` is also clamped to `0`.
     pub fn effective_cutoff_format_score(&self) -> i32 {
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
-            if simple_cfg
-                .anime_preset
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|p| p.eq_ignore_ascii_case("dual_audio"))
+            let preset = simple_cfg.anime_preset.as_deref().map(str::trim);
+            if simple_cfg.prefer_seadex
+                || preset.is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"))
             {
+                return 3000;
+            }
+            if preset.is_some_and(|p| p.eq_ignore_ascii_case("dual_audio")) {
                 return 2000;
             }
             return 0;
@@ -1009,6 +1012,8 @@ pub fn resolve_quality_name(parsed: &ParsedRelease) -> String {
         ("480p", _) => "SD".to_string(),
         (_, "BluRay") => "Bluray-1080p".to_string(),
         (_, "WEB-DL") => "WEBDL-1080p".to_string(),
+        (_, "WEBRip") => "WEBRip-1080p".to_string(),
+        (_, "HDTV") => "HDTV-720p".to_string(),
         _ => "SD".to_string(),
     }
 }
@@ -1128,24 +1133,77 @@ mod tests {
         let dual_cfg = SimpleProfileConfig::for_anime_preset("dual_audio").unwrap();
         let anime_prof = QualityProfile {
             cutoff_quality: "Bluray-1080p".to_string(),
-            simple_config: Some(dual_cfg),
-            ..base
+            simple_config: Some(dual_cfg.clone()),
+            ..base.clone()
         };
-        assert_eq!(anime_prof.effective_cutoff_format_score(), 2000);
+        assert_eq!(anime_prof.effective_cutoff_format_score(), 3000);
+
+        let dual_no_seadex = QualityProfile {
+            cutoff_quality: "Bluray-1080p".to_string(),
+            simple_config: Some(SimpleProfileConfig {
+                prefer_seadex: false,
+                ..dual_cfg
+            }),
+            ..base.clone()
+        };
+        assert_eq!(dual_no_seadex.effective_cutoff_format_score(), 2000);
 
         let subbed = score_release_with_context(
             "[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv",
-            &anime_prof,
+            &dual_no_seadex,
             &ruleset,
             &ScoreContext::default(),
         );
         let dual = score_release_with_context(
             "[Judas] Frieren - 01 (1080p BluRay Dual Audio) [DEF67890].mkv",
-            &anime_prof,
+            &dual_no_seadex,
             &ruleset,
             &ScoreContext::default(),
         );
-        assert!(is_upgrade(&subbed, &dual, &anime_prof).should_upgrade);
-        assert!(!is_upgrade(&dual, &dual, &anime_prof).should_upgrade);
+        assert!(is_upgrade(&subbed, &dual, &dual_no_seadex).should_upgrade);
+        assert!(!is_upgrade(&dual, &dual, &dual_no_seadex).should_upgrade);
+
+        // archival_bd / prefer_seadex must allow upgrading a regular Bluray-1080p to SeaDex Best
+        let archival_cfg = SimpleProfileConfig::for_anime_preset("archival_bd").unwrap();
+        let archival_prof = QualityProfile {
+            cutoff_quality: "Bluray-1080p".to_string(),
+            simple_config: Some(archival_cfg),
+            ..base
+        };
+        assert_eq!(archival_prof.effective_cutoff_format_score(), 3000);
+
+        let regular_bd = score_release_with_context(
+            "[GroupA] Frieren - 01 (1080p BluRay 10bit FLAC).mkv",
+            &archival_prof,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        let seadex_best = SeaDexMatch {
+            is_best: true,
+            dual_audio: false,
+            release_group: Some("GroupB".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let seadex_best_bd = score_release_with_context(
+            "[GroupB] Frieren - 01 (1080p BluRay 10bit FLAC).mkv",
+            &archival_prof,
+            &ruleset,
+            &ScoreContext {
+                seadex_match: Some(&seadex_best),
+                ..ScoreContext::default()
+            },
+        );
+        assert!(is_upgrade(&regular_bd, &seadex_best_bd, &archival_prof).should_upgrade);
+        assert!(!is_upgrade(&seadex_best_bd, &seadex_best_bd, &archival_prof).should_upgrade);
+    }
+
+    #[test]
+    fn resolve_quality_name_handles_resolutionless_webrip_and_hdtv() {
+        let webrip = crate::parser::parse_release_name("Show.S01E01.WEBRip.x264-GRP");
+        assert_eq!(resolve_quality_name(&webrip), "WEBRip-1080p");
+
+        let hdtv = crate::parser::parse_release_name("Show.S01E01.HDTV.x264-GRP");
+        assert_eq!(resolve_quality_name(&hdtv), "HDTV-720p");
     }
 }

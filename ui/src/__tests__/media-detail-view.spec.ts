@@ -14,6 +14,7 @@ const getTargetMock = vi.fn();
 const deleteTargetMock = vi.fn().mockResolvedValue(undefined);
 const interactiveSearchMock = vi.fn();
 const previewOrganizeMock = vi.fn();
+const applyOrganizeMock = vi.fn().mockResolvedValue({ job_id: '88' });
 
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
@@ -56,7 +57,7 @@ vi.mock('@/api/mediaManagement', () => ({
     recycle_bin_path: '/data/.recycle',
   }),
   previewOrganize: (...args: unknown[]) => previewOrganizeMock(...args),
-  applyOrganize: vi.fn().mockResolvedValue({ job_id: '88' }),
+  applyOrganize: (...args: unknown[]) => applyOrganizeMock(...args),
 }));
 
 vi.mock('@/api/quality', () => ({
@@ -367,6 +368,120 @@ describe('MediaDetailView', () => {
     await flushPromises();
 
     expect(deleteTargetMock).toHaveBeenCalledWith('100', { deleteFiles: false });
+    wrapper.unmount();
+  });
+
+  it('omits duplicate folder path in version targets box and uses Unmonitored instead of Paused', async () => {
+    const unmonitoredTarget = {
+      ...sampleTarget,
+      summary: { ...sampleTarget.summary, monitored: false },
+    };
+    listTargetsMock.mockResolvedValueOnce({
+      items: [unmonitoredTarget.summary],
+      total: 1,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockResolvedValueOnce(unmonitoredTarget);
+
+    const { wrapper } = await mountDetail();
+
+    expect(wrapper.text()).not.toContain('/movies/Dune (2021)');
+    expect(wrapper.text()).toContain('Dune (2021) [Remux-2160p][DV][TrueHD Atmos 7.1]-FraMeSToR.mkv');
+    expect(wrapper.text()).toContain('Unmonitored');
+    expect(wrapper.text()).not.toContain('Paused');
+    wrapper.unmount();
+  });
+
+  it('hero Organize / Rename previews and applies across all versions while per-version Organize stays scoped', async () => {
+    applyOrganizeMock.mockClear().mockResolvedValue({ job_id: '89' });
+    const secondTarget = {
+      ...sampleTarget,
+      summary: { ...sampleTarget.summary, id: '101', label: '1080p WEB' },
+      files: [
+        {
+          ...sampleTarget.files[0],
+          id: '501',
+          version_target_id: '101',
+          relative_path: 'Dune.1080p.mkv',
+        },
+      ],
+    };
+    listTargetsMock.mockResolvedValueOnce({
+      items: [sampleTarget.summary, secondTarget.summary],
+      total: 2,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockImplementation((id: string) =>
+      Promise.resolve(id === '101' ? secondTarget : sampleTarget),
+    );
+    previewOrganizeMock.mockImplementation((targetId: string) => {
+      if (targetId === '100') {
+        return Promise.resolve([
+          {
+            media_file_id: '500',
+            current_relative_path: 'Dune (2021) [Remux-2160p].mkv',
+            proposed_relative_path: 'Dune (2021) [Remux-2160p].mkv',
+            changed: false,
+          },
+        ]);
+      }
+      return Promise.resolve([
+        {
+          media_file_id: '501',
+          current_relative_path: 'Dune.1080p.mkv',
+          proposed_relative_path: 'Dune (2021) [WEBDL-1080p].mkv',
+          changed: true,
+        },
+      ]);
+    });
+
+    const { wrapper } = await mountDetail();
+
+    // Top-level Organize / Rename should check both versions
+    const heroOrganizeBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Organize / Rename'));
+    expect(heroOrganizeBtn).toBeDefined();
+    await heroOrganizeBtn!.trigger('click');
+    await flushPromises();
+
+    expect(previewOrganizeMock).toHaveBeenCalledWith('100');
+    expect(previewOrganizeMock).toHaveBeenCalledWith('101');
+    expect(document.body.textContent).toContain('All 2 versions');
+    expect(document.body.textContent).toContain('Dune (2021) [WEBDL-1080p].mkv');
+
+    const applyBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Apply Rename (1)'),
+    );
+    expect(applyBtn).toBeDefined();
+    applyBtn!.click();
+    await flushPromises();
+
+    // Only target 101 had a changed file
+    expect(applyOrganizeMock).toHaveBeenCalledTimes(1);
+    expect(applyOrganizeMock).toHaveBeenCalledWith('101');
+
+    // Close drawer, then click per-version Organize in VersionTargetStrip (active target 100)
+    const closeBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Close',
+    );
+    closeBtn!.click();
+    await flushPromises();
+
+    previewOrganizeMock.mockClear();
+    const versionOrganizeBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().trim() === 'Organize');
+    expect(versionOrganizeBtn).toBeDefined();
+    await versionOrganizeBtn!.trigger('click');
+    await flushPromises();
+
+    expect(previewOrganizeMock).toHaveBeenCalledTimes(1);
+    expect(previewOrganizeMock).toHaveBeenCalledWith('100');
     wrapper.unmount();
   });
 });

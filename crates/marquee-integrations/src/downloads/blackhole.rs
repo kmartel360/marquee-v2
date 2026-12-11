@@ -329,8 +329,11 @@ pub async fn fetch_queue(
     if !completed_is_dir {
         bail!("Blackhole completed folder does not exist: {completed_raw}");
     }
+    let completed_canonical = tokio::fs::canonicalize(completed_dir)
+        .await
+        .with_context(|| format!("Failed to canonicalize completed folder {completed_raw}"))?;
 
-    let mut entries = tokio::fs::read_dir(completed_dir)
+    let mut entries = tokio::fs::read_dir(&completed_canonical)
         .await
         .with_context(|| format!("Failed to read completed folder {completed_raw}"))?;
     let mut items = Vec::new();
@@ -352,11 +355,27 @@ pub async fn fetch_queue(
         }
 
         let path = entry.path();
-        let size_bytes = entry
-            .metadata()
-            .await
-            .map(|m| if m.is_file() { m.len() } else { 0 })
-            .unwrap_or(0);
+        let Ok(sym_meta) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            tracing::warn!(
+                path = %path.display(),
+                "ignoring symlink inside Blackhole completed folder"
+            );
+            continue;
+        }
+        let Ok(resolved) = tokio::fs::canonicalize(&path).await else {
+            continue;
+        };
+        if !resolved.starts_with(&completed_canonical) || resolved == completed_canonical {
+            tracing::warn!(
+                path = %path.display(),
+                "ignoring entry resolving outside Blackhole completed folder"
+            );
+            continue;
+        }
+        let size_bytes = if sym_meta.is_file() { sym_meta.len() } else { 0 };
 
         items.push(QueueItem {
             client_id: client_id.to_string(),
@@ -379,7 +398,7 @@ pub async fn fetch_queue(
             is_metadata_stalled: false,
             is_stalled: false,
             seeder_count: None,
-            remote_output_path: Some(path.to_string_lossy().to_string()),
+            remote_output_path: Some(resolved.to_string_lossy().to_string()),
             mapped_output_path: None,
             error_message: None,
         });
@@ -448,5 +467,34 @@ mod tests {
         let stem = sanitize_filename_stem(&"あ".repeat(100));
         assert!(stem.len() <= 180);
         assert!(!stem.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_queue_skips_symlinks_inside_completed_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let watch = tmp.path().join("watch");
+        let completed = tmp.path().join("completed");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&watch).unwrap();
+        std::fs::create_dir_all(&completed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let real_file = completed.join("Real.Movie.2026.mkv");
+        std::fs::write(&real_file, b"video").unwrap();
+        std::os::unix::fs::symlink(&outside, completed.join("Evil.Symlink")).unwrap();
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: watch.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: Some(completed.to_string_lossy().to_string()),
+        };
+
+        let items = fetch_queue(&conn, "1", "bh").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Real.Movie.2026.mkv");
     }
 }

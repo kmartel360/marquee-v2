@@ -17,7 +17,7 @@ use marquee_domain::parser::{
     is_anime_extra_filename, is_video_file, parse_release_name,
 };
 use marquee_domain::{
-    EpisodeId, EpisodeOrdering, ExternalIdProvider, LibraryId, MediaFileId, MediaItemId, MediaType,
+    EpisodeId, EpisodeOrdering, ExternalIdProvider, LibraryId, MediaItemId, MediaType,
     MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, ScanProfileMode,
     SeriesType, SourceKind, VersionTargetId,
 };
@@ -363,15 +363,17 @@ impl ScannerService {
             let mut file_ep_map: HashMap<i64, Vec<EpisodeId>> = HashMap::new();
             if !existing_files.is_empty() {
                 let fids: Vec<i64> = existing_files.iter().map(|f| f.id).collect();
-                let joins = media_file_episodes::Entity::find()
-                    .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
-                    .all(conn)
-                    .await?;
-                for j in joins {
-                    file_ep_map
-                        .entry(j.media_file_id)
-                        .or_default()
-                        .push(EpisodeId::new(j.episode_id));
+                for chunk in fids.chunks(SCAN_DB_BATCH_CHUNK) {
+                    let joins = media_file_episodes::Entity::find()
+                        .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+                        .all(conn)
+                        .await?;
+                    for j in joins {
+                        file_ep_map
+                            .entry(j.media_file_id)
+                            .or_default()
+                            .push(EpisodeId::new(j.episode_id));
+                    }
                 }
             }
             let item_episodes = if media_item.media_type != "movie" {
@@ -445,26 +447,86 @@ impl ScannerService {
 
         if !target_exists {
             if can_prune && !existing_files.is_empty() {
+                let pruned_ids: Vec<i64> = existing_files.iter().map(|e| e.id).collect();
                 let mut unmonitor_ep_ids = BTreeSet::new();
                 for existing in &existing_files {
                     if let Some(ep_ids) = file_ep_map.get(&existing.id) {
                         unmonitor_ep_ids.extend(ep_ids.iter().map(|e| e.as_i64()));
                     }
-                    self.targets
-                        .remove_media_file(MediaFileId::new(existing.id))
-                        .await?;
-                    report.files_pruned += 1;
                 }
-                if cfg.unmonitor_deleted_media && report.files_pruned > 0 {
-                    self.apply_unmonitor_deleted(
-                        target_id,
-                        &media_item.media_type,
-                        unmonitor_ep_ids,
-                        profile.as_ref(),
-                        ruleset.as_ref(),
-                    )
+                report.files_pruned = pruned_ids.len();
+
+                let now = Utc::now().fixed_offset();
+                let media_item_type = media_item.media_type.clone();
+                let unmonitor_deleted = cfg.unmonitor_deleted_media;
+                let profile_tx = profile.clone();
+                let ruleset_tx = Arc::clone(&ruleset);
+
+                self.db
+                    .write_tx(|tx| {
+                        Box::pin(async move {
+                            let Some(target_row) =
+                                version_targets::Entity::find_by_id(target_id.as_i64())
+                                    .one(tx)
+                                    .await?
+                            else {
+                                return Ok::<_, CoreError>(());
+                            };
+
+                            for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
+                                media_files::Entity::delete_many()
+                                    .filter(media_files::Column::Id.is_in(chunk.to_vec()))
+                                    .exec(tx)
+                                    .await?;
+                            }
+
+                            if unmonitor_deleted {
+                                if media_item_type == "movie" {
+                                    if target_row.monitored {
+                                        let mut active: version_targets::ActiveModel =
+                                            target_row.into();
+                                        active.monitored = Set(false);
+                                        active.updated_at = Set(now);
+                                        active.update(tx).await?;
+                                    }
+                                } else if !unmonitor_ep_ids.is_empty() {
+                                    let ep_vec: Vec<i64> = unmonitor_ep_ids.into_iter().collect();
+                                    for chunk in ep_vec.chunks(SCAN_DB_BATCH_CHUNK) {
+                                        version_target_episodes::Entity::update_many()
+                                            .col_expr(
+                                                version_target_episodes::Column::Monitored,
+                                                Expr::value(false),
+                                            )
+                                            .filter(
+                                                version_target_episodes::Column::VersionTargetId
+                                                    .eq(target_row.id),
+                                            )
+                                            .filter(
+                                                version_target_episodes::Column::EpisodeId
+                                                    .is_in(chunk.to_vec()),
+                                            )
+                                            .exec(tx)
+                                            .await?;
+                                    }
+                                }
+                            }
+
+                            recompute_target_rollups(
+                                tx,
+                                target_id,
+                                profile_tx.as_ref(),
+                                Some(ruleset_tx.as_ref()),
+                            )
+                            .await?;
+                            Ok(())
+                        })
+                    })
                     .await?;
-                }
+
+                self.events.publish(DomainEvent::MediaUpdated {
+                    media_item_id: MediaItemId::new(media_item.id),
+                    reason: "scan.target_pruned".to_string(),
+                });
             }
             return Ok(report);
         }
@@ -806,16 +868,18 @@ impl ScannerService {
                                     let still_covered: HashSet<i64> = if remaining_ids.is_empty() {
                                         HashSet::new()
                                     } else {
-                                        media_file_episodes::Entity::find()
-                                            .filter(
-                                                media_file_episodes::Column::MediaFileId
-                                                    .is_in(remaining_ids),
-                                            )
-                                            .all(tx)
-                                            .await?
-                                            .into_iter()
-                                            .map(|j| j.episode_id)
-                                            .collect()
+                                        let mut covered = HashSet::new();
+                                        for chunk in remaining_ids.chunks(SCAN_DB_BATCH_CHUNK) {
+                                            let rows = media_file_episodes::Entity::find()
+                                                .filter(
+                                                    media_file_episodes::Column::MediaFileId
+                                                        .is_in(chunk.to_vec()),
+                                                )
+                                                .all(tx)
+                                                .await?;
+                                            covered.extend(rows.into_iter().map(|j| j.episode_id));
+                                        }
+                                        covered
                                     };
                                     let to_unmonitor: Vec<i64> = pruned_ep_ids
                                         .into_iter()
@@ -1773,111 +1837,39 @@ impl ScannerService {
             .await?;
         Ok(Some((item.id, false)))
     }
+}
 
-    async fn apply_unmonitor_deleted(
-        &self,
-        target_id: VersionTargetId,
-        media_type: &str,
-        pruned_episode_ids: BTreeSet<i64>,
-        profile: Option<&marquee_domain::quality::QualityProfile>,
-        ruleset: &marquee_domain::quality::CompiledRuleset,
-    ) -> Result<(), CoreError> {
-        let media_type = media_type.to_string();
-        let profile = profile.cloned();
-        let ruleset = ruleset.clone();
-        let now = Utc::now().fixed_offset();
+const MAX_JOB_RESULT_PREVIEW_ITEMS: usize = 50;
 
-        let modified_item = self
-            .db
-            .write_tx(|tx| {
-                let media_type = media_type.clone();
-                let pruned_episode_ids = pruned_episode_ids.clone();
-                let profile = profile.clone();
-                let ruleset = ruleset.clone();
-                Box::pin(async move {
-                    let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Ok::<Option<MediaItemId>, CoreError>(None);
-                    };
-
-                    let mut changed = false;
-                    let remaining_files = media_files::Entity::find()
-                        .filter(media_files::Column::VersionTargetId.eq(target.id))
-                        .all(tx)
-                        .await?;
-
-                    if media_type == "movie" {
-                        if remaining_files.is_empty() && target.monitored {
-                            let mut active: version_targets::ActiveModel = target.clone().into();
-                            active.monitored = Set(false);
-                            active.updated_at = Set(now);
-                            active.update(tx).await?;
-                            changed = true;
-                        }
-                    } else if !pruned_episode_ids.is_empty() {
-                        let remaining_ids: Vec<i64> = remaining_files.iter().map(|f| f.id).collect();
-                        let still_covered: HashSet<i64> = if remaining_ids.is_empty() {
-                            HashSet::new()
-                        } else {
-                            media_file_episodes::Entity::find()
-                                .filter(
-                                    media_file_episodes::Column::MediaFileId.is_in(remaining_ids),
-                                )
-                                .all(tx)
-                                .await?
-                                .into_iter()
-                                .map(|j| j.episode_id)
-                                .collect()
-                        };
-
-                        for ep_id in pruned_episode_ids {
-                            if still_covered.contains(&ep_id) {
-                                continue;
-                            }
-                            if let Some(vte) = version_target_episodes::Entity::find()
-                                .filter(
-                                    version_target_episodes::Column::VersionTargetId.eq(target.id),
-                                )
-                                .filter(version_target_episodes::Column::EpisodeId.eq(ep_id))
-                                .one(tx)
-                                .await?
-                                && vte.monitored
-                            {
-                                let mut active: version_target_episodes::ActiveModel = vte.into();
-                                active.monitored = Set(false);
-                                active.update(tx).await?;
-                                changed = true;
-                            }
-                        }
-                    }
-
-                    if changed {
-                        recompute_target_rollups(
-                            tx,
-                            target_id,
-                            profile.as_ref(),
-                            Some(&ruleset),
-                        )
-                        .await?;
-                        Ok(Some(MediaItemId::new(target.media_item_id)))
-                    } else {
-                        Ok(None)
-                    }
-                })
-            })
-            .await?;
-
-        if let Some(mid) = modified_item {
-            self.events.publish(DomainEvent::MediaUpdated {
-                media_item_id: mid,
-                reason: "scan.unmonitored_deleted".to_string(),
-            });
-        }
-
-        Ok(())
-    }
+fn compact_scan_report_json(report: &LibraryScanReport) -> Value {
+    let unmatched_preview: Vec<&str> = report
+        .unmatched_files
+        .iter()
+        .take(MAX_JOB_RESULT_PREVIEW_ITEMS)
+        .map(|u| u.relative_path.as_str())
+        .collect();
+    let warnings_preview: Vec<&str> = report
+        .warnings
+        .iter()
+        .take(MAX_JOB_RESULT_PREVIEW_ITEMS)
+        .map(String::as_str)
+        .collect();
+    json!({
+        "library_id": report.library_id,
+        "targets_scanned": report.targets_scanned,
+        "items_discovered": report.items_discovered,
+        "tmdb_matched": report.tmdb_matched,
+        "files_scanned": report.files_scanned,
+        "files_added": report.files_added,
+        "files_updated": report.files_updated,
+        "files_unchanged": report.files_unchanged,
+        "files_probed": report.files_probed,
+        "files_pruned": report.files_pruned,
+        "unmatched_files_count": report.unmatched_files.len(),
+        "unmatched_files_preview": unmatched_preview,
+        "warnings_count": report.warnings.len(),
+        "warnings_preview": warnings_preview,
+    })
 }
 
 pub struct LibraryScanJobHandler;
@@ -1936,7 +1928,7 @@ impl JobHandler for LibraryScanJobHandler {
                 )
                 .await?;
             return Ok(Some(json!({
-                "report": report,
+                "report": compact_scan_report_json(&report),
                 "message": format!(
                     "Scanned library {} ({} discovered, {} file(s) added, {} pruned)",
                     lid, report.items_discovered, report.files_added, report.files_pruned
@@ -1971,7 +1963,7 @@ impl JobHandler for LibraryScanJobHandler {
                     Some(&ctx),
                 )
                 .await?;
-            reports.push(report);
+            reports.push(compact_scan_report_json(&report));
         }
         ctx.report_progress(total, total, Some("All enabled libraries scanned".to_string()))
             .await?;

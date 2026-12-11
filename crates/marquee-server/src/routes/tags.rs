@@ -21,6 +21,8 @@ pub struct TagResponse {
     pub id: TagId,
     pub name: String,
     pub libraries: u64,
+    pub indexers: u64,
+    pub download_clients: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -31,6 +33,8 @@ impl From<TagSummary> for TagResponse {
             id: s.id,
             name: s.name,
             libraries: s.libraries,
+            indexers: s.indexers,
+            download_clients: s.download_clients,
             total_usages: s.total_usages,
             created_at: s.created_at,
         }

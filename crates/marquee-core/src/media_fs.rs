@@ -428,6 +428,90 @@ pub fn resolve_target_dir(root_path: &Path, folder_path: &str) -> Result<PathBuf
     ensure_within_root(root_path, &joined)
 }
 
+/// Resolves the effective base directory for a target's `folder_path` inside `root_path`.
+/// For standalone movie targets where `folder_path` points to an existing regular file
+/// (e.g. `"Movie.2024.mkv"` or `"Collection/Movie.2024.mkv"`), returns `(parent_dir, true)`.
+pub fn resolve_target_base_dir(
+    root_path: &Path,
+    folder_path: &str,
+) -> Result<(PathBuf, bool), CoreError> {
+    let target_path = resolve_target_dir(root_path, folder_path)?;
+    let is_standalone_file = std::fs::symlink_metadata(&target_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if is_standalone_file {
+        let parent = target_path.parent().unwrap_or(root_path).to_path_buf();
+        let checked_parent = ensure_within_root(root_path, &parent)?;
+        Ok((checked_parent, true))
+    } else {
+        Ok((target_path, false))
+    }
+}
+
+pub(crate) fn probe_available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut cur = path.to_path_buf();
+        while !cur.exists() {
+            if !cur.pop() {
+                return None;
+            }
+        }
+        let output = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg("--")
+            .arg(&cur)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let data_line = stdout.lines().nth(1)?;
+        let cols: Vec<&str> = data_line.split_whitespace().collect();
+        let cap_idx = cols
+            .iter()
+            .position(|c| c.ends_with('%') && c[..c.len() - 1].parse::<u64>().is_ok())?;
+        if cap_idx < 3 {
+            return None;
+        }
+        let avail_kb = cols[cap_idx - 1].parse::<u64>().ok()?;
+        Some(avail_kb.saturating_mul(1024))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub fn check_minimum_free_space(
+    dest_dir: &Path,
+    minimum_free_space_mb: u64,
+    extra_required_bytes: u64,
+) -> Result<(), CoreError> {
+    if minimum_free_space_mb == 0 && extra_required_bytes == 0 {
+        return Ok(());
+    }
+    let Some(avail_bytes) = probe_available_disk_bytes(dest_dir) else {
+        return Ok(());
+    };
+    let min_bytes = minimum_free_space_mb.saturating_mul(1024 * 1024);
+    let needed_bytes = min_bytes.saturating_add(extra_required_bytes);
+    if avail_bytes < needed_bytes {
+        let avail_mb = avail_bytes / (1024 * 1024);
+        let needed_mb = needed_bytes.div_ceil(1024 * 1024);
+        return Err(CoreError::BadRequest(format!(
+            "Insufficient free disk space at '{}': {} MB available, {} MB required (minimum free space: {} MB)",
+            dest_dir.display(),
+            avail_mb,
+            needed_mb,
+            minimum_free_space_mb
+        )));
+    }
+    Ok(())
+}
+
 pub fn is_ignored_dir_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.starts_with('.') {
@@ -472,7 +556,21 @@ pub fn is_within_recycle_bin(candidate: &Path, recycle_bin: Option<&Path>) -> bo
 }
 
 fn is_cross_device_error(err: &std::io::Error) -> bool {
-    err.kind() == ErrorKind::CrossesDevices || matches!(err.raw_os_error(), Some(18) | Some(17))
+    if err.kind() == ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(18) // EXDEV
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 pub fn atomic_transfer_file(

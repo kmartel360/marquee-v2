@@ -287,6 +287,10 @@ fn resolve_trusted_client_ip(
     peer_ip: IpAddr,
     headers: &HeaderMap,
 ) -> IpAddr {
+    // SECURITY NOTE: When `TRUST_CF_CONNECTING_IP=true`, any peer in `TRUSTED_PROXIES`
+    // is trusted to supply `CF-Connecting-IP` ahead of `X-Forwarded-For`. Operators
+    // running a mixed-traffic local reverse proxy (Cloudflare + direct LAN) must strip
+    // `CF-Connecting-IP` on non-Cloudflare listeners to prevent client IP spoofing.
     if config.trust_cf_connecting_ip
         && let Some(raw_cf) = last_header_str(headers, "cf-connecting-ip")
         && let Ok(ip) = raw_cf.parse::<IpAddr>()

@@ -9,15 +9,25 @@ import {
 } from '@/api/mediaManagement';
 import { ApiClientError } from '@/lib/api';
 
+export interface OrganizeTargetScope {
+  id: string;
+  label: string;
+}
+
+interface ScopedPreviewItem extends OrganizePreviewItemResponse {
+  targetId: string;
+  targetLabel: string;
+}
+
 const props = withDefaults(
   defineProps<{
     open: boolean;
-    targetId: string | null;
-    targetLabel?: string | null;
+    targets: OrganizeTargetScope[];
+    subtitle?: string | null;
     readOnlyMode?: boolean;
   }>(),
   {
-    targetLabel: null,
+    subtitle: null,
     readOnlyMode: false,
   },
 );
@@ -31,18 +41,36 @@ const loading = ref(false);
 const applying = ref(false);
 const error = ref('');
 const feedback = ref('');
-const items = ref<OrganizePreviewItemResponse[]>([]);
+const items = ref<ScopedPreviewItem[]>([]);
 
+const multiTarget = computed(() => props.targets.length > 1);
 const changedItems = computed(() => items.value.filter((i) => i.changed));
 const unchangedCount = computed(() => items.value.length - changedItems.value.length);
+const changedTargetIds = computed(() => [...new Set(changedItems.value.map((i) => i.targetId))]);
+
+const resolvedSubtitle = computed(() => {
+  if (props.subtitle) return props.subtitle;
+  if (multiTarget.value) return `${props.targets.length} Version Targets`;
+  return props.targets[0]?.label || 'Version Target';
+});
 
 async function loadPreview(): Promise<void> {
-  if (!props.open || !props.targetId) return;
+  if (!props.open || props.targets.length === 0) return;
   loading.value = true;
   error.value = '';
   feedback.value = '';
   try {
-    items.value = await previewOrganize(props.targetId);
+    const groups = await Promise.all(
+      props.targets.map(async (target) => {
+        const list = await previewOrganize(target.id);
+        return list.map((item) => ({
+          ...item,
+          targetId: target.id,
+          targetLabel: target.label,
+        }));
+      }),
+    );
+    items.value = groups.flat();
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to preview rename plan.';
   } finally {
@@ -51,7 +79,7 @@ async function loadPreview(): Promise<void> {
 }
 
 watch(
-  () => [props.open, props.targetId],
+  () => [props.open, props.targets.map((t) => t.id).join(',')] as const,
   ([isOpen]) => {
     if (isOpen) void loadPreview();
   },
@@ -59,13 +87,18 @@ watch(
 );
 
 async function handleApply(): Promise<void> {
-  if (!props.targetId || props.readOnlyMode || changedItems.value.length === 0) return;
+  if (props.readOnlyMode || changedTargetIds.value.length === 0) return;
   applying.value = true;
   error.value = '';
   feedback.value = '';
   try {
-    const res = await applyOrganize(props.targetId);
-    feedback.value = `Rename job queued (#${res.job_id}). Files will update automatically on completion.`;
+    const results = await Promise.all(changedTargetIds.value.map((id) => applyOrganize(id)));
+    if (results.length === 1) {
+      feedback.value = `Rename job queued (#${results[0].job_id}). Files will update automatically on completion.`;
+    } else {
+      const ids = results.map((r) => `#${r.job_id}`).join(', ');
+      feedback.value = `${results.length} rename jobs queued (${ids}). Files will update automatically on completion.`;
+    }
     emit('applied');
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to queue organize job.';
@@ -79,7 +112,7 @@ async function handleApply(): Promise<void> {
   <SlideOverInspector
     :open="open"
     title="Organize & Rename Preview"
-    :subtitle="targetLabel || 'Version Target'"
+    :subtitle="resolvedSubtitle"
     mode="overlay"
     width-class="sm:w-[540px]"
     @close="emit('close')"
@@ -120,7 +153,7 @@ async function handleApply(): Promise<void> {
           v-if="items.length === 0"
           class="border border-dashed border-border rounded-ui py-8 text-center text-xs text-muted"
         >
-          No owned files found for this target.
+          No owned files found for {{ multiTarget ? 'these version targets' : 'this target' }}.
         </div>
 
         <div
@@ -133,9 +166,14 @@ async function handleApply(): Promise<void> {
         <div v-else class="space-y-2.5">
           <div
             v-for="item in changedItems"
-            :key="String(item.media_file_id)"
+            :key="`${item.targetId}-${String(item.media_file_id)}`"
             class="border border-border bg-bg rounded-ui p-3 space-y-1.5 font-mono text-xs min-w-0"
           >
+            <div v-if="multiTarget" class="flex items-center">
+              <span class="px-1.5 py-0.5 text-[10px] border border-border bg-obi text-fg rounded-chip">
+                {{ item.targetLabel }}
+              </span>
+            </div>
             <div class="text-muted break-all line-through decoration-err/60">
               {{ item.current_relative_path }}
             </div>

@@ -610,6 +610,7 @@ impl AuthService {
             }
         }
 
+        let verified_hash = existing.password_hash.clone();
         let new_hash = self.hash_password_for_user(new_password).await?;
         let keep_hash = keep_session_token.map(sha256_hex);
         let now = Utc::now().fixed_offset();
@@ -620,6 +621,7 @@ impl AuthService {
             .db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
+                let verified_hash = verified_hash.clone();
                 let new_hash = new_hash.clone();
                 let keep_hash = keep_hash.clone();
                 let ip = ip_owned.clone();
@@ -629,6 +631,11 @@ impl AuthService {
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound("User not found".to_string()))?;
+                    if row.password_hash != verified_hash {
+                        return Err(CoreError::Unauthorized(
+                            "Password changed concurrently; please retry".to_string(),
+                        ));
+                    }
                     let mut am: users::ActiveModel = row.into();
                     am.password_hash = Set(Some(new_hash));
                     am.updated_at = Set(now);
@@ -1100,6 +1107,17 @@ impl AuthService {
                 })
             })
             .await?;
+
+        self.sessions
+            .cache
+            .insert(
+                token_hash,
+                CachedSession {
+                    principal: principal.clone(),
+                    expires_at,
+                },
+            )
+            .await;
 
         Ok((principal, raw_token))
     }

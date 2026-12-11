@@ -303,6 +303,7 @@ async fn list_sessions(
 )]
 async fn revoke_other_sessions(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     jar: CookieJar,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<RevokeSessionsResponse>, ApiError> {
@@ -318,7 +319,12 @@ async fn revoke_other_sessions(
     let revoked = state
         .runtime
         .iam
-        .revoke_other_sessions(principal.user_id, current_sid)
+        .revoke_other_sessions(
+            principal.user_id,
+            current_sid,
+            ctx.client_ip_string(),
+            ctx.user_agent,
+        )
         .await?;
     Ok(Json(RevokeSessionsResponse { revoked }))
 }
@@ -337,6 +343,7 @@ async fn revoke_other_sessions(
 )]
 async fn revoke_session(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -349,7 +356,13 @@ async fn revoke_session(
     state
         .runtime
         .iam
-        .revoke_session(SessionId::new(id), owner_scope)
+        .revoke_session(
+            SessionId::new(id),
+            owner_scope,
+            Some(principal.user_id),
+            ctx.client_ip_string(),
+            ctx.user_agent,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

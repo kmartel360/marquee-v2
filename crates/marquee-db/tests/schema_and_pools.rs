@@ -123,8 +123,10 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
          VALUES ('bogus', 'Test', 'test', 'unknown', '{now}', '{now}')"
     );
     let check_err = pools
-        .writer_conn()
-        .execute_raw(Statement::from_string(backend, bad_media_sql))
+        .write_tx(|tx| {
+            let sql = bad_media_sql.clone();
+            Box::pin(async move { tx.execute_raw(Statement::from_string(backend, sql)).await })
+        })
         .await;
     assert!(check_err.is_err(), "CHECK constraint must reject invalid media_type");
 
@@ -134,8 +136,10 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
          VALUES (999999, '/nonexistent', false, '{now}')"
     );
     let fk_err = pools
-        .writer_conn()
-        .execute_raw(Statement::from_string(backend, bad_fk_sql))
+        .write_tx(|tx| {
+            let sql = bad_fk_sql.clone();
+            Box::pin(async move { tx.execute_raw(Statement::from_string(backend, sql)).await })
+        })
         .await;
     assert!(fk_err.is_err(), "FK constraint must reject orphan library_id");
 
@@ -812,6 +816,60 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
         assert!(vte.has_file);
         assert!(vte.cutoff_met);
     }
+
+    // 3b. Unaired (future air_date) and TBA (null air_date) monitored episodes must NOT
+    //     count as missing or force cutoff_met = false.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let ep1_row = episodes::Entity::find_by_id(ep1_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                for (ep_num, air_date) in [(3, Some("2099-01-01".to_string())), (4, None)] {
+                    let ep = episodes::ActiveModel {
+                        media_item_id: Set(ep1_row.media_item_id),
+                        season_id: Set(ep1_row.season_id),
+                        season_number: Set(1),
+                        episode_number: Set(ep_num),
+                        title: Set(Some(format!("Upcoming Ep {ep_num}"))),
+                        air_date: Set(air_date),
+                        air_timestamp: Set(None),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    version_target_episodes::ActiveModel {
+                        version_target_id: Set(series_target_id),
+                        episode_id: Set(ep.id),
+                        monitored: Set(true),
+                        has_file: Set(false),
+                        cutoff_met: Set(false),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let snap_ser3 = pools
+        .write_tx(|tx| {
+            let prof = group_profile.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(series_target_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_ser3.monitored_episode_count, 4);
+    assert_eq!(snap_ser3.available_episode_count, 2);
+    assert_eq!(snap_ser3.missing_monitored_count, 0);
+    assert!(snap_ser3.cutoff_met);
 
     // 4. Higher tier (Bluray-1080p < WEB 1080p cutoff) MUST still satisfy cutoff_format_score,
     //    and "DV HDR10+" outranks "HDR10+".

@@ -307,7 +307,23 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
 
     let link_res = std::fs::hard_link(&tmp_path, path);
     let _ = std::fs::remove_file(&tmp_path);
-    link_res
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Some network/FUSE mounts (e.g. SMB/CIFS/Unraid) disallow hard links.
+            // Fall back to atomic `O_CREAT | O_EXCL` directly on `path`.
+            let mut file = opts.open(path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn hash_password(password: &str) -> Result<String> {

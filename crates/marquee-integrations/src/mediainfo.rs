@@ -56,14 +56,7 @@ impl MediaInfoProber {
 
     /// Check whether `ffprobe` binary is reachable on PATH.
     pub async fn is_available(&self) -> bool {
-        Command::new("ffprobe")
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .is_ok_and(|s| s.success())
+        ffprobe_available().await
     }
 
     /// Run `ffprobe` on a media file and extract real technical metadata.
@@ -180,9 +173,13 @@ impl MediaInfoProber {
 /// Check if `ffprobe` is available on the system PATH.
 pub async fn ffprobe_available() -> bool {
     let mut cmd = Command::new("ffprobe");
-    cmd.arg("-version").kill_on_drop(true);
-    let res = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await;
-    matches!(res, Ok(Ok(out)) if out.status.success())
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let res = tokio::time::timeout(Duration::from_secs(3), cmd.status()).await;
+    matches!(res, Ok(Ok(status)) if status.success())
 }
 
 #[derive(Deserialize)]

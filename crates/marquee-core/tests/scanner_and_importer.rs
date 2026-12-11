@@ -1405,3 +1405,100 @@ async fn fs_scanner_importer_hardening() {
     assert_eq!(detail.files[0].episode_ids.len(), 1);
     assert_eq!(detail.summary.available_episode_count, 1);
 }
+
+#[tokio::test]
+async fn standalone_movie_organize_and_minimum_free_space_guard() {
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+    let movie_root = dir.path().join("movies_standalone");
+    let downloads = dir.path().join("downloads_standalone");
+    std::fs::create_dir_all(&movie_root).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Standalone Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movie_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Standalone movie file placed directly inside the root folder (folder_path == filename).
+    let raw_file = movie_root.join("Inception.2010.1080p.BluRay.x264-GRP.mkv");
+    std::fs::write(&raw_file, b"movie-bytes").unwrap();
+
+    let scan_report = rt
+        .scanner
+        .scan_library(mov_lib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(scan_report.items_discovered, 1);
+    assert_eq!(scan_report.files_added, 1);
+
+    let targets = rt
+        .targets
+        .list_targets(
+            marquee_core::TargetListFilter {
+                library_id: Some(mov_lib.id),
+                ..Default::default()
+            },
+            marquee_core::PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(targets.items.len(), 1);
+    let vt_id = targets.items[0].id;
+
+    // AUD-B5-001: apply_organize must rename the standalone movie file and update folder_path.
+    let org = rt.importer.apply_organize(vt_id).await.unwrap();
+    assert_eq!(org.renamed_count, 1);
+    assert_eq!(org.skipped_count, 0);
+    let vt_after = rt.targets.get_target(vt_id).await.unwrap();
+    assert_eq!(vt_after.files.len(), 1);
+    assert_eq!(vt_after.summary.folder_path, vt_after.files[0].relative_path);
+    assert!(movie_root.join(&vt_after.files[0].relative_path).is_file());
+
+    // AUD-B5-002: minimum_free_space_mb guard rejects imports when disk space is below threshold.
+    #[cfg(unix)]
+    {
+        let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+        cfg.use_ffprobe = false;
+        cfg.minimum_free_space_mb = u64::MAX / (1024 * 1024);
+        rt.importer.update_media_management_config(cfg).await.unwrap();
+
+        let src = downloads.join("Inception.2010.2160p.BluRay.REMUX.mkv");
+        std::fs::write(&src, b"uhd-bytes").unwrap();
+        let err = rt
+            .importer
+            .import_file(ImportFileRequest {
+                source_path: src,
+                version_target_id: vt_id,
+                episode_ids: vec![],
+                mode: ImportMode::Copy,
+                replace_existing: true,
+                tracked_download_id: None,
+                source_title: None,
+                protocol: None,
+                indexer_name: None,
+                download_client_name: None,
+            })
+            .await
+            .expect_err("expected insufficient free disk space rejection");
+        assert!(
+            err.to_string().contains("Insufficient free disk space"),
+            "unexpected error: {err}"
+        );
+    }
+}
+

@@ -565,3 +565,106 @@ async fn rev4_arr_v3_scope_isolation_and_custom_format_parity() {
     assert_eq!(specs[1]["fields"][1]["name"], "max");
     assert_eq!(specs[1]["fields"][1]["value"], 80.0);
 }
+
+#[tokio::test]
+async fn batch1_security_auth_rbac_regressions() {
+    let (_dir, runtime, app, _admin, _api_key) = boot_env().await;
+
+    // 1. AUD-B1-001: POST /api/v1/auth/plex/poll must reject requests missing or mismatching marquee_plex_pin cookie.
+    let res_no_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header("X-Requested-With", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"pin_id": 12345}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_no_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    let res_wrong_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header("X-Requested-With", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, "marquee_plex_pin=99999")
+                .body(Body::from(r#"{"pin_id": 12345}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_wrong_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. AUD-B1-005: POST /api/v1/auth/change-password must be protected by auth_rate_limit_middleware.
+    let (_p, session_tok) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login admin");
+    let mut saw_rate_limit = false;
+    for _ in 0..30 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/change-password")
+                    .header("X-Requested-With", "Marquee")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("marquee_session={session_tok}"))
+                    .body(Body::from(
+                        r#"{"current_password":"WrongPassword1!","new_password":"AnotherPassword1!"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_rate_limit = true;
+            break;
+        }
+    }
+    assert!(
+        saw_rate_limit,
+        "POST /api/v1/auth/change-password must be rate-limited"
+    );
+
+    // 3. AUD-B1-009: Root /healthz remains reachable when PUBLIC_URL has a subpath.
+    let mut subpath_proxy = ProxyConfig::default();
+    subpath_proxy.base_path = "/marquee".to_string();
+    let subpath_app = build_router(runtime.clone(), subpath_proxy);
+
+    let root_health = subpath_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_health.status(), StatusCode::OK);
+
+    let nested_health = subpath_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/marquee/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nested_health.status(), StatusCode::OK);
+}
+

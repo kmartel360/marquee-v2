@@ -378,7 +378,7 @@ onMounted(() => {
             >
               <Eye v-if="col.monitored" class="h-3.5 w-3.5 text-ok" />
               <EyeOff v-else class="h-3.5 w-3.5 text-subtle" />
-              <span>{{ col.monitored ? 'Monitored' : 'Paused' }}</span>
+              <span>{{ col.monitored ? 'Monitored' : 'Unmonitored' }}</span>
             </button>
 
             <button

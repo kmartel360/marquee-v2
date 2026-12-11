@@ -14,7 +14,7 @@ use marquee_domain::quality::{
 };
 
 use crate::entities::{
-    media_file_episodes, media_files, media_items, quality_profile_format_scores,
+    episodes, media_file_episodes, media_files, media_items, quality_profile_format_scores,
     quality_profile_items, quality_profiles, version_target_episodes, version_targets,
 };
 
@@ -28,6 +28,21 @@ pub struct TargetRollupSnapshot {
     pub best_resolution: Option<String>,
     pub best_hdr: Option<String>,
     pub cutoff_met: bool,
+}
+
+fn episode_has_aired(
+    air_date: Option<&str>,
+    air_timestamp: Option<chrono::DateTime<chrono::FixedOffset>>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if let Some(ts) = air_timestamp {
+        return ts.with_timezone(&Utc) <= now;
+    }
+    if let Some(date_str) = air_date.map(str::trim).filter(|s| !s.is_empty()) {
+        return chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+            .is_ok_and(|d| d <= now.date_naive());
+    }
+    false
 }
 
 fn resolution_rank(raw: &str) -> u8 {
@@ -342,14 +357,16 @@ pub async fn recompute_target_rollups_with_options(
 
         if !files.is_empty() {
             let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
-            let joins = media_file_episodes::Entity::find()
-                .filter(media_file_episodes::Column::MediaFileId.is_in(file_ids))
-                .all(tx)
-                .await?;
-            for j in joins {
-                ep_has_any_file.insert(j.episode_id, true);
-                if file_cutoff_map.get(&j.media_file_id).copied().unwrap_or(false) {
-                    ep_meets_cutoff.insert(j.episode_id, true);
+            for chunk in file_ids.chunks(500) {
+                let joins = media_file_episodes::Entity::find()
+                    .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+                    .all(tx)
+                    .await?;
+                for j in joins {
+                    ep_has_any_file.insert(j.episode_id, true);
+                    if file_cutoff_map.get(&j.media_file_id).copied().unwrap_or(false) {
+                        ep_meets_cutoff.insert(j.episode_id, true);
+                    }
                 }
             }
         }
@@ -359,7 +376,28 @@ pub async fn recompute_target_rollups_with_options(
             .all(tx)
             .await?;
 
+        let now = Utc::now();
+        let mut ep_is_aired: HashMap<i64, bool> = HashMap::with_capacity(target_eps.len());
+        if !target_eps.is_empty() {
+            let all_ep_ids: Vec<i64> = target_eps.iter().map(|vte| vte.episode_id).collect();
+            for chunk in all_ep_ids.chunks(500) {
+                let ep_rows = episodes::Entity::find()
+                    .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+                    .all(tx)
+                    .await?;
+                for ep in ep_rows {
+                    let aired = episode_has_aired(
+                        ep.air_date.as_deref(),
+                        ep.air_timestamp,
+                        now,
+                    );
+                    ep_is_aired.insert(ep.id, aired);
+                }
+            }
+        }
+
         let mut mon_cnt = 0i32;
+        let mut aired_mon_cnt = 0i32;
         let mut avail_cnt = 0i32;
         let mut missing_cnt = 0i32;
         let mut all_monitored_met = true;
@@ -373,6 +411,7 @@ pub async fn recompute_target_rollups_with_options(
                 .copied()
                 .unwrap_or(false);
             let was_monitored = vte.monitored;
+            let is_aired = ep_is_aired.get(&vte.episode_id).copied().unwrap_or(false);
 
             if (vte.has_file, vte.cutoff_met) != (new_has_file, new_cutoff_met) {
                 let idx = (usize::from(new_has_file) << 1) | usize::from(new_cutoff_met);
@@ -381,10 +420,15 @@ pub async fn recompute_target_rollups_with_options(
 
             if was_monitored {
                 mon_cnt = mon_cnt.saturating_add(1);
-                if !new_has_file {
-                    missing_cnt = missing_cnt.saturating_add(1);
-                    all_monitored_met = false;
-                } else if !new_cutoff_met {
+                if is_aired {
+                    aired_mon_cnt = aired_mon_cnt.saturating_add(1);
+                    if !new_has_file {
+                        missing_cnt = missing_cnt.saturating_add(1);
+                        all_monitored_met = false;
+                    } else if !new_cutoff_met {
+                        all_monitored_met = false;
+                    }
+                } else if new_has_file && !new_cutoff_met {
                     all_monitored_met = false;
                 }
             }
@@ -419,7 +463,7 @@ pub async fn recompute_target_rollups_with_options(
             }
         }
 
-        let target_cutoff_met = if mon_cnt > 0 {
+        let target_cutoff_met = if aired_mon_cnt > 0 {
             all_monitored_met
         } else {
             avail_cnt > 0 && all_available_met

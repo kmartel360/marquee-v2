@@ -59,6 +59,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -491,6 +501,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PlexLoginPollDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or mismatched Plex PIN cookie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -13045,6 +13065,7 @@
           "remove_failed",
           "add_paused",
           "ignore_tls_errors",
+          "tag_ids",
           "source",
           "created_at",
           "updated_at"
@@ -13121,6 +13142,12 @@
           },
           "source": {
             "type": "string"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
           },
           "updated_at": {
             "type": "string",
@@ -14461,6 +14488,7 @@
           "avg_response_ms",
           "freeleech_mode",
           "skip_stalled_strikes",
+          "tag_ids",
           "source",
           "created_at",
           "updated_at"
@@ -14615,6 +14643,12 @@
           },
           "source": {
             "type": "string"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
           },
           "total_failures": {
             "type": "integer",
@@ -18903,6 +18937,12 @@
               "null"
             ]
           },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
           "username": {
             "type": [
               "string",
@@ -19023,6 +19063,12 @@
           },
           "skip_stalled_strikes": {
             "type": "boolean"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
           },
           "use_proxy": {
             "type": "boolean"
@@ -19980,6 +20026,8 @@
           "id",
           "name",
           "libraries",
+          "indexers",
+          "download_clients",
           "total_usages",
           "created_at"
         ],
@@ -19988,8 +20036,18 @@
             "type": "string",
             "format": "date-time"
           },
+          "download_clients": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "id": {
             "$ref": "#/components/schemas/TagId"
+          },
+          "indexers": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "libraries": {
             "type": "integer",

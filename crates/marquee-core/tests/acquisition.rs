@@ -239,6 +239,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await;
     assert!(matches!(bad_ssrf, Err(CoreError::Validation { .. })));
@@ -261,6 +262,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -298,6 +300,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
                 add_paused: false,
                 ignore_tls_errors: false,
                 seed_relocate_path: None,
+                tag_ids: vec![],
             },
         )
         .await
@@ -352,6 +355,7 @@ async fn download_clients_indexers_mappings_and_blocklist_crud_and_secret_encryp
             season_pack_seed_time_mins: None,
             freeleech_mode: FreeleechMode::None,
             skip_stalled_strikes: false,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -442,6 +446,7 @@ async fn unified_grab_claim_locking_prevents_double_grab_and_releases_on_failure
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -581,6 +586,7 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -940,6 +946,7 @@ async fn search_scoring_release_profile_filtering_and_rss_sync() {
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -1002,6 +1009,7 @@ async fn search_scoring_release_profile_filtering_and_rss_sync() {
             season_pack_seed_time_mins: None,
             freeleech_mode: FreeleechMode::None,
             skip_stalled_strikes: false,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -1170,6 +1178,7 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -1379,6 +1388,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: None,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -1404,6 +1414,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
                 add_paused: false,
                 ignore_tls_errors: false,
                 seed_relocate_path: None,
+                tag_ids: vec![],
             },
         )
         .await;
@@ -1438,6 +1449,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
             season_pack_seed_time_mins: None,
             freeleech_mode: FreeleechMode::None,
             skip_stalled_strikes: false,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -1476,6 +1488,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
                 season_pack_seed_time_mins: None,
                 freeleech_mode: FreeleechMode::None,
                 skip_stalled_strikes: false,
+                tag_ids: vec![],
             },
         )
         .await;
@@ -1531,6 +1544,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
             add_paused: false,
             ignore_tls_errors: false,
             seed_relocate_path: Some(seed_relocate_root.to_string_lossy().to_string()),
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -1839,6 +1853,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
                 add_paused: false,
                 ignore_tls_errors: false,
                 seed_relocate_path: Some(seed_relocate_root.to_string_lossy().to_string()),
+                tag_ids: vec![],
             },
         )
         .await
@@ -2486,6 +2501,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
             season_pack_seed_time_mins: None,
             freeleech_mode: FreeleechMode::None,
             skip_stalled_strikes: false,
+            tag_ids: vec![],
         })
         .await
         .unwrap();
@@ -2573,4 +2589,289 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
     assert!(tv_t_after.last_searched_at.is_some());
     assert!(dune_t_after.last_searched_at.is_some());
     let _ = (prof, dl_server, idx_b);
+}
+
+#[tokio::test]
+async fn indexer_and_download_client_tags_route_search_and_grab() {
+    let (dir, rt) = test_runtime().await;
+    let mock = MockServer::start().await;
+
+    let anime_tag = rt.tags.create("anime-routing").await.unwrap();
+    let other_tag = rt.tags.create("other-routing").await.unwrap();
+
+    // Three blackhole torrent clients: untagged priority 1, anime-tagged priority 5, other-tagged priority 1
+    let bh_untagged_dir = dir.path().join("bh-untagged");
+    let bh_anime_dir = dir.path().join("bh-anime");
+    let bh_other_dir = dir.path().join("bh-other");
+    std::fs::create_dir_all(&bh_untagged_dir).unwrap();
+    std::fs::create_dir_all(&bh_anime_dir).unwrap();
+    std::fs::create_dir_all(&bh_other_dir).unwrap();
+
+    let untagged_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "BH Untagged".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_untagged_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let anime_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "BH Anime".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_anime_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 5,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![anime_tag.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(anime_client.tag_ids, vec![anime_tag.id]);
+
+    let _other_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "BH Other".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_other_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![other_tag.id],
+        })
+        .await
+        .unwrap();
+
+    // Two indexers: one tagged `anime-routing`, one tagged `other-routing`
+    let xml_a = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+  <item>
+    <title>Inception.2010.1080p.WEB-DL.x264-ANIME</title>
+    <guid>guid-anime-1</guid>
+    <link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link>
+    <size>2000000000</size>
+    <torznab:attr name="seeders" value="25"/>
+  </item>
+</channel></rss>"#;
+    let xml_b = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+  <item>
+    <title>Inception.2010.1080p.WEB-DL.x264-OTHER</title>
+    <guid>guid-other-1</guid>
+    <link>magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</link>
+    <size>2000000000</size>
+    <torznab:attr name="seeders" value="25"/>
+  </item>
+</channel></rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/anime/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml_a))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/other/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml_b))
+        .mount(&mock)
+        .await;
+
+    let anime_idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Anime Indexer".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: format!("{}/anime", mock.uri()),
+            api_key: Some("key-a".into()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![anime_tag.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(anime_idx.tag_ids, vec![anime_tag.id]);
+
+    let _other_idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Other Indexer".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: format!("{}/other", mock.uri()),
+            api_key: Some("key-b".into()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![other_tag.id],
+        })
+        .await
+        .unwrap();
+
+    // Verify TagService reports indexer & download_client usage counts
+    let tag_summaries = rt.tags.list().await.unwrap();
+    let anime_summary = tag_summaries.iter().find(|t| t.id == anime_tag.id).unwrap();
+    assert_eq!(anime_summary.indexers, 1);
+    assert_eq!(anime_summary.download_clients, 1);
+    assert_eq!(anime_summary.total_usages, 2);
+
+    // Setup movie library, quality profile, and two targets: one tagged `anime-routing`, one untagged
+    let lib_root = dir.path().join("movies-tag-test");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (lib, item, prof, untagged_target) = setup_movie_target(&rt, &lib_root).await;
+
+    let anime_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Anime Tagged".into(),
+            edition: None,
+            folder_path: lib_root
+                .join("Inception (2010) [Anime]")
+                .to_string_lossy()
+                .to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![anime_tag.id],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Search on anime_target must ONLY query `Anime Indexer`, NOT `Other Indexer`
+    let anime_search = rt
+        .acquisition
+        .search_target(anime_target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(anime_search.indexers_queried, 1);
+    assert_eq!(anime_search.releases.len(), 1);
+    assert_eq!(anime_search.releases[0].indexer_id, anime_idx.id);
+
+    // Search on untagged_target must query 0 indexers since both indexers are tagged
+    let untagged_search = rt
+        .acquisition
+        .search_target(untagged_target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(untagged_search.indexers_queried, 0);
+
+    // Grab on anime_target (no explicit client_id) must route to `BH Anime` (priority 5) over `BH Untagged` (priority 1)
+    let grab_anime = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: anime_target.summary.id,
+            episode_ids: vec![],
+            indexer_id: Some(anime_idx.id),
+            indexer_name: Some("Anime Indexer".into()),
+            download_client_id: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Inception.2010.1080p.WEB-DL.x264-ANIME".into(),
+            download_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            info_hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            size_bytes: Some(2_000_000_000),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            published_at: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(grab_anime.client_id, anime_client.id);
+
+    // Grab on untagged_target must route to `BH Untagged` (never `BH Other` or `BH Anime`)
+    let grab_untagged = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: untagged_target.summary.id,
+            episode_ids: vec![],
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Inception.2010.1080p.WEB-DL.x264-UNTAGGED".into(),
+            download_url: "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc".into(),
+            info_hash: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+            size_bytes: Some(2_000_000_000),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            published_at: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(grab_untagged.client_id, untagged_client.id);
 }

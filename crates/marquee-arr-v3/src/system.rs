@@ -181,9 +181,21 @@ pub async fn list_tag_details(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let tags = runtime.tags.list().await?;
+    let indexers = runtime.acquisition.list_indexers().await?;
+    let download_clients = runtime.acquisition.list_download_clients().await?;
     let out: Vec<Value> = tags
         .into_iter()
         .map(|t| {
+            let indexer_ids: Vec<i64> = indexers
+                .iter()
+                .filter(|i| i.tag_ids.contains(&t.id))
+                .map(|i| i.id.as_i64())
+                .collect();
+            let download_client_ids: Vec<i64> = download_clients
+                .iter()
+                .filter(|c| c.tag_ids.contains(&t.id))
+                .map(|c| c.id.as_i64())
+                .collect();
             json!({
                 "id": t.id.as_i64(),
                 "label": t.name,
@@ -193,8 +205,8 @@ pub async fn list_tag_details(
                 "importListIds": [],
                 "movieIds": [],
                 "seriesIds": [],
-                "indexerIds": [],
-                "downloadClientIds": [],
+                "indexerIds": indexer_ids,
+                "downloadClientIds": download_client_ids,
             })
         })
         .collect();

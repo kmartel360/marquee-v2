@@ -75,7 +75,7 @@ const releasePickerScope = ref<{
 }>({ targetId: null, season: null, episode: null, label: null });
 
 const organizeOpen = ref(false);
-const organizeTargetId = ref<string | null>(null);
+const organizeTargetIds = ref<string[]>([]);
 const editDrawerOpen = ref(false);
 
 // Fix Match (Re-identify) modal
@@ -356,9 +356,11 @@ async function applyFixMatch(hit: MediaLookupResult): Promise<void> {
 }
 
 function openOrganize(targetId?: string): void {
-  const id = targetId ?? activeTargetId.value;
-  if (!id) return;
-  organizeTargetId.value = id;
+  const ids = targetId
+    ? [targetId]
+    : targets.value.map((t) => String(t.summary.id));
+  if (ids.length === 0) return;
+  organizeTargetIds.value = ids;
   organizeOpen.value = true;
 }
 
@@ -427,9 +429,23 @@ async function confirmRemoveTarget(): Promise<void> {
   }
 }
 
-const organizeTargetLabel = computed(() => {
-  const t = targets.value.find((item) => String(item.summary.id) === organizeTargetId.value);
-  return t ? `${media.value?.title ?? ''} · ${t.summary.label}` : media.value?.title ?? null;
+const organizeTargets = computed(() =>
+  organizeTargetIds.value
+    .map((id) => targets.value.find((item) => String(item.summary.id) === id))
+    .filter((t): t is VersionTargetDetailResponse => Boolean(t))
+    .map((t) => ({ id: String(t.summary.id), label: t.summary.label })),
+);
+
+const organizeSubtitle = computed(() => {
+  const title = media.value?.title ?? '';
+  if (organizeTargets.value.length > 1) {
+    return title
+      ? `${title} · All ${organizeTargets.value.length} versions`
+      : `All ${organizeTargets.value.length} versions`;
+  }
+  const single = organizeTargets.value[0];
+  if (!single) return title || null;
+  return title ? `${title} · ${single.label}` : single.label;
 });
 </script>
 
@@ -615,8 +631,8 @@ const organizeTargetLabel = computed(() => {
       <!-- Organize / Rename Drawer -->
       <OrganizeRenameDrawer
         :open="organizeOpen"
-        :target-id="organizeTargetId"
-        :target-label="organizeTargetLabel"
+        :targets="organizeTargets"
+        :subtitle="organizeSubtitle"
         :read-only-mode="effectiveReadOnly"
         @close="organizeOpen = false"
         @applied="loadAll()"
