@@ -19,6 +19,7 @@ import { type LifecycleTone, toneColorVar } from '@/components/primitives/types'
 import { automaticSearch } from '@/api/acquisition';
 import { calendarFeedUrl, getCalendar, type CalendarEntryResponse } from '@/api/dashboard';
 import { ApiClientError } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
 import { episodeCode, formatDate } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -170,12 +171,10 @@ async function loadCalendar(): Promise<void> {
 async function copyIcalUrl(): Promise<void> {
   const rel = calendarFeedUrl({ include_unmonitored: includeUnmonitored.value });
   const full = typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel;
-  try {
-    await navigator.clipboard.writeText(full);
+  const ok = await copyToClipboard(full);
+  if (ok) {
     copiedIcal.value = true;
     setTimeout(() => (copiedIcal.value = false), 2000);
-  } catch {
-    // Fallback ignored in non-secure contexts
   }
 }
 

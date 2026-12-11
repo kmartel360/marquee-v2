@@ -19,6 +19,7 @@ import {
   type ProxyDiagnosticsResponse,
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
 
 interface ProxyPreset {
   id: string;
@@ -125,14 +126,12 @@ function useCurrentBrowserUrl(): void {
 }
 
 async function copyText(key: string, text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
+  const ok = await copyToClipboard(text);
+  if (ok) {
     copiedKey.value = key;
     setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null;
     }, 2000);
-  } catch {
-    // Ignore clipboard failure
   }
 }
 

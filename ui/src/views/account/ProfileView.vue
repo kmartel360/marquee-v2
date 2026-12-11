@@ -29,6 +29,7 @@ import {
   type SessionResponse,
 } from '@/api/security';
 import { ApiClientError } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
 import { useAuthStore } from '@/stores/auth';
 
 const auth = useAuthStore();
@@ -111,14 +112,12 @@ async function handleCreateKey(): Promise<void> {
 
 async function copyRawKey(): Promise<void> {
   if (!createdKey.value?.raw_key) return;
-  try {
-    await navigator.clipboard.writeText(createdKey.value.raw_key);
+  const ok = await copyToClipboard(createdKey.value.raw_key);
+  if (ok) {
     copiedRawKey.value = true;
     window.setTimeout(() => {
       copiedRawKey.value = false;
     }, 2000);
-  } catch {
-    // clipboard unavailable
   }
 }
 

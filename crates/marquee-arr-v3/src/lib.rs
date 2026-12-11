@@ -232,12 +232,18 @@ async fn arr_v3_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let extracted_key = if let Some(val) = req.headers().get("x-api-key") {
-        val.to_str()
-            .ok()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    let (auth_source, extracted_key) = if let Some(val) = req.headers().get("x-api-key") {
+        (
+            "x-api-key",
+            val.to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        )
     } else if let Some(auth_val) = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -250,27 +256,60 @@ async fn arr_v3_auth_middleware(
         })
     {
         let token = auth_val[7..].trim();
-        (!token.is_empty()).then(|| token.to_string())
+        ("bearer", (!token.is_empty()).then(|| token.to_string()))
     } else {
-        req.uri().query().and_then(|q| {
-            form_urlencoded::parse(q.as_bytes())
-                .find(|(k, _)| k.eq_ignore_ascii_case("apikey"))
-                .map(|(_, v)| v.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+        (
+            "query",
+            req.uri().query().and_then(|q| {
+                form_urlencoded::parse(q.as_bytes())
+                    .find(|(k, _)| k.eq_ignore_ascii_case("apikey"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            }),
+        )
     };
 
     let Some(raw_key) = extracted_key else {
+        tracing::warn!(
+            method = %method,
+            path = %path,
+            "arr_v3 request rejected: missing API key (expected X-Api-Key header, Bearer token, or ?apikey=)"
+        );
         return ArrError::unauthorized("Unauthorized").into_response();
     };
 
     match runtime.auth.authenticate_api_key(&raw_key).await {
         Ok(principal) => {
+            tracing::debug!(
+                method = %method,
+                path = %path,
+                auth_source,
+                user = %principal.username,
+                "arr_v3 request authenticated"
+            );
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
-        Err(CoreError::Forbidden(msg)) => ArrError::forbidden(msg).into_response(),
-        Err(_) => ArrError::unauthorized("Unauthorized").into_response(),
+        Err(CoreError::Forbidden(msg)) => {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                auth_source,
+                reason = %msg,
+                "arr_v3 request forbidden"
+            );
+            ArrError::forbidden(msg).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                auth_source,
+                reason = %err,
+                "arr_v3 request rejected: API key authentication failed"
+            );
+            ArrError::unauthorized("Unauthorized").into_response()
+        }
     }
 }
 

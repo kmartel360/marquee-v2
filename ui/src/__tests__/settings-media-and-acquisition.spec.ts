@@ -565,7 +565,7 @@ describe('Settings — Media & Acquisition', () => {
     await compactBtn!.trigger('click');
     await flushPromises();
 
-    expect(qualityApi.applyQualitySizePreset).toHaveBeenCalledWith('compact');
+    expect(qualityApi.applyQualitySizePreset).toHaveBeenCalledWith({ preset: 'compact' });
     // 15 MB/min * 120m = 1.8 GB, 85 MB/min * 120m = 10.0 GB
     expect(wrapper.text()).toContain('≈ 1.8 GB – 10.0 GB');
   });

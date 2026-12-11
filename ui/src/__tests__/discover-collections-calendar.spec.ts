@@ -137,17 +137,38 @@ describe('Discover, Collections & Calendar views', () => {
     localStorage.clear();
   });
 
-  it('renders DiscoverView shelves with poster plates', async () => {
+  it('renders DiscoverView shelves and opens AddMediaModal directly in add mode on card click', async () => {
+    const mediaApi = await import('@/api/media');
+    vi.mocked(mediaApi.lookupMedia).mockClear();
+
     const router = makeRouter();
     await router.push('/discover');
     await router.isReady();
     seedAdmin();
 
-    const wrapper = mount(DiscoverView, { global: { plugins: [i18n, router] } });
+    const wrapper = mount(DiscoverView, {
+      attachTo: document.body,
+      global: { plugins: [i18n, router] },
+    });
     await flushPromises();
 
     expect(wrapper.text()).toContain('Trending');
     expect(wrapper.text()).toContain('Blade Runner 2049');
+
+    const posterCard = wrapper.findAll('article').find((el) => el.text().includes('Blade Runner 2049'));
+    expect(posterCard).toBeDefined();
+    await posterCard!.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Blade Runner 2049');
+    expect(dialog?.textContent).toContain('2017');
+    expect(dialog?.textContent).toContain('Add to Library');
+    expect(dialog?.querySelector('input[placeholder*="Search by title"]')).toBeNull();
+    expect(mediaApi.lookupMedia).not.toHaveBeenCalled();
+
+    wrapper.unmount();
   });
 
   it('renders CollectionsView and expands collection parts rail', async () => {

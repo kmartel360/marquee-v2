@@ -27,6 +27,7 @@ import {
   type SessionResponse,
 } from '@/api/security';
 import { ApiClientError } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
 import { formatDateTime, formatRelative } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 
@@ -210,12 +211,12 @@ async function handleCreateKey(): Promise<void> {
 
 async function copyRevealed(): Promise<void> {
   if (!revealedKey.value) return;
-  try {
-    await navigator.clipboard.writeText(revealedKey.value);
+  const ok = await copyToClipboard(revealedKey.value);
+  if (ok) {
     copiedKey.value = true;
     setTimeout(() => (copiedKey.value = false), 2000);
-  } catch {
-    // Ignore clipboard error
+  } else {
+    error.value = 'Unable to copy automatically — please select and copy the key manually.';
   }
 }
 

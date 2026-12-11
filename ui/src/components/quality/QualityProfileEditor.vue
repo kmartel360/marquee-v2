@@ -129,7 +129,7 @@ async function handleApplySizeStrategy(presetKey: 'trash' | 'balanced' | 'compac
   if (applyingSizePreset.value) return;
   applyingSizePreset.value = presetKey;
   try {
-    const updated = await applyQualitySizePreset(presetKey);
+    const updated = await applyQualitySizePreset({ preset: presetKey });
     emit('definitionsUpdated', updated);
     const label = SIZE_STRATEGY_PRESETS.find((p) => p.key === presetKey)?.name ?? presetKey;
     emit('notify', `Applied "${label}" global size strategy.`);

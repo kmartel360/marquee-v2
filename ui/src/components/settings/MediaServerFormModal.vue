@@ -58,6 +58,7 @@ const plexAuthUrl = ref<string | null>(null);
 const plexDiscoveryToken = ref<string | null>(null);
 const plexServers = ref<DiscoveredPlexServer[]>([]);
 const selectedMachineId = ref<string | null>(null);
+const autoFilledName = ref<string | null>(null);
 const showManualPlexToken = ref(false);
 let plexTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -129,6 +130,7 @@ watch(
 
     if (s) {
       form.name = s.name;
+      autoFilledName.value = null;
       form.server_type = s.server_type;
       form.base_url = s.base_url;
       form.api_token = '';
@@ -143,6 +145,7 @@ watch(
     } else {
       const st = initType ?? 'plex';
       form.name = st === 'plex' ? 'Plex' : st === 'emby' ? 'Emby' : 'Jellyfin';
+      autoFilledName.value = form.name;
       form.server_type = st;
       form.base_url = '';
       form.api_token = '';
@@ -200,8 +203,15 @@ async function beginPlexSignIn(): Promise<void> {
 
 function pickPlexServer(srv: DiscoveredPlexServer): void {
   selectedMachineId.value = srv.machine_id;
-  if (!form.name.trim() || form.name === 'Plex') {
+  const trimmed = form.name.trim();
+  const isDefaultOrAuto =
+    !trimmed ||
+    trimmed === 'Plex' ||
+    trimmed === autoFilledName.value ||
+    plexServers.value.some((p) => p.name === trimmed);
+  if (isDefaultOrAuto) {
     form.name = srv.name;
+    autoFilledName.value = srv.name;
   }
   const preferred =
     srv.connections.find((c) => c.local && !c.relay) ??
@@ -257,6 +267,15 @@ async function runTest(): Promise<void> {
   try {
     const res = await testUnsavedMediaServer(buildPayload());
     testResult.value = res;
+    if (
+      res.server_name &&
+      (!form.name.trim() ||
+        form.name === autoFilledName.value ||
+        ['Plex', 'Jellyfin', 'Emby'].includes(form.name.trim()))
+    ) {
+      form.name = res.server_name;
+      autoFilledName.value = res.server_name;
+    }
     testNotice.value = `Connected to ${res.server_name} (${res.server_version}) — ${res.libraries.length} library section(s).`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Media server connection test failed.';

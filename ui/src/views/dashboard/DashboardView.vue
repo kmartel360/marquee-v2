@@ -30,6 +30,7 @@ import {
 } from '@/api/dashboard';
 import { listMediaServers, listNotificationChannels } from '@/api/integrations';
 import { browseLibrary, scanAllLibraries, type BrowseTargetCardResponse } from '@/api/libraries';
+import type { MediaLookupResult } from '@/api/media';
 import { getMetadataSettings } from '@/api/settings';
 import {
   getDiskSpace,
@@ -52,7 +53,12 @@ const dashStore = useDashboardStore();
 const loading = ref(true);
 const scanningAll = ref(false);
 const addModalOpen = ref(false);
-const addModalSeed = ref<{ mediaType?: 'movie' | 'series' | 'anime'; query?: string; tmdbId?: number }>({});
+const addModalSeed = ref<{
+  mediaType?: 'movie' | 'series' | 'anime';
+  query?: string;
+  tmdbId?: number;
+  selection?: MediaLookupResult;
+}>({});
 
 const dashboard = ref<DashboardResponse | null>(null);
 const queue = ref<QueueEntryResponse[]>([]);
@@ -194,9 +200,40 @@ async function handleScanAll(): Promise<void> {
   }
 }
 
-function openAddTitle(seed?: { mediaType?: 'movie' | 'series' | 'anime'; query?: string; tmdbId?: number }): void {
+function openAddTitle(seed?: {
+  mediaType?: 'movie' | 'series' | 'anime';
+  query?: string;
+  tmdbId?: number;
+  selection?: MediaLookupResult;
+}): void {
   addModalSeed.value = seed ?? {};
   addModalOpen.value = true;
+}
+
+function handleDiscoverSelect(entry: DiscoverEntryResponse): void {
+  if (entry.in_library && entry.media_item_id) {
+    void router.push(`/media/${entry.media_item_id}`);
+    return;
+  }
+  if (!canManageLibrary.value) return;
+  const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
+  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : null;
+  openAddTitle({
+    mediaType,
+    query: entry.title,
+    tmdbId: entry.tmdb_id,
+    selection: {
+      media_type: mediaType,
+      title: entry.title,
+      year,
+      overview: entry.overview ?? null,
+      poster_url: entry.poster_url ?? null,
+      tmdb_id: entry.tmdb_id,
+      tvdb_id: null,
+      imdb_id: null,
+      local_media_item_id: entry.media_item_id ?? null,
+    },
+  });
 }
 
 function cardTone(card: BrowseTargetCardResponse): 'ok' | 'warn' | 'err' | 'muted' {
@@ -497,16 +534,8 @@ useSseEvent('queue.updated', () => {
               :poster-url="entry.poster_url"
               :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
               :status="entry.in_library ? 'ok' : 'accent'"
-              :versions="[{ label: entry.in_library ? 'In Library' : '+ Add', tone: entry.in_library ? 'ok' : 'accent' }]"
-              @select="
-                entry.in_library && entry.media_item_id
-                  ? router.push(`/media/${entry.media_item_id}`)
-                  : openAddTitle({
-                      mediaType: entry.media_type === 'tv' ? 'series' : 'movie',
-                      query: entry.title,
-                      tmdbId: entry.tmdb_id,
-                    })
-              "
+              :versions="[{ label: entry.in_library ? 'In Library' : canManageLibrary ? '+ Add' : 'TMDB', tone: entry.in_library ? 'ok' : 'accent' }]"
+              @select="handleDiscoverSelect(entry)"
             />
           </div>
         </div>
@@ -535,6 +564,7 @@ useSseEvent('queue.updated', () => {
       :media-type="addModalSeed.mediaType ?? null"
       :initial-query="addModalSeed.query ?? null"
       :initial-tmdb-id="addModalSeed.tmdbId ?? null"
+      :initial-selection="addModalSeed.selection ?? null"
       @close="addModalOpen = false"
       @added="(id) => { addModalOpen = false; router.push(`/media/${id}`); }"
     />

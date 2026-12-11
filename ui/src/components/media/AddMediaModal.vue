@@ -25,9 +25,16 @@ const props = withDefaults(
     mediaType?: 'movie' | 'series' | 'anime' | null;
     initialQuery?: string | null;
     initialTmdbId?: number | null;
+    initialSelection?: MediaLookupResult | null;
     libraryId?: string | null;
   }>(),
-  { mediaType: null, initialQuery: null, initialTmdbId: null, libraryId: null },
+  {
+    mediaType: null,
+    initialQuery: null,
+    initialTmdbId: null,
+    initialSelection: null,
+    libraryId: null,
+  },
 );
 
 const emit = defineEmits<{ close: []; added: [mediaItemId: string] }>();
@@ -132,7 +139,7 @@ async function runLookup(): Promise<void> {
     });
     if (seq !== lookupSeq) return;
     results.value = hits;
-    if (props.initialTmdbId && !term) {
+    if (props.initialTmdbId && !selected.value) {
       const exact = hits.find((h) => h.tmdb_id === props.initialTmdbId);
       if (exact) selectCandidate(exact);
     }
@@ -233,6 +240,13 @@ async function submitAdd(): Promise<void> {
   }
 }
 
+function clearSelection(): void {
+  selected.value = null;
+  if (results.value.length === 0 && searchTerm.value.trim().length >= 2) {
+    void runLookup();
+  }
+}
+
 watch(
   () => props.open,
   (isOpen) => {
@@ -243,8 +257,17 @@ watch(
       return;
     }
     errorMsg.value = '';
-    selected.value = null;
     results.value = [];
+    if (props.initialSelection) {
+      activeType.value = props.mediaType ?? props.initialSelection.media_type;
+      searchTerm.value = props.initialSelection.title;
+      selectCandidate(props.initialSelection);
+      void loadOptions().then(() => {
+        syncDefaultsForLibrary();
+      });
+      return;
+    }
+    selected.value = null;
     activeType.value = props.mediaType ?? 'movie';
     searchTerm.value = props.initialQuery ?? '';
     void loadOptions().then(() => {
@@ -257,6 +280,7 @@ watch(
 
 watch(searchTerm, (raw) => {
   if (!props.open) return;
+  if (selected.value && raw === selected.value.title) return;
   clearLookupTimer();
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -276,7 +300,15 @@ watch(searchTerm, (raw) => {
   }, 300);
 });
 
-watch(activeType, () => {
+watch(activeType, (next, prev) => {
+  const switchingTvKind =
+    selected.value !== null &&
+    (prev === 'series' || prev === 'anime') &&
+    (next === 'series' || next === 'anime');
+  if (switchingTvKind) {
+    syncDefaultsForLibrary();
+    return;
+  }
   selected.value = null;
   results.value = [];
   syncDefaultsForLibrary();
@@ -301,14 +333,19 @@ watch(chosenLibraryId, () => {
 <template>
   <ArchitecturalModal :open="open" title="Add Title" size="lg" @close="emit('close')">
     <div class="space-y-4">
-      <!-- Media Type Switcher -->
-      <div class="flex flex-wrap items-center gap-1.5">
+      <!-- Media Type Switcher (hidden for pre-selected movies; Series/Anime toggle shown for TV) -->
+      <div v-if="!selected || selected.media_type !== 'movie'" class="flex flex-wrap items-center gap-1.5">
         <button
-          v-for="opt in [
-            { value: 'movie', label: 'Movie', icon: Film },
-            { value: 'series', label: 'Series', icon: Tv },
-            { value: 'anime', label: 'Anime', icon: Sparkles },
-          ] as const"
+          v-for="opt in (selected
+            ? [
+                { value: 'series', label: 'Series', icon: Tv },
+                { value: 'anime', label: 'Anime', icon: Sparkles },
+              ]
+            : [
+                { value: 'movie', label: 'Movie', icon: Film },
+                { value: 'series', label: 'Series', icon: Tv },
+                { value: 'anime', label: 'Anime', icon: Sparkles },
+              ]) as ReadonlyArray<{ value: MediaType; label: string; icon: typeof Film }>"
           :key="opt.value"
           type="button"
           class="inline-flex h-9 items-center gap-1.5 border px-3 text-xs font-medium rounded-ui cursor-pointer"
@@ -324,8 +361,8 @@ watch(chosenLibraryId, () => {
         </button>
       </div>
 
-      <!-- Search Form -->
-      <form class="flex flex-col gap-2 sm:flex-row" @submit.prevent="runLookup">
+      <!-- Search Form (shown only when choosing a title) -->
+      <form v-if="!selected" class="flex flex-col gap-2 sm:flex-row" @submit.prevent="runLookup">
         <div class="relative flex-1">
           <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
           <input
@@ -382,7 +419,7 @@ watch(chosenLibraryId, () => {
           <button
             type="button"
             class="shrink-0 text-xs text-muted hover:text-fg underline cursor-pointer"
-            @click="selected = null"
+            @click="clearSelection"
           >
             Change
           </button>

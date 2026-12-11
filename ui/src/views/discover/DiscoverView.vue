@@ -14,6 +14,7 @@ import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
+import type { MediaLookupResult } from '@/api/media';
 import { getMetadataSettings } from '@/api/settings';
 import { useAuthStore } from '@/stores/auth';
 
@@ -57,7 +58,12 @@ const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
 });
 
 const addModalOpen = ref(false);
-const addSeed = ref<{ mediaType?: 'movie' | 'series' | 'anime'; query?: string; tmdbId?: number }>({});
+const addSeed = ref<{
+  mediaType?: 'movie' | 'series' | 'anime';
+  query?: string;
+  tmdbId?: number;
+  selection?: MediaLookupResult;
+}>({});
 
 const visibleShelves = computed(() =>
   ALL_SHELVES.filter((s) => enabledShelves.value.includes(s.id)),
@@ -116,10 +122,23 @@ function handleCardSelect(entry: DiscoverEntryResponse): void {
     return;
   }
   if (!canManage.value) return;
+  const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
+  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : null;
   addSeed.value = {
-    mediaType: entry.media_type === 'tv' ? 'series' : 'movie',
+    mediaType,
     query: entry.title,
     tmdbId: entry.tmdb_id,
+    selection: {
+      media_type: mediaType,
+      title: entry.title,
+      year,
+      overview: entry.overview ?? null,
+      poster_url: entry.poster_url ?? null,
+      tmdb_id: entry.tmdb_id,
+      tvdb_id: null,
+      imdb_id: null,
+      local_media_item_id: entry.media_item_id ?? null,
+    },
   };
   addModalOpen.value = true;
 }
@@ -259,6 +278,7 @@ onMounted(() => void loadAll());
       :media-type="addSeed.mediaType ?? null"
       :initial-query="addSeed.query ?? null"
       :initial-tmdb-id="addSeed.tmdbId ?? null"
+      :initial-selection="addSeed.selection ?? null"
       @close="addModalOpen = false"
       @added="() => { addModalOpen = false; void loadAll(); }"
     />

@@ -40,6 +40,7 @@ import {
   type AutomationSettingsDto,
 } from '@/api/settings';
 import { ApiClientError, resolveBasePath } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
 import { formatRelative } from '@/lib/format';
 
 defineProps<{
@@ -66,14 +67,14 @@ const generatedRawKey = ref<string | null>(null);
 const generatedKeyName = ref('');
 
 async function copyUrl(key: string, value: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(value);
+  const ok = await copyToClipboard(value);
+  if (ok) {
     copiedKey.value = key;
     setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null;
     }, 1800);
-  } catch {
-    emit('error', 'Unable to copy to clipboard.');
+  } else {
+    emit('error', 'Unable to copy automatically — please select and copy manually.');
   }
 }
 
