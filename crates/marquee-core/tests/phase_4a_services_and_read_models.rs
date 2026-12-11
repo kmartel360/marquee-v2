@@ -261,6 +261,7 @@ async fn settings_and_system_backups_and_logs() {
             language: "en".to_string(),
             log_level: "debug".to_string(),
             analytics_enabled: false,
+            ..Default::default()
         })
         .await
         .expect("update general");
