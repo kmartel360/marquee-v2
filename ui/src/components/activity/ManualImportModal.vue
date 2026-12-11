@@ -67,7 +67,7 @@ async function loadInitial(): Promise<void> {
 async function inspectDirectory(path: string): Promise<void> {
   loadingFs.value = true;
   try {
-    const res = await browseFilesystem({ path });
+    const res = await browseFilesystem({ path, include_files: true });
     fsEntries.value = res.entries.filter((e) => !e.is_dir);
     if (fsEntries.value.length === 1) {
       filePath.value = fsEntries.value[0].path;

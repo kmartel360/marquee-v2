@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-vue-next';
+import { AlertCircle, CheckCircle2, History, Loader2, Search } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
 import MediaHero from '@/components/media/MediaHero.vue';
@@ -12,8 +13,20 @@ import OwnedFilesLedger from '@/components/media/OwnedFilesLedger.vue';
 import SeasonEpisodeAccordion from '@/components/media/SeasonEpisodeAccordion.vue';
 import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
 import type { LifecycleTone } from '@/components/primitives/types';
-import { automaticSearch } from '@/api/acquisition';
-import { getMedia, rescanMedia, type MediaItemDetailResponse } from '@/api/media';
+import {
+  automaticSearch,
+  listHistory,
+  type ActivityHistoryResponse,
+} from '@/api/acquisition';
+import {
+  getMedia,
+  lookupMedia,
+  refreshMediaMetadata,
+  rematchMediaItem,
+  rescanMedia,
+  type MediaItemDetailResponse,
+  type MediaLookupResult,
+} from '@/api/media';
 import { getMediaManagementConfig } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { listTags, type TagResponse } from '@/api/tags';
@@ -25,6 +38,7 @@ import {
 } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
+import { formatDateTime } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -62,6 +76,17 @@ const releasePickerScope = ref<{
 const organizeOpen = ref(false);
 const organizeTargetId = ref<string | null>(null);
 const editDrawerOpen = ref(false);
+
+// Fix Match (Re-identify) modal
+const fixMatchOpen = ref(false);
+const fixMatchQuery = ref('');
+const fixMatchSearching = ref(false);
+const fixMatchApplying = ref<number | null>(null);
+const fixMatchResults = ref<MediaLookupResult[]>([]);
+const fixMatchError = ref('');
+
+// Per-item activity history
+const itemHistory = ref<ActivityHistoryResponse[]>([]);
 
 const removeTargetId = ref<string | null>(null);
 const addExclusionOnRemove = ref(false);
@@ -145,16 +170,20 @@ async function loadAll(preferredTargetId?: string): Promise<void> {
 }
 
 async function loadAuxiliary(): Promise<void> {
-  const [profilesRes, tagsRes, mmRes] = await Promise.allSettled([
+  const [profilesRes, tagsRes, mmRes, histRes] = await Promise.allSettled([
     listQualityProfiles(),
     listTags(),
     auth.hasPermission('system.settings') ? getMediaManagementConfig() : Promise.reject(new Error('no-perm')),
+    listHistory({ media_item_id: props.id, page: 1, page_size: 25 }),
   ]);
   if (profilesRes.status === 'fulfilled') profiles.value = profilesRes.value;
   if (tagsRes.status === 'fulfilled') tags.value = tagsRes.value;
   if (mmRes.status === 'fulfilled') {
     readOnlyMode.value = Boolean(mmRes.value.read_only_mode);
     recycleBinPath.value = mmRes.value.recycle_bin_path ?? null;
+  }
+  if (histRes.status === 'fulfilled') {
+    itemHistory.value = histRes.value.items;
   }
 }
 
@@ -253,6 +282,67 @@ async function handleRescan(): Promise<void> {
     };
   } finally {
     busyAction.value = null;
+  }
+}
+
+async function handleRefreshMetadata(): Promise<void> {
+  if (!canManage.value) return;
+  busyAction.value = 'refreshMetadata';
+  banner.value = null;
+  try {
+    const updated = await refreshMediaMetadata(props.id);
+    media.value = updated;
+    banner.value = { tone: 'ok', text: `Metadata refreshed from TMDB for "${updated.title}".` };
+    await loadAll();
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Failed to refresh metadata.',
+    };
+  } finally {
+    busyAction.value = null;
+  }
+}
+
+function openFixMatch(): void {
+  if (!media.value) return;
+  fixMatchQuery.value = media.value.title;
+  fixMatchResults.value = [];
+  fixMatchError.value = '';
+  fixMatchOpen.value = true;
+  void runFixMatchSearch();
+}
+
+async function runFixMatchSearch(): Promise<void> {
+  if (!media.value || !fixMatchQuery.value.trim()) return;
+  fixMatchSearching.value = true;
+  fixMatchError.value = '';
+  try {
+    fixMatchResults.value = await lookupMedia({
+      term: fixMatchQuery.value.trim(),
+      media_type: media.value.media_type,
+    });
+  } catch (err) {
+    fixMatchError.value = err instanceof ApiClientError ? err.message : 'TMDB lookup failed.';
+  } finally {
+    fixMatchSearching.value = false;
+  }
+}
+
+async function applyFixMatch(hit: MediaLookupResult): Promise<void> {
+  if (!hit.tmdb_id) return;
+  fixMatchApplying.value = hit.tmdb_id;
+  fixMatchError.value = '';
+  try {
+    const updated = await rematchMediaItem(props.id, { tmdb_id: hit.tmdb_id });
+    media.value = updated;
+    fixMatchOpen.value = false;
+    banner.value = { tone: 'ok', text: `Re-matched to "${updated.title}" (TMDB #${hit.tmdb_id}).` };
+    await loadAll();
+  } catch (err) {
+    fixMatchError.value = err instanceof ApiClientError ? err.message : 'Failed to re-match item.';
+  } finally {
+    fixMatchApplying.value = null;
   }
 }
 
@@ -363,6 +453,8 @@ const organizeTargetLabel = computed(() => {
         @auto-search="handleAutoSearch()"
         @interactive-search="openInteractiveSearch()"
         @rescan="handleRescan()"
+        @refresh-metadata="handleRefreshMetadata()"
+        @fix-match="openFixMatch()"
         @organize="openOrganize()"
         @edit="editDrawerOpen = true"
         @delete="requestRemoveTarget()"
@@ -415,6 +507,40 @@ const organizeTargetLabel = computed(() => {
             @auto-search-scope="(scope) => handleAutoSearch(scope)"
             @interactive-search-scope="(scope) => openInteractiveSearch(scope)"
           />
+
+          <!-- Per-Item Activity History -->
+          <section class="border border-border bg-card rounded-ui overflow-hidden">
+            <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2">
+              <div class="flex items-center gap-2">
+                <History class="h-3.5 w-3.5 text-accent" />
+                <span class="micro-label">ACTIVITY HISTORY ({{ itemHistory.length }})</span>
+              </div>
+            </header>
+            <div v-if="itemHistory.length === 0" class="px-4 py-6 text-center text-xs font-mono text-muted">
+              No grabs, imports, or upgrades recorded for this title yet.
+            </div>
+            <ul v-else class="divide-y divide-border">
+              <li
+                v-for="ev in itemHistory"
+                :key="String(ev.id)"
+                class="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+              >
+                <div class="min-w-0 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-fg rounded-chip">
+                      {{ ev.event_type }}
+                    </span>
+                    <span v-if="ev.quality" class="font-mono text-[11px] text-accent">{{ ev.quality }}</span>
+                    <span v-if="ev.indexer_name" class="font-mono text-[11px] text-muted">{{ ev.indexer_name }}</span>
+                  </div>
+                  <div class="font-mono text-[11px] text-fg break-all">{{ ev.source_title }}</div>
+                </div>
+                <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
+                  {{ formatDateTime(ev.created_at) }}
+                </span>
+              </li>
+            </ul>
+          </section>
         </div>
 
         <!-- Right Metadata Rail (4 cols) -->
@@ -458,6 +584,70 @@ const organizeTargetLabel = computed(() => {
         @close="editDrawerOpen = false"
         @saved="loadAll()"
       />
+
+      <!-- Fix Match (Re-identify) Modal -->
+      <ArchitecturalModal
+        :open="fixMatchOpen"
+        title="Fix Match (Identify via TMDB)"
+        size="md"
+        @close="fixMatchOpen = false"
+      >
+        <div class="space-y-3">
+          <p v-if="fixMatchError" class="alert alert-err" role="alert">{{ fixMatchError }}</p>
+          <form class="flex gap-2" @submit.prevent="runFixMatchSearch">
+            <input
+              v-model="fixMatchQuery"
+              type="search"
+              class="field text-base sm:text-sm flex-1"
+              placeholder="Search TMDB title…"
+            />
+            <button type="submit" class="btn btn-primary shrink-0" :disabled="fixMatchSearching">
+              <Loader2 v-if="fixMatchSearching" class="h-3.5 w-3.5 animate-spin" />
+              <Search v-else class="h-3.5 w-3.5" />
+              <span>Search</span>
+            </button>
+          </form>
+
+          <div
+            v-if="fixMatchResults.length === 0 && !fixMatchSearching"
+            class="py-8 text-center text-xs font-mono text-muted"
+          >
+            No matching titles found on TMDB.
+          </div>
+          <div v-else class="divide-y divide-border border border-border rounded-ui bg-bg max-h-80 overflow-y-auto">
+            <div
+              v-for="hit in fixMatchResults"
+              :key="`${hit.tmdb_id}-${hit.title}`"
+              class="p-2.5 flex items-center justify-between gap-3 text-xs"
+            >
+              <div class="flex items-center gap-2.5 min-w-0">
+                <img
+                  v-if="hit.poster_url"
+                  :src="hit.poster_url"
+                  :alt="hit.title"
+                  class="h-12 w-8 object-cover rounded-[2px] border border-border shrink-0"
+                />
+                <div class="min-w-0">
+                  <div class="font-semibold text-fg truncate">
+                    {{ hit.title }} <span v-if="hit.year" class="font-mono text-muted">({{ hit.year }})</span>
+                  </div>
+                  <div v-if="hit.tmdb_id" class="font-mono text-[10px] text-muted">TMDB #{{ hit.tmdb_id }}</div>
+                  <div v-if="hit.overview" class="text-[11px] text-muted line-clamp-2">{{ hit.overview }}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary shrink-0"
+                :disabled="!hit.tmdb_id || fixMatchApplying === hit.tmdb_id"
+                @click="applyFixMatch(hit)"
+              >
+                <Loader2 v-if="fixMatchApplying === hit.tmdb_id" class="h-3.5 w-3.5 animate-spin" />
+                <span>Match</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </ArchitecturalModal>
 
       <!-- Remove Version Target Confirmation -->
       <ConfirmModal

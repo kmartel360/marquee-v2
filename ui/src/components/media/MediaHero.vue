@@ -3,9 +3,11 @@ import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   ArrowLeft,
+  DownloadCloud,
   Film,
   FolderSync,
   Layers,
+  Link2,
   Loader2,
   Pencil,
   RefreshCw,
@@ -44,6 +46,8 @@ const emit = defineEmits<{
   autoSearch: [];
   interactiveSearch: [];
   rescan: [];
+  refreshMetadata: [];
+  fixMatch: [];
   organize: [];
   edit: [];
   delete: [];
@@ -247,6 +251,27 @@ const isBusy = computed(() => Boolean(props.busyAction));
             <Loader2 v-if="busyAction === 'rescan'" class="h-3.5 w-3.5 animate-spin" />
             <RefreshCw v-else class="h-3.5 w-3.5" />
             <span>Rescan</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn"
+            :disabled="isBusy"
+            @click="emit('refreshMetadata')"
+          >
+            <Loader2 v-if="busyAction === 'refreshMetadata'" class="h-3.5 w-3.5 animate-spin" />
+            <DownloadCloud v-else class="h-3.5 w-3.5" />
+            <span>Refresh Metadata</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn"
+            :disabled="isBusy"
+            @click="emit('fixMatch')"
+          >
+            <Link2 class="h-3.5 w-3.5" />
+            <span>Fix Match</span>
           </button>
 
           <button

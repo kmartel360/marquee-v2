@@ -15,6 +15,9 @@ const previewOrganizeMock = vi.fn();
 
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
+  lookupMedia: vi.fn().mockResolvedValue([]),
+  refreshMediaMetadata: vi.fn().mockResolvedValue({}),
+  rematchMediaItem: vi.fn().mockResolvedValue({}),
   rescanMedia: vi.fn().mockResolvedValue({ job_id: '77' }),
   deleteMediaFile: vi.fn().mockResolvedValue({}),
   upsertMovie: vi.fn().mockResolvedValue({}),
@@ -41,6 +44,7 @@ vi.mock('@/api/acquisition', () => ({
   }),
   interactiveSearch: (...args: unknown[]) => interactiveSearchMock(...args),
   grabRelease: vi.fn().mockResolvedValue({ outcome: 'grabbed' }),
+  listHistory: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 25, has_more: false }),
 }));
 
 vi.mock('@/api/mediaManagement', () => ({

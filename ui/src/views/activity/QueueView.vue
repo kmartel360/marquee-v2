@@ -7,6 +7,7 @@ import {
   Clock,
   FolderInput,
   Loader2,
+  Pause,
   Play,
   RefreshCw,
   Search,
@@ -24,12 +25,14 @@ import {
   grabDelayedNow,
   listBlocklist,
   listDelayedGrabs,
+  listDownloadClients,
   listHistory,
   removeBlocklistEntry,
   removeQueueItem,
   runCompletedDownloadHandling,
   type ActivityHistoryResponse,
   type BlocklistEntryResponse,
+  type DownloadClientResponse,
   type PendingDelayedGrabResponse,
   type QueueEntryResponse,
 } from '@/api/acquisition';
@@ -50,6 +53,8 @@ const queueEntries = ref<QueueEntryResponse[]>([]);
 const delayedItems = ref<PendingDelayedGrabResponse[]>([]);
 const historyItems = ref<ActivityHistoryResponse[]>([]);
 const blocklistItems = ref<BlocklistEntryResponse[]>([]);
+const unhealthyClients = ref<DownloadClientResponse[]>([]);
+const autoRefresh = ref(true);
 
 const searchQuery = ref('');
 const clientFilter = ref('all');
@@ -107,9 +112,14 @@ async function loadTab(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [qRes, dRes] = await Promise.all([getQueue(), listDelayedGrabs({ page: 1, page_size: 50 })]);
+    const [qRes, dRes, dcRes] = await Promise.all([
+      getQueue(),
+      listDelayedGrabs({ page: 1, page_size: 50 }),
+      listDownloadClients().catch(() => []),
+    ]);
     queueEntries.value = qRes;
     delayedItems.value = dRes.items.filter((d) => d.state === 'pending');
+    unhealthyClients.value = dcRes.filter((c) => c.enabled && Boolean(c.last_error));
 
     if (activeTab.value === 'history') {
       const hRes = await listHistory({ page: 1, page_size: 50 });
@@ -129,7 +139,7 @@ watch(activeTab, () => void loadTab());
 
 const visibility = useDocumentVisibility();
 useIntervalFn(() => {
-  if (visibility.value === 'visible' && activeTab.value === 'active') {
+  if (autoRefresh.value && visibility.value === 'visible' && activeTab.value === 'active') {
     void getQueue().then((q) => (queueEntries.value = q)).catch(() => {});
   }
 }, 5000);
@@ -231,11 +241,21 @@ function rowBarColor(entry: QueueEntryResponse): string {
   <div class="space-y-4 min-w-0">
     <CommandBar
       :metrics="[
-        { label: 'AUTO-REFRESH 5S', tone: 'ok' },
+        { label: autoRefresh ? 'AUTO-REFRESH 5S' : 'AUTO-REFRESH PAUSED', tone: autoRefresh ? 'ok' : 'warn' },
         { label: `${queueEntries.length} in queue` },
       ]"
     >
       <template #actions>
+        <button
+          type="button"
+          class="btn"
+          @click="autoRefresh = !autoRefresh"
+        >
+          <Pause v-if="autoRefresh" class="h-3.5 w-3.5" />
+          <Play v-else class="h-3.5 w-3.5" />
+          <span>{{ autoRefresh ? 'Pause' : 'Resume' }}</span>
+        </button>
+
         <button
           v-if="canManage"
           type="button"
@@ -260,6 +280,20 @@ function rowBarColor(entry: QueueEntryResponse): string {
 
     <p v-if="feedback" class="alert alert-ok font-mono text-xs" role="status">{{ feedback }}</p>
     <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
+
+    <div
+      v-if="unhealthyClients.length > 0"
+      class="border border-warn/40 bg-warn-soft text-warn rounded-ui px-3.5 py-2.5 text-xs space-y-1"
+      role="status"
+    >
+      <div class="flex items-center gap-2 font-semibold">
+        <AlertTriangle class="h-4 w-4 shrink-0" />
+        <span>{{ unhealthyClients.length }} download client(s) reporting errors</span>
+      </div>
+      <div v-for="c in unhealthyClients" :key="String(c.id)" class="font-mono text-[11px] text-fg">
+        {{ c.name }}: {{ c.last_error }}
+      </div>
+    </div>
 
     <!-- Tab 1: Active Queue -->
     <section v-if="activeTab === 'active'" class="space-y-3">

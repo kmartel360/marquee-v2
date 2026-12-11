@@ -628,6 +628,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/{id}/assign-episodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["assign_file_episodes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health": {
         parameters: {
             query?: never;
@@ -1092,6 +1108,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/unmatched": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_unmatched"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logs/files": {
         parameters: {
             query?: never;
@@ -1518,6 +1550,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["sync_media_episodes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media/{id}/refresh-metadata": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["refresh_media_metadata"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media/{id}/rematch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["rematch_media_item"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2723,6 +2787,9 @@ export interface components {
         ApplySizePresetBody: {
             /** @description Preset name: `trash`, `compact`, `balanced`, `remux`, or `unlimited`. */
             preset: string;
+        };
+        AssignFileEpisodesBody: {
+            episode_ids: components["schemas"]["EpisodeId"][];
         };
         AsyncJobAcceptedResponse: {
             deduplicated: boolean;
@@ -4626,6 +4693,10 @@ export interface components {
              */
             version: number;
         };
+        RematchMediaBody: {
+            /** Format: int32 */
+            tmdb_id: number;
+        };
         RemoteLibraryInfo: {
             id: string;
             locations: string[];
@@ -5138,6 +5209,46 @@ export interface components {
             /** @description `"user_pin"` when authenticated with a TVDB v4 Subscriber PIN, else `"project_key"`. */
             mode: string;
             ok: boolean;
+        };
+        UnmatchedFileResponse: {
+            audio_codec?: string | null;
+            file_id: components["schemas"]["MediaFileId"];
+            library_id: components["schemas"]["LibraryId"];
+            library_name: string;
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_title: string;
+            media_type: components["schemas"]["MediaType"];
+            /** Format: int32 */
+            media_year?: number | null;
+            relative_path: string;
+            resolution?: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+            /** Format: int32 */
+            tmdb_id?: number | null;
+            version_label: string;
+            version_target_id: components["schemas"]["VersionTargetId"];
+            video_codec?: string | null;
+        };
+        UnmatchedItemResponse: {
+            /** Format: int64 */
+            file_count: number;
+            folder_path?: string | null;
+            id: components["schemas"]["MediaItemId"];
+            library_id?: components["schemas"]["LibraryId"] | null;
+            library_name?: string | null;
+            media_type: components["schemas"]["MediaType"];
+            sample_file?: string | null;
+            title: string;
+            /** Format: int64 */
+            total_size_bytes: number;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        UnmatchedSummaryResponse: {
+            total_count: number;
+            unmatched_files: components["schemas"]["UnmatchedFileResponse"][];
+            unmatched_items: components["schemas"]["UnmatchedItemResponse"][];
         };
         UpdateAuthSettingsBody: {
             forward_auth?: components["schemas"]["ForwardAuthConfigDto"];
@@ -6797,6 +6908,31 @@ export interface operations {
             };
         };
     };
+    assign_file_episodes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignFileEpisodesBody"];
+            };
+        };
+        responses: {
+            /** @description Media file assigned to episodes */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     api_health: {
         parameters: {
             query?: never;
@@ -8070,6 +8206,28 @@ export interface operations {
             };
         };
     };
+    list_unmatched: {
+        parameters: {
+            query?: {
+                library_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unmatched titles and unlinked episode files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnmatchedSummaryResponse"];
+                };
+            };
+        };
+    };
     list_log_files: {
         parameters: {
             query?: never;
@@ -8855,6 +9013,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EpisodeSyncResponse"];
+                };
+            };
+        };
+    };
+    refresh_media_metadata: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Metadata refreshed from TMDB */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaItemDetailResponse"];
+                };
+            };
+        };
+    };
+    rematch_media_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RematchMediaBody"];
+            };
+        };
+        responses: {
+            /** @description Media item re-matched to TMDB ID and refreshed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaItemDetailResponse"];
                 };
             };
         };

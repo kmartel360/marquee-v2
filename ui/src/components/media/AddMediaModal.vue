@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { Check, Film, Loader2, Search, Sparkles, Tv } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import { automaticSearch } from '@/api/acquisition';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import {
   lookupMedia,
@@ -47,6 +48,7 @@ const chosenRootFolderId = ref<string>('');
 const chosenProfileId = ref<string>('');
 const folderName = ref('');
 const monitored = ref(true);
+const searchOnAdd = ref(true);
 const monitorPreset = ref<MonitorPreset>('all');
 const minimumAvailability = ref<MinimumAvailability>('released');
 const submitting = ref(false);
@@ -183,7 +185,7 @@ async function submitAdd(): Promise<void> {
       }
     }
 
-    await createTarget(mediaItemId, {
+    const createdTarget = await createTarget(mediaItemId, {
       library_id: Number(chosenLibraryId.value),
       root_folder_id: Number(chosenRootFolderId.value),
       label: 'Default',
@@ -197,6 +199,10 @@ async function submitAdd(): Promise<void> {
       tag_ids: [],
       inherit_library_defaults: !chosenProfileId.value,
     });
+
+    if (searchOnAdd.value && monitored.value && createdTarget?.summary?.id) {
+      void automaticSearch({ version_target_id: String(createdTarget.summary.id) }).catch(() => {});
+    }
 
     emit('added', mediaItemId);
     emit('close');
@@ -415,10 +421,16 @@ watch(chosenLibraryId, () => {
             </select>
           </div>
 
-          <label class="flex items-center gap-2 pt-4 text-xs text-fg cursor-pointer">
-            <input v-model="monitored" type="checkbox" class="h-4 w-4 accent-accent" />
-            Monitor for automatic downloads
-          </label>
+          <div class="space-y-2 pt-3 sm:col-span-2">
+            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="monitored" type="checkbox" class="h-4 w-4 accent-accent" />
+              Monitor for automatic downloads
+            </label>
+            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="searchOnAdd" type="checkbox" class="h-4 w-4 accent-accent" :disabled="!monitored" />
+              Search for missing media immediately after adding
+            </label>
+          </div>
         </div>
       </div>
 

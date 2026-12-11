@@ -15,6 +15,11 @@ export type MediaFileResponse = Schema<'MediaFileResponse'>;
 export type MediaAliasDto = Schema<'MediaAliasDto'>;
 export type ExternalIdDto = Schema<'ExternalIdDto'>;
 export type MediaLookupResult = Schema<'MediaLookupResult'>;
+export type UnmatchedItemResponse = Schema<'UnmatchedItemResponse'>;
+export type UnmatchedFileResponse = Schema<'UnmatchedFileResponse'>;
+export type UnmatchedSummaryResponse = Schema<'UnmatchedSummaryResponse'>;
+export type RematchMediaBody = Schema<'RematchMediaBody'>;
+export type AssignFileEpisodesBody = Schema<'AssignFileEpisodesBody'>;
 export type UpsertMovieBody = Schema<'UpsertMovieBody'>;
 export type UpsertSeriesBody = Schema<'UpsertSeriesBody'>;
 export type UpsertSeasonBody = Schema<'UpsertSeasonBody'>;
@@ -82,6 +87,28 @@ export function rescanMedia(id: string): Promise<AsyncJobAcceptedResponse> {
 /** Deletes a media file from disk (recycle-bin aware); returns the removed file row. */
 export function deleteMediaFile(fileId: string): Promise<MediaFileResponse> {
   return api.delete('/api/v1/files/{id}', { path: { id: fileId } });
+}
+
+/** Lists unmatched scanned titles (no TMDB ID) and unlinked episode files. */
+export function listUnmatched(query?: { library_id?: number | string }): Promise<UnmatchedSummaryResponse> {
+  return api.get('/api/v1/library/unmatched', {
+    query: query?.library_id != null && query.library_id !== '' ? { library_id: Number(query.library_id) } : undefined,
+  });
+}
+
+/** Refreshes a media item's metadata (and TV seasons/episodes) from TMDB. */
+export function refreshMediaMetadata(id: string): Promise<MediaItemDetailResponse> {
+  return api.post('/api/v1/media/{id}/refresh-metadata', { path: { id }, timeoutMs: 120_000 });
+}
+
+/** Re-matches a media item to a different TMDB ID and immediately refreshes metadata. */
+export function rematchMediaItem(id: string, body: RematchMediaBody): Promise<MediaItemDetailResponse> {
+  return api.post('/api/v1/media/{id}/rematch', { path: { id }, body, timeoutMs: 120_000 });
+}
+
+/** Assigns a scanned series/anime media file to one or more episodes. */
+export async function assignFileEpisodes(fileId: string, body: AssignFileEpisodesBody): Promise<void> {
+  await api.post('/api/v1/files/{id}/assign-episodes', { path: { id: fileId }, body });
 }
 
 // ── Collections ──────────────────────────────────────────────────────────

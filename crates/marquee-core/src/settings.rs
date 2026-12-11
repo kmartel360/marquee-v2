@@ -840,6 +840,26 @@ impl SettingsService {
         })
     }
 
+    pub async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
+        let meta = self.get_metadata().await?;
+        let secrets = self.get_metadata_secrets().await?;
+        let key = secrets.tmdb_api_key.clone().ok_or_else(|| {
+            CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
+        })?;
+        let prefs = TmdbPreferences {
+            language: meta.settings.language,
+            region: meta.settings.region,
+            include_adult: meta.settings.include_adult,
+        };
+        TmdbClient::new(
+            self.http.clone(),
+            meta.settings.tmdb_base_url.trim(),
+            SecretString::from(key),
+            prefs,
+        )
+        .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))
+    }
+
     pub async fn test_tmdb(
         &self,
         override_api_key: Option<&str>,

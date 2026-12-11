@@ -228,7 +228,15 @@ export async function getQueueSummary(): Promise<{
   }
 }
 
-/** No unmatched-files endpoint exists in `/api/v1` yet; reports unsupported so polling stops. */
+/** Sidebar unmatched badge: counts unmatched scanned titles and unlinked episode files. */
 export async function getUnmatchedCount(): Promise<{ count: number; supported: boolean }> {
-  return { count: 0, supported: false };
+  try {
+    const res = await api.get('/api/v1/library/unmatched');
+    return { count: res.total_count, supported: true };
+  } catch (err) {
+    if (isApiClientError(err, 404) || isApiClientError(err, 405) || isApiClientError(err, 403)) {
+      return { count: 0, supported: false };
+    }
+    return { count: 0, supported: true };
+  }
 }

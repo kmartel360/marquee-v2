@@ -2242,6 +2242,51 @@
         ]
       }
     },
+    "/api/v1/files/{id}/assign-episodes": {
+      "post": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "assign_file_episodes",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media file ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaFileId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignFileEpisodesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Media file assigned to episodes"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/health": {
       "get": {
         "tags": [
@@ -4527,6 +4572,51 @@
         ]
       }
     },
+    "/api/v1/library/unmatched": {
+      "get": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "list_unmatched",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unmatched titles and unlinked episode files",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnmatchedSummaryResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/logs/files": {
       "get": {
         "tags": [
@@ -6083,6 +6173,100 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EpisodeSyncResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media/{id}/refresh-metadata": {
+      "post": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "refresh_media_metadata",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata refreshed from TMDB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaItemDetailResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media/{id}/rematch": {
+      "post": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "rematch_media_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RematchMediaBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Media item re-matched to TMDB ID and refreshed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaItemDetailResponse"
                 }
               }
             }
@@ -10820,6 +11004,20 @@
           "preset": {
             "type": "string",
             "description": "Preset name: `trash`, `compact`, `balanced`, `remux`, or `unlimited`."
+          }
+        }
+      },
+      "AssignFileEpisodesBody": {
+        "type": "object",
+        "required": [
+          "episode_ids"
+        ],
+        "properties": {
+          "episode_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeId"
+            }
           }
         }
       },
@@ -18139,6 +18337,18 @@
           }
         }
       },
+      "RematchMediaBody": {
+        "type": "object",
+        "required": [
+          "tmdb_id"
+        ],
+        "properties": {
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "RemoteLibraryInfo": {
         "type": "object",
         "required": [
@@ -20033,6 +20243,176 @@
           },
           "ok": {
             "type": "boolean"
+          }
+        }
+      },
+      "UnmatchedFileResponse": {
+        "type": "object",
+        "required": [
+          "file_id",
+          "media_item_id",
+          "media_title",
+          "media_type",
+          "library_id",
+          "library_name",
+          "version_target_id",
+          "version_label",
+          "relative_path",
+          "size_bytes"
+        ],
+        "properties": {
+          "audio_codec": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_id": {
+            "$ref": "#/components/schemas/MediaFileId"
+          },
+          "library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "library_name": {
+            "type": "string"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_title": {
+            "type": "string"
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "media_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tmdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "version_label": {
+            "type": "string"
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          },
+          "video_codec": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UnmatchedItemResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "media_type",
+          "file_count",
+          "total_size_bytes"
+        ],
+        "properties": {
+          "file_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "library_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "sample_file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_size_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "UnmatchedSummaryResponse": {
+        "type": "object",
+        "required": [
+          "unmatched_items",
+          "unmatched_files",
+          "total_count"
+        ],
+        "properties": {
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unmatched_files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnmatchedFileResponse"
+            }
+          },
+          "unmatched_items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnmatchedItemResponse"
+            }
           }
         }
       },
