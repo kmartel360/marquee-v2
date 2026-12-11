@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -5,6 +6,7 @@ use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use moka::future::Cache;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,18 +16,26 @@ use uuid::Uuid;
 
 use marquee_db::{
     DbPools,
-    entities::{roles, sessions, settings as settings_entity, user_identities, user_roles, users},
+    entities::{
+        media_servers, roles, sessions, settings as settings_entity, user_identities, user_roles,
+        users,
+    },
 };
-use marquee_domain::UserId;
+use marquee_domain::{MediaServerId, UserId};
 use marquee_integrations::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_urls_in_text,
     reject_cloud_metadata_url,
 };
+use marquee_integrations::media_servers::{
+    PlexDiscoveryStore, plex_discovery::fetch_server_users as fetch_plex_server_users,
+};
 
 use crate::auth::{AuthPrincipal, AuthService, record_audit_tx};
-use crate::crypto::generate_opaque_token;
+use crate::crypto::{SecretKey, generate_opaque_token};
 use crate::error::CoreError;
 use crate::settings::SettingsService;
+
+const MEDIA_SERVER_TOKEN_AAD: &[u8] = b"marquee:media_server:api_token";
 
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
 const PLEX_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
@@ -38,6 +48,88 @@ pub struct AuthProvidersSummary {
     pub plex_enabled: bool,
     pub jellyfin_enabled: bool,
     pub forward_auth_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalServerUserView {
+    pub external_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub is_owner: bool,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub linked_user_id: Option<String>,
+    pub linked_username: Option<String>,
+    pub linked_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalLinkedUserView {
+    pub provider: String,
+    pub external_id: String,
+    pub external_username: Option<String>,
+    pub external_email: Option<String>,
+    pub user_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarqueeUserOptionView {
+    pub id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalAuthUsersView {
+    pub server_users: Vec<ExternalServerUserView>,
+    pub linked_users: Vec<ExternalLinkedUserView>,
+    pub marquee_users: Vec<MarqueeUserOptionView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrantExternalUserInput {
+    pub external_id: String,
+    pub external_username: String,
+    pub external_email: Option<String>,
+    /// `"link"` or `"create"`
+    pub mode: String,
+    pub marquee_user_id: Option<String>,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JellyfinRemoteUser {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Policy", default)]
+    policy: JellyfinRemoteUserPolicy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct JellyfinRemoteUserPolicy {
+    #[serde(rename = "IsAdministrator", default)]
+    is_administrator: bool,
+    #[serde(rename = "IsDisabled", default)]
+    is_disabled: bool,
+}
+
+fn normalize_external_provider(raw: &str) -> Result<&'static str, CoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "plex" => Ok("plex"),
+        "jellyfin" | "emby" => Ok("jellyfin"),
+        other => Err(CoreError::validation(
+            format!("Unsupported external auth provider '{other}'"),
+            Some("provider"),
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -930,6 +1022,490 @@ impl ExternalAuthService {
 
         self.auth.sessions().invalidate_user(uid).await;
         Ok(uid)
+    }
+
+    // -----------------------------------------------------------------------
+    // Explicit Access Grants (Plex, Jellyfin, and Emby Server User Discovery)
+    // -----------------------------------------------------------------------
+
+    async fn load_provider_identity_context(
+        &self,
+        provider: &str,
+    ) -> Result<
+        (
+            HashMap<String, users::Model>,
+            HashMap<String, Vec<String>>,
+            HashMap<String, user_identities::Model>,
+            Vec<ExternalLinkedUserView>,
+            Vec<MarqueeUserOptionView>,
+        ),
+        CoreError,
+    > {
+        let conn = self.db.read().conn();
+        let all_users = users::Entity::find().all(conn).await?;
+        let all_roles = roles::Entity::find().all(conn).await?;
+        let all_user_roles = user_roles::Entity::find().all(conn).await?;
+        let idents = user_identities::Entity::find()
+            .filter(user_identities::Column::Provider.eq(provider))
+            .all(conn)
+            .await?;
+
+        let role_name_by_id: HashMap<i64, String> =
+            all_roles.into_iter().map(|r| (r.id, r.name)).collect();
+        let mut user_roles_map: HashMap<String, Vec<String>> = HashMap::new();
+        for ur in all_user_roles {
+            if let Some(rname) = role_name_by_id.get(&ur.role_id) {
+                user_roles_map
+                    .entry(ur.user_id)
+                    .or_default()
+                    .push(rname.clone());
+            }
+        }
+        let user_map: HashMap<String, users::Model> =
+            all_users.iter().map(|u| (u.id.clone(), u.clone())).collect();
+
+        let mut ident_by_subject: HashMap<String, user_identities::Model> = HashMap::new();
+        let mut linked_users = Vec::new();
+        for id in idents {
+            if let Some(u) = user_map.get(&id.user_id) {
+                let meta: Option<Value> = id
+                    .metadata_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok());
+                linked_users.push(ExternalLinkedUserView {
+                    provider: provider.to_string(),
+                    external_id: id.provider_subject.clone(),
+                    external_username: meta
+                        .as_ref()
+                        .and_then(|v| v.get("username"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    external_email: meta
+                        .as_ref()
+                        .and_then(|v| v.get("email"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    user_id: u.id.clone(),
+                    username: u.username.clone(),
+                    email: u.email.clone(),
+                    roles: user_roles_map.get(&u.id).cloned().unwrap_or_default(),
+                    created_at: id.created_at.to_rfc3339(),
+                });
+            }
+            ident_by_subject.insert(id.provider_subject.clone(), id);
+        }
+
+        let marquee_users = all_users
+            .into_iter()
+            .filter(|u| !u.disabled)
+            .map(|u| {
+                let roles = user_roles_map.get(&u.id).cloned().unwrap_or_default();
+                MarqueeUserOptionView {
+                    id: u.id,
+                    username: u.username,
+                    email: u.email,
+                    roles,
+                }
+            })
+            .collect();
+
+        Ok((
+            user_map,
+            user_roles_map,
+            ident_by_subject,
+            linked_users,
+            marquee_users,
+        ))
+    }
+
+    pub async fn list_plex_auth_users(
+        &self,
+        plex_store: &PlexDiscoveryStore,
+        caller_user_id: &str,
+        discovery_token: Option<&str>,
+        machine_id: Option<&str>,
+    ) -> Result<ExternalAuthUsersView, CoreError> {
+        let (user_map, user_roles_map, ident_by_subject, linked_users, marquee_users) =
+            self.load_provider_identity_context("plex").await?;
+
+        let mut server_users = Vec::new();
+        if let (Some(dt), Some(mid)) = (
+            discovery_token.map(str::trim).filter(|s| !s.is_empty()),
+            machine_id.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let discovered = fetch_plex_server_users(
+                &self.http,
+                plex_store,
+                caller_user_id,
+                dt,
+                mid,
+            )
+            .await
+            .map_err(|e| CoreError::BadRequest(e.to_string()))?;
+
+            for du in discovered {
+                let linked = ident_by_subject
+                    .get(&du.plex_id)
+                    .and_then(|ident| user_map.get(&ident.user_id));
+                server_users.push(ExternalServerUserView {
+                    external_id: du.plex_id,
+                    username: du.username,
+                    email: du.email,
+                    thumb: du.thumb,
+                    is_owner: du.is_owner,
+                    is_admin: du.is_owner,
+                    disabled: false,
+                    linked_user_id: linked.map(|u| u.id.clone()),
+                    linked_username: linked.map(|u| u.username.clone()),
+                    linked_roles: linked
+                        .and_then(|u| user_roles_map.get(&u.id).cloned())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        Ok(ExternalAuthUsersView {
+            server_users,
+            linked_users,
+            marquee_users,
+        })
+    }
+
+    /// Lists users from a configured Jellyfin or Emby media server (`GET {base_url}/Users`)
+    /// joined with Marquee's `user_identities` table so admins can explicitly grant or revoke access.
+    pub async fn list_jellyfin_auth_users(
+        &self,
+        media_server_id: Option<MediaServerId>,
+        secret_key: &SecretKey,
+    ) -> Result<ExternalAuthUsersView, CoreError> {
+        let (user_map, user_roles_map, ident_by_subject, linked_users, marquee_users) =
+            self.load_provider_identity_context("jellyfin").await?;
+
+        let mut server_users = Vec::new();
+        if let Some(ms_id) = media_server_id {
+            let server = media_servers::Entity::find_by_id(ms_id.as_i64())
+                .one(self.db.read().conn())
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Media server {} not found", ms_id.as_i64()))
+                })?;
+            if server.server_type != "jellyfin" && server.server_type != "emby" {
+                return Err(CoreError::validation(
+                    "Selected media server must be a Jellyfin or Emby server",
+                    Some("media_server_id"),
+                ));
+            }
+            let enc = server.api_token_enc.as_deref().ok_or_else(|| {
+                CoreError::validation(
+                    format!("Media server '{}' has no API token configured", server.name),
+                    Some("media_server_id"),
+                )
+            })?;
+            let token = secret_key
+                .decrypt_with_aad(enc, MEDIA_SERVER_TOKEN_AAD)?
+                .expose_secret()
+                .to_string();
+            let base = server.base_url.trim_end_matches('/');
+            let users_url = format!("{base}/Users");
+            reject_cloud_metadata_url(&users_url)
+                .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
+            let client = self
+                .http
+                .get_or_build_no_redirects(server.allow_insecure_tls, None)
+                .await
+                .map_err(CoreError::Internal)?;
+            let res = client
+                .get(&users_url)
+                .header("Accept", "application/json")
+                .header("X-Emby-Token", &token)
+                .send()
+                .await
+                .map_err(|e| {
+                    CoreError::BadRequest(format!(
+                        "Failed to fetch users from {}: {}",
+                        server.name,
+                        redact_urls_in_text(&e.to_string())
+                    ))
+                })?;
+            if !res.status().is_success() {
+                return Err(CoreError::BadRequest(format!(
+                    "{} returned HTTP {} while listing users",
+                    server.name,
+                    res.status()
+                )));
+            }
+            let remote_users: Vec<JellyfinRemoteUser> =
+                read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| {
+                        CoreError::BadRequest(format!("Invalid user list from {}: {e}", server.name))
+                    })?;
+
+            for ru in remote_users {
+                let linked = ident_by_subject
+                    .get(&ru.id)
+                    .and_then(|ident| user_map.get(&ident.user_id));
+                server_users.push(ExternalServerUserView {
+                    external_id: ru.id,
+                    username: ru.name,
+                    email: None,
+                    thumb: None,
+                    is_owner: ru.policy.is_administrator,
+                    is_admin: ru.policy.is_administrator,
+                    disabled: ru.policy.is_disabled,
+                    linked_user_id: linked.map(|u| u.id.clone()),
+                    linked_username: linked.map(|u| u.username.clone()),
+                    linked_roles: linked
+                        .and_then(|u| user_roles_map.get(&u.id).cloned())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        Ok(ExternalAuthUsersView {
+            server_users,
+            linked_users,
+            marquee_users,
+        })
+    }
+
+    pub async fn grant_external_user_access(
+        &self,
+        raw_provider: &str,
+        input: GrantExternalUserInput,
+    ) -> Result<ExternalLinkedUserView, CoreError> {
+        let provider = normalize_external_provider(raw_provider)?;
+        let external_id = input.external_id.trim().to_string();
+        if external_id.is_empty() {
+            return Err(CoreError::validation(
+                "external_id is required",
+                Some("external_id"),
+            ));
+        }
+        let external_username = input.external_username.trim().to_string();
+        let external_email = input
+            .external_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mode = input.mode.trim().to_ascii_lowercase();
+        let now = Utc::now().fixed_offset();
+
+        let meta_json = serde_json::to_string(&json!({
+            "username": external_username,
+            "email": external_email,
+        }))
+        .ok();
+
+        let (user_id, username, email, role_names) = self
+            .db
+            .write_tx(|tx| {
+                let external_id = external_id.clone();
+                let external_username = external_username.clone();
+                let external_email = external_email.clone();
+                let mode = mode.clone();
+                let marquee_user_id = input.marquee_user_id.clone();
+                let role_opt = input.role.clone();
+                let meta_json = meta_json.clone();
+                Box::pin(async move {
+                    let target_user = if mode == "link" {
+                        let uid = marquee_user_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                CoreError::validation(
+                                    "marquee_user_id is required when mode is 'link'",
+                                    Some("marquee_user_id"),
+                                )
+                            })?;
+                        users::Entity::find_by_id(uid)
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| CoreError::NotFound(format!("User {uid} not found")))?
+                    } else if mode == "create" {
+                        let role_name = role_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Viewer");
+                        let role_row = roles::Entity::find()
+                            .filter(roles::Column::Name.eq(role_name))
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::validation(
+                                    format!("Role '{role_name}' does not exist"),
+                                    Some("role"),
+                                )
+                            })?;
+
+                        let base: String = external_username
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(56)
+                            .collect();
+                        let base = if base.is_empty() {
+                            format!("{provider}_user")
+                        } else {
+                            base
+                        };
+                        let mut candidate = base.clone();
+                        for suffix in 1..=20 {
+                            let taken = users::Entity::find()
+                                .filter(users::Column::Username.eq(&candidate))
+                                .one(tx)
+                                .await?
+                                .is_some();
+                            if !taken {
+                                break;
+                            }
+                            candidate = format!("{base}_{suffix}");
+                        }
+                        let new_uid = Uuid::new_v4().to_string();
+                        let created = users::ActiveModel {
+                            id: Set(new_uid.clone()),
+                            username: Set(candidate),
+                            email: Set(external_email.clone()),
+                            password_hash: Set(None),
+                            disabled: Set(false),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+
+                        user_roles::ActiveModel {
+                            user_id: Set(created.id.clone()),
+                            role_id: Set(role_row.id),
+                            source: Set("manual".to_string()),
+                        }
+                        .insert(tx)
+                        .await?;
+
+                        created
+                    } else {
+                        return Err(CoreError::validation(
+                            "mode must be 'link' or 'create'",
+                            Some("mode"),
+                        ));
+                    };
+
+                    if let Some(existing_ident) = user_identities::Entity::find()
+                        .filter(user_identities::Column::Provider.eq(provider))
+                        .filter(user_identities::Column::ProviderSubject.eq(&external_id))
+                        .one(tx)
+                        .await?
+                    {
+                        let mut active: user_identities::ActiveModel = existing_ident.into();
+                        active.user_id = Set(target_user.id.clone());
+                        active.metadata_json = Set(meta_json);
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+                    } else {
+                        user_identities::ActiveModel {
+                            user_id: Set(target_user.id.clone()),
+                            provider: Set(provider.to_string()),
+                            provider_subject: Set(external_id.clone()),
+                            metadata_json: Set(meta_json),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    let ur_rows = user_roles::Entity::find()
+                        .filter(user_roles::Column::UserId.eq(&target_user.id))
+                        .all(tx)
+                        .await?;
+                    let mut role_names = Vec::new();
+                    for ur in ur_rows {
+                        if let Some(r) = roles::Entity::find_by_id(ur.role_id).one(tx).await? {
+                            role_names.push(r.name);
+                        }
+                    }
+
+                    record_audit_tx(
+                        tx,
+                        None,
+                        &format!("auth.{provider}_access_granted"),
+                        Some("user"),
+                        Some(&target_user.id),
+                        None,
+                        Some(json!({ "provider": provider, "external_id": external_id, "mode": mode })),
+                    )
+                    .await?;
+
+                    Ok::<_, CoreError>((
+                        target_user.id,
+                        target_user.username,
+                        target_user.email,
+                        role_names,
+                    ))
+                })
+            })
+            .await?;
+
+        Ok(ExternalLinkedUserView {
+            provider: provider.to_string(),
+            external_id,
+            external_username: if external_username.is_empty() {
+                None
+            } else {
+                Some(external_username)
+            },
+            external_email,
+            user_id,
+            username,
+            email,
+            roles: role_names,
+            created_at: now.to_rfc3339(),
+        })
+    }
+
+    pub async fn revoke_external_user_access(
+        &self,
+        raw_provider: &str,
+        external_id: &str,
+    ) -> Result<(), CoreError> {
+        let provider = normalize_external_provider(raw_provider)?;
+        let subject = external_id.trim().to_string();
+        self.db
+            .write_tx(|tx| {
+                let subject = subject.clone();
+                Box::pin(async move {
+                    let Some(existing) = user_identities::Entity::find()
+                        .filter(user_identities::Column::Provider.eq(provider))
+                        .filter(user_identities::Column::ProviderSubject.eq(&subject))
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Granted {provider} identity '{subject}' not found"
+                        )));
+                    };
+                    let uid = existing.user_id.clone();
+                    user_identities::Entity::delete_by_id(existing.id)
+                        .exec(tx)
+                        .await?;
+                    record_audit_tx(
+                        tx,
+                        None,
+                        &format!("auth.{provider}_access_revoked"),
+                        Some("user"),
+                        Some(&uid),
+                        None,
+                        Some(json!({ "provider": provider, "external_id": subject })),
+                    )
+                    .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
     }
 
     // -----------------------------------------------------------------------

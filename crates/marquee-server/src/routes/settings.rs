@@ -1,18 +1,23 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthSettings, AuthSettingsView, AutomationSettings, EnqueueJobRequest, ForwardAuthConfig,
-    GeneralSettings, JOB_ANIME_MAPPING_SYNC, JellyfinAuthConfig, MetadataSettings,
-    MetadataSettingsView, OidcPublicConfig, PlexAuthConfig, TvMazeTestOutcome,
-    UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
+    AuthMethod, AuthSettings, AuthSettingsView, AutomationSettings, EnqueueJobRequest,
+    ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView, ForwardAuthConfig,
+    GeneralSettings, GrantExternalUserInput, JOB_ANIME_MAPPING_SYNC, JellyfinAuthConfig,
+    MarqueeUserOptionView, MetadataSettings, MetadataSettingsView, OidcPublicConfig,
+    PlexAuthConfig, TvMazeTestOutcome, UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
 };
-use marquee_domain::QueueClass;
+use marquee_domain::{MediaServerId, QueueClass};
 use marquee_integrations::{TmdbTestOutcome, TvdbTestOutcome};
 
 use crate::error::{ApiError, ErrorEnvelope};
@@ -649,10 +654,254 @@ async fn trigger_anime_mapping_sync(
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct PlexAuthUsersQuery {
+    pub discovery_token: Option<String>,
+    pub machine_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct JellyfinAuthUsersQuery {
+    pub media_server_id: Option<MediaServerId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExternalServerUserResponse {
+    pub external_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub is_owner: bool,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub linked_user_id: Option<String>,
+    pub linked_username: Option<String>,
+    pub linked_roles: Vec<String>,
+}
+
+impl From<ExternalServerUserView> for ExternalServerUserResponse {
+    fn from(v: ExternalServerUserView) -> Self {
+        Self {
+            external_id: v.external_id,
+            username: v.username,
+            email: v.email,
+            thumb: v.thumb,
+            is_owner: v.is_owner,
+            is_admin: v.is_admin,
+            disabled: v.disabled,
+            linked_user_id: v.linked_user_id,
+            linked_username: v.linked_username,
+            linked_roles: v.linked_roles,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExternalLinkedUserResponse {
+    pub provider: String,
+    pub external_id: String,
+    pub external_username: Option<String>,
+    pub external_email: Option<String>,
+    pub user_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+    pub created_at: String,
+}
+
+impl From<ExternalLinkedUserView> for ExternalLinkedUserResponse {
+    fn from(v: ExternalLinkedUserView) -> Self {
+        Self {
+            provider: v.provider,
+            external_id: v.external_id,
+            external_username: v.external_username,
+            external_email: v.external_email,
+            user_id: v.user_id,
+            username: v.username,
+            email: v.email,
+            roles: v.roles,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MarqueeUserOptionResponse {
+    pub id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+}
+
+impl From<MarqueeUserOptionView> for MarqueeUserOptionResponse {
+    fn from(v: MarqueeUserOptionView) -> Self {
+        Self {
+            id: v.id,
+            username: v.username,
+            email: v.email,
+            roles: v.roles,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExternalAuthUsersResponse {
+    pub server_users: Vec<ExternalServerUserResponse>,
+    pub linked_users: Vec<ExternalLinkedUserResponse>,
+    pub marquee_users: Vec<MarqueeUserOptionResponse>,
+}
+
+impl From<ExternalAuthUsersView> for ExternalAuthUsersResponse {
+    fn from(v: ExternalAuthUsersView) -> Self {
+        Self {
+            server_users: v.server_users.into_iter().map(Into::into).collect(),
+            linked_users: v.linked_users.into_iter().map(Into::into).collect(),
+            marquee_users: v.marquee_users.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct GrantExternalUserBody {
+    pub external_id: String,
+    pub external_username: String,
+    pub external_email: Option<String>,
+    /// `"link"` or `"create"`
+    pub mode: String,
+    pub marquee_user_id: Option<String>,
+    pub role: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/settings/auth/plex/users",
+    tag = "Settings",
+    params(PlexAuthUsersQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Discovered Plex server users and granted Marquee accounts", body = ExternalAuthUsersResponse))
+)]
+async fn list_plex_auth_users(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<PlexAuthUsersQuery>,
+) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    let res = state
+        .runtime
+        .external_auth
+        .list_plex_auth_users(
+            state.runtime.media_servers.plex_discovery(),
+            &principal.user_id.to_string(),
+            q.discovery_token.as_deref(),
+            q.machine_id.as_deref(),
+        )
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/settings/auth/jellyfin/users",
+    tag = "Settings",
+    params(JellyfinAuthUsersQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Discovered Jellyfin/Emby server users and granted Marquee accounts", body = ExternalAuthUsersResponse))
+)]
+async fn list_jellyfin_auth_users(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<JellyfinAuthUsersQuery>,
+) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    let res = state
+        .runtime
+        .external_auth
+        .list_jellyfin_auth_users(q.media_server_id, &state.runtime.secret_key)
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/auth/providers/{provider}/users/grant",
+    tag = "Settings",
+    params(("provider" = String, Path, description = "External provider ('plex', 'jellyfin', or 'emby')")),
+    request_body = GrantExternalUserBody,
+    security(("CookieAuth" = []), ("BearerAuth" = [])),
+    responses((status = 200, description = "Granted external user identity link", body = ExternalLinkedUserResponse))
+)]
+async fn grant_external_auth_user(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(provider): Path<String>,
+    Json(body): Json<GrantExternalUserBody>,
+) -> Result<Json<ExternalLinkedUserResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
+        return Err(ApiError::from(marquee_core::CoreError::Forbidden(
+            "API keys cannot grant external user access".to_string(),
+        )));
+    }
+    let linked = state
+        .runtime
+        .external_auth
+        .grant_external_user_access(
+            &provider,
+            GrantExternalUserInput {
+                external_id: body.external_id,
+                external_username: body.external_username,
+                external_email: body.external_email,
+                mode: body.mode,
+                marquee_user_id: body.marquee_user_id,
+                role: body.role,
+            },
+        )
+        .await?;
+    Ok(Json(linked.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/settings/auth/providers/{provider}/users/{external_id}",
+    tag = "Settings",
+    params(
+        ("provider" = String, Path, description = "External provider ('plex', 'jellyfin', or 'emby')"),
+        ("external_id" = String, Path, description = "External user ID / subject")
+    ),
+    security(("CookieAuth" = []), ("BearerAuth" = [])),
+    responses((status = 204, description = "External user access revoked"))
+)]
+async fn revoke_external_auth_user(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path((provider, external_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
+        return Err(ApiError::from(marquee_core::CoreError::Forbidden(
+            "API keys cannot revoke external user access".to_string(),
+        )));
+    }
+    state
+        .runtime
+        .external_auth
+        .revoke_external_user_access(&provider, &external_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_general, update_general))
         .routes(routes!(get_auth, update_auth))
+        .routes(routes!(list_plex_auth_users))
+        .routes(routes!(list_jellyfin_auth_users))
+        .routes(routes!(grant_external_auth_user))
+        .routes(routes!(revoke_external_auth_user))
         .routes(routes!(get_automation, update_automation))
         .routes(routes!(get_metadata, update_metadata))
         .routes(routes!(test_tmdb))

@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
+import { ExternalLink, KeyRound, Loader2, Shield } from 'lucide-vue-next';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';
+import {
+  getAuthProviders,
+  loginJellyfin,
+  pollPlexLogin,
+  startOidcLogin,
+  startPlexLogin,
+  type AuthProvidersResponse,
+} from '@/api/auth';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -13,29 +22,144 @@ const router = useRouter();
 const auth = useAuthStore();
 const shell = useShellStore();
 
+const providers = ref<AuthProvidersResponse>({
+  local_enabled: true,
+  oidc_enabled: false,
+  oidc_display_name: null,
+  plex_enabled: false,
+  jellyfin_enabled: false,
+  forward_auth_enabled: false,
+});
+
+const mode = ref<'local' | 'jellyfin'>('local');
 const username = ref('');
 const password = ref('');
 const errorMsg = ref('');
 const submitting = ref(false);
 
+// Plex PIN login state
+const plexPolling = ref(false);
+const plexAuthUrl = ref<string | null>(null);
+const oidcStarting = ref(false);
+let plexTimer: ReturnType<typeof setInterval> | null = null;
+let plexPollInFlight = false;
+
+const showCredentialsForm = computed(
+  () =>
+    (mode.value === 'local' && providers.value.local_enabled) ||
+    (mode.value === 'jellyfin' && providers.value.jellyfin_enabled),
+);
+
+const hasExternalButtons = computed(
+  () => providers.value.plex_enabled || providers.value.oidc_enabled,
+);
+
+function stopPlexPolling(): void {
+  if (plexTimer) {
+    clearInterval(plexTimer);
+    plexTimer = null;
+  }
+  plexPolling.value = false;
+  plexPollInFlight = false;
+  plexAuthUrl.value = null;
+}
+
+onBeforeUnmount(stopPlexPolling);
+
+async function finishLogin(): Promise<void> {
+  await auth.refresh();
+  await shell.initShellTelemetry();
+  const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/';
+  await router.replace(redirect);
+}
+
 async function submit(): Promise<void> {
   errorMsg.value = '';
   submitting.value = true;
   try {
-    await auth.login({
-      username: username.value.trim(),
-      password: password.value,
-    });
-    await shell.initShellTelemetry();
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/';
-    await router.replace(redirect);
+    if (mode.value === 'jellyfin') {
+      await loginJellyfin({
+        username: username.value.trim(),
+        password: password.value,
+      });
+      await finishLogin();
+    } else {
+      await auth.login({
+        username: username.value.trim(),
+        password: password.value,
+      });
+      await shell.initShellTelemetry();
+      const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/';
+      await router.replace(redirect);
+    }
   } catch (err) {
-    errorMsg.value =
-      err instanceof ApiClientError ? err.message : t('auth.login.failed');
+    errorMsg.value = err instanceof ApiClientError ? err.message : t('auth.login.failed');
   } finally {
     submitting.value = false;
   }
 }
+
+async function beginPlexLogin(): Promise<void> {
+  stopPlexPolling();
+  errorMsg.value = '';
+  plexPolling.value = true;
+  try {
+    const pin = await startPlexLogin();
+    plexAuthUrl.value = pin.auth_url;
+    window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
+
+    const startedAt = Date.now();
+    plexTimer = setInterval(async () => {
+      if (plexPollInFlight) return;
+      if (Date.now() - startedAt > 180_000) {
+        stopPlexPolling();
+        errorMsg.value = 'Plex sign-in timed out. Please try again.';
+        return;
+      }
+      plexPollInFlight = true;
+      try {
+        const res = await pollPlexLogin(pin.pin_id);
+        if (res.status === 'authenticated') {
+          stopPlexPolling();
+          await finishLogin();
+        }
+      } catch (err) {
+        stopPlexPolling();
+        errorMsg.value = err instanceof ApiClientError ? err.message : 'Plex sign-in failed.';
+      } finally {
+        plexPollInFlight = false;
+      }
+    }, 2000);
+  } catch (err) {
+    stopPlexPolling();
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Unable to start Plex sign-in.';
+  }
+}
+
+async function beginOidcLogin(): Promise<void> {
+  errorMsg.value = '';
+  oidcStarting.value = true;
+  try {
+    const callbackUrl = `${window.location.origin}/auth/oidc/callback`;
+    const res = await startOidcLogin(callbackUrl);
+    window.location.href = res.authorize_url;
+  } catch (err) {
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Unable to start SSO login.';
+    oidcStarting.value = false;
+  }
+}
+
+onMounted(async () => {
+  try {
+    const p = await getAuthProviders();
+    providers.value = p;
+    if (!p.local_enabled && p.jellyfin_enabled) {
+      mode.value = 'jellyfin';
+    }
+  } catch {
+    // Fallback to local login
+  }
+});
 </script>
 
 <template>
@@ -45,7 +169,7 @@ async function submit(): Promise<void> {
         <MarqueeLogo />
       </div>
 
-      <form class="p-5 space-y-4" @submit.prevent="submit">
+      <div class="p-5 space-y-4">
         <div>
           <h1 class="text-base font-semibold tracking-tight text-fg">
             {{ t('auth.login.title') }}
@@ -63,42 +187,122 @@ async function submit(): Promise<void> {
           {{ errorMsg }}
         </div>
 
-        <div class="space-y-1.5">
-          <label for="login-username" class="block text-xs font-medium text-fg">
-            {{ t('auth.login.username') }}
-          </label>
-          <input
-            id="login-username"
-            v-model="username"
-            type="text"
-            autocomplete="username"
-            required
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-3 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
-          />
-        </div>
-
-        <div class="space-y-1.5">
-          <label for="login-password" class="block text-xs font-medium text-fg">
-            {{ t('auth.login.password') }}
-          </label>
-          <input
-            id="login-password"
-            v-model="password"
-            type="password"
-            autocomplete="current-password"
-            required
-            class="h-10 sm:h-9 w-full border border-border bg-bg px-3 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
-          />
-        </div>
-
-        <button
-          type="submit"
-          :disabled="submitting"
-          class="h-10 sm:h-9 w-full bg-accent text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-55"
+        <!-- Local vs Jellyfin/Emby credentials switcher -->
+        <div
+          v-if="providers.local_enabled && providers.jellyfin_enabled"
+          class="grid grid-cols-2 gap-1.5 rounded-ui border border-border bg-bg p-1"
         >
-          {{ submitting ? t('auth.login.signingIn') : t('auth.login.submit') }}
-        </button>
-      </form>
+          <button
+            type="button"
+            class="h-8 rounded-ui text-xs font-medium transition-colors cursor-pointer"
+            :class="mode === 'local' ? 'bg-card text-fg font-semibold border border-border-strong' : 'text-muted hover:text-fg'"
+            @click="mode = 'local'"
+          >
+            Marquee Account
+          </button>
+          <button
+            type="button"
+            class="h-8 rounded-ui text-xs font-medium transition-colors cursor-pointer"
+            :class="mode === 'jellyfin' ? 'bg-card text-fg font-semibold border border-border-strong' : 'text-muted hover:text-fg'"
+            @click="mode = 'jellyfin'"
+          >
+            Jellyfin / Emby
+          </button>
+        </div>
+
+        <form v-if="showCredentialsForm" class="space-y-4" @submit.prevent="submit">
+          <div class="space-y-1.5">
+            <label for="login-username" class="block text-xs font-medium text-fg">
+              {{ mode === 'jellyfin' ? 'Jellyfin / Emby Username' : t('auth.login.username') }}
+            </label>
+            <input
+              id="login-username"
+              v-model="username"
+              name="username"
+              type="text"
+              autocomplete="username"
+              required
+              class="field text-base sm:text-sm"
+            />
+          </div>
+
+          <div class="space-y-1.5">
+            <label for="login-password" class="block text-xs font-medium text-fg">
+              {{ t('auth.login.password') }}
+            </label>
+            <input
+              id="login-password"
+              v-model="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+              class="field text-base sm:text-sm"
+            />
+          </div>
+
+          <button
+            type="submit"
+            :disabled="submitting"
+            class="btn btn-primary w-full"
+          >
+            <Loader2 v-if="submitting" class="h-3.5 w-3.5 animate-spin" />
+            <span>
+              {{
+                submitting
+                  ? t('auth.login.signingIn')
+                  : mode === 'jellyfin'
+                    ? 'Sign in with Jellyfin / Emby'
+                    : t('auth.login.submit')
+              }}
+            </span>
+          </button>
+        </form>
+
+        <!-- External Identity Providers (Plex & OIDC) -->
+        <div v-if="hasExternalButtons" class="space-y-2.5 pt-1">
+          <div v-if="showCredentialsForm" class="relative flex items-center py-1">
+            <div class="flex-grow border-t border-border"></div>
+            <span class="mx-3 font-mono text-[10px] uppercase text-muted">OR</span>
+            <div class="flex-grow border-t border-border"></div>
+          </div>
+
+          <button
+            v-if="providers.plex_enabled"
+            type="button"
+            class="btn w-full"
+            :disabled="plexPolling"
+            @click="beginPlexLogin"
+          >
+            <Loader2 v-if="plexPolling" class="h-3.5 w-3.5 animate-spin" />
+            <KeyRound v-else class="h-3.5 w-3.5" />
+            <span>{{ plexPolling ? 'Waiting for Plex sign-in…' : 'Sign in with Plex' }}</span>
+          </button>
+
+          <div
+            v-if="plexPolling && plexAuthUrl"
+            class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs"
+          >
+            <span class="text-muted">Popup blocked?</span>
+            <a :href="plexAuthUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm">
+              <ExternalLink class="h-3.5 w-3.5" />
+              <span>Open Plex</span>
+            </a>
+          </div>
+
+          <button
+            v-if="providers.oidc_enabled"
+            type="button"
+            class="btn w-full"
+            :disabled="oidcStarting"
+            @click="beginOidcLogin"
+          >
+            <Loader2 v-if="oidcStarting" class="h-3.5 w-3.5 animate-spin" />
+            <Shield v-else class="h-3.5 w-3.5" />
+            <span>Sign in with {{ providers.oidc_display_name || 'SSO' }}</span>
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>

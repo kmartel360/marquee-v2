@@ -8310,6 +8310,199 @@
         ]
       }
     },
+    "/api/v1/settings/auth/jellyfin/users": {
+      "get": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "list_jellyfin_auth_users",
+        "parameters": [
+          {
+            "name": "media_server_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaServerId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Discovered Jellyfin/Emby server users and granted Marquee accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalAuthUsersResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/auth/plex/users": {
+      "get": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "list_plex_auth_users",
+        "parameters": [
+          {
+            "name": "discovery_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "machine_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Discovered Plex server users and granted Marquee accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalAuthUsersResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/auth/providers/{provider}/users/grant": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "grant_external_auth_user",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "External provider ('plex', 'jellyfin', or 'emby')",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantExternalUserBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Granted external user identity link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalLinkedUserResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/auth/providers/{provider}/users/{external_id}": {
+      "delete": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "revoke_external_auth_user",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "description": "External provider ('plex', 'jellyfin', or 'emby')",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "external_id",
+            "in": "path",
+            "description": "External user ID / subject",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "External user access revoked"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/automation": {
       "get": {
         "tags": [
@@ -12560,6 +12753,34 @@
           }
         }
       },
+      "ExternalAuthUsersResponse": {
+        "type": "object",
+        "required": [
+          "server_users",
+          "linked_users",
+          "marquee_users"
+        ],
+        "properties": {
+          "linked_users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalLinkedUserResponse"
+            }
+          },
+          "marquee_users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarqueeUserOptionResponse"
+            }
+          },
+          "server_users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalServerUserResponse"
+            }
+          }
+        }
+      },
       "ExternalIdDto": {
         "type": "object",
         "required": [
@@ -12587,6 +12808,116 @@
           "anidb",
           "mal"
         ]
+      },
+      "ExternalLinkedUserResponse": {
+        "type": "object",
+        "required": [
+          "provider",
+          "external_id",
+          "user_id",
+          "username",
+          "roles",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "external_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "ExternalServerUserResponse": {
+        "type": "object",
+        "required": [
+          "external_id",
+          "username",
+          "is_owner",
+          "is_admin",
+          "disabled",
+          "linked_roles"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "is_admin": {
+            "type": "boolean"
+          },
+          "is_owner": {
+            "type": "boolean"
+          },
+          "linked_roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "linked_user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linked_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thumb": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": "string"
+          }
+        }
       },
       "FacetBucketResponse": {
         "type": "object",
@@ -12908,6 +13239,44 @@
           },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "GrantExternalUserBody": {
+        "type": "object",
+        "required": [
+          "external_id",
+          "external_username",
+          "mode"
+        ],
+        "properties": {
+          "external_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "external_username": {
+            "type": "string"
+          },
+          "marquee_user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "description": "`\"link\"` or `\"create\"`"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -13838,6 +14207,34 @@
           },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "MarqueeUserOptionResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "roles"
+        ],
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "username": {
+            "type": "string"
           }
         }
       },

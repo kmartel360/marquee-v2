@@ -55,4 +55,4 @@ marquee-domain ──▶ marquee-db ──────────────�
 
 ## 3. Git & Remote Policy
 
-- **Active Push Remote:** GitHub `github` (`https://github.com/kmartel360/marquee-v2.git`) until the local Forgejo instance (`origin`: `http://192.168.0.19:3000/kmartel/marquee-v2.git`) is fixed.
+- **Active Push Remote & Branch:** GitHub `github` (`https://github.com/kmartel360/marquee-v2.git`) on branch `develop` (for fast-path Docker test builds) until the local Forgejo instance (`origin`: `http://192.168.0.19:3000/kmartel/marquee-v2.git`) is fixed. Promote to `main` only when requested.

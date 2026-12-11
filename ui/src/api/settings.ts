@@ -18,6 +18,11 @@ export type TmdbTestOutcome = Schema<'TmdbTestOutcome'>;
 export type TestTvdbBody = Schema<'TestTvdbBody'>;
 export type TvdbTestOutcome = Schema<'TvdbTestOutcome'>;
 export type TvMazeTestResponse = Schema<'TvMazeTestResponse'>;
+export type ExternalServerUserResponse = Schema<'ExternalServerUserResponse'>;
+export type ExternalLinkedUserResponse = Schema<'ExternalLinkedUserResponse'>;
+export type MarqueeUserOptionResponse = Schema<'MarqueeUserOptionResponse'>;
+export type ExternalAuthUsersResponse = Schema<'ExternalAuthUsersResponse'>;
+export type GrantExternalUserBody = Schema<'GrantExternalUserBody'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 
 export function getGeneralSettings(): Promise<GeneralSettingsDto> {
@@ -34,6 +39,40 @@ export function getAuthSettings(): Promise<AuthSettingsResponse> {
 
 export function putAuthSettings(body: UpdateAuthSettingsBody): Promise<AuthSettingsResponse> {
   return api.put('/api/v1/settings/auth', { body });
+}
+
+export function listPlexAuthUsers(query?: {
+  discovery_token?: string | null;
+  machine_id?: string | null;
+}): Promise<ExternalAuthUsersResponse> {
+  return api.get('/api/v1/settings/auth/plex/users', { query });
+}
+
+export function listJellyfinAuthUsers(query?: {
+  media_server_id?: string | number | null;
+}): Promise<ExternalAuthUsersResponse> {
+  return api.get('/api/v1/settings/auth/jellyfin/users', {
+    query: query?.media_server_id != null ? { media_server_id: String(query.media_server_id) } : undefined,
+  });
+}
+
+export function grantExternalAuthUser(
+  provider: 'plex' | 'jellyfin' | 'emby',
+  body: GrantExternalUserBody,
+): Promise<ExternalLinkedUserResponse> {
+  return api.post('/api/v1/settings/auth/providers/{provider}/users/grant', {
+    path: { provider },
+    body,
+  });
+}
+
+export async function revokeExternalAuthUser(
+  provider: 'plex' | 'jellyfin' | 'emby',
+  externalId: string,
+): Promise<void> {
+  await api.delete('/api/v1/settings/auth/providers/{provider}/users/{external_id}', {
+    path: { provider, external_id: externalId },
+  });
 }
 
 export function getAutomationSettings(): Promise<AutomationSettingsDto> {

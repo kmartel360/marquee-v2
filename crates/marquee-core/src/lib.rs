@@ -50,8 +50,9 @@ pub use crypto::{SecretKey, SecretKeySource};
 pub use error::CoreError;
 pub use events::{DomainEvent, EventBus};
 pub use external_auth::{
-    AuthProvidersSummary, ExternalAuthService, OidcStartResponse, PlexLoginPinResponse,
-    PlexLoginPollResponse,
+    AuthProvidersSummary, ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView,
+    ExternalServerUserView, GrantExternalUserInput, MarqueeUserOptionView, OidcStartResponse,
+    PlexLoginPinResponse, PlexLoginPollResponse,
 };
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,

@@ -2052,6 +2052,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/auth/jellyfin/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_jellyfin_auth_users"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/auth/plex/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_plex_auth_users"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/auth/providers/{provider}/users/grant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["grant_external_auth_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/auth/providers/{provider}/users/{external_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["revoke_external_auth_user"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/automation": {
         parameters: {
             query?: never;
@@ -3098,12 +3162,40 @@ export interface components {
             size_bytes?: number | null;
             title: string;
         };
+        ExternalAuthUsersResponse: {
+            linked_users: components["schemas"]["ExternalLinkedUserResponse"][];
+            marquee_users: components["schemas"]["MarqueeUserOptionResponse"][];
+            server_users: components["schemas"]["ExternalServerUserResponse"][];
+        };
         ExternalIdDto: {
             external_id: string;
             provider: components["schemas"]["ExternalIdProvider"];
         };
         /** @enum {string} */
         ExternalIdProvider: "tmdb_movie" | "tmdb_tv" | "tvdb" | "imdb" | "tvmaze" | "anilist" | "anidb" | "mal";
+        ExternalLinkedUserResponse: {
+            created_at: string;
+            email?: string | null;
+            external_email?: string | null;
+            external_id: string;
+            external_username?: string | null;
+            provider: string;
+            roles: string[];
+            user_id: string;
+            username: string;
+        };
+        ExternalServerUserResponse: {
+            disabled: boolean;
+            email?: string | null;
+            external_id: string;
+            is_admin: boolean;
+            is_owner: boolean;
+            linked_roles: string[];
+            linked_user_id?: string | null;
+            linked_username?: string | null;
+            thumb?: string | null;
+            username: string;
+        };
         FacetBucketResponse: {
             /** Format: int64 */
             count: number;
@@ -3182,6 +3274,15 @@ export interface components {
             /** Format: int64 */
             size_bytes?: number | null;
             version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        GrantExternalUserBody: {
+            external_email?: string | null;
+            external_id: string;
+            external_username: string;
+            marquee_user_id?: string | null;
+            /** @description `"link"` or `"create"` */
+            mode: string;
+            role?: string | null;
         };
         HealthCheckResponse: {
             message: string;
@@ -3448,6 +3549,12 @@ export interface components {
             episode_ids?: components["schemas"]["EpisodeId"][];
             file_path: string;
             version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        MarqueeUserOptionResponse: {
+            email?: string | null;
+            id: string;
+            roles: string[];
+            username: string;
         };
         MatchedFormat: {
             id: string;
@@ -9836,6 +9943,101 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AuthSettingsResponse"];
                 };
+            };
+        };
+    };
+    list_jellyfin_auth_users: {
+        parameters: {
+            query?: {
+                media_server_id?: components["schemas"]["MediaServerId"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discovered Jellyfin/Emby server users and granted Marquee accounts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalAuthUsersResponse"];
+                };
+            };
+        };
+    };
+    list_plex_auth_users: {
+        parameters: {
+            query?: {
+                discovery_token?: string | null;
+                machine_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discovered Plex server users and granted Marquee accounts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalAuthUsersResponse"];
+                };
+            };
+        };
+    };
+    grant_external_auth_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description External provider ('plex', 'jellyfin', or 'emby') */
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GrantExternalUserBody"];
+            };
+        };
+        responses: {
+            /** @description Granted external user identity link */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalLinkedUserResponse"];
+                };
+            };
+        };
+    };
+    revoke_external_auth_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description External provider ('plex', 'jellyfin', or 'emby') */
+                provider: string;
+                /** @description External user ID / subject */
+                external_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description External user access revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
