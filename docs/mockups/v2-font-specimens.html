@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en" data-preset="indigo" data-mode="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Marquee v2 — Typography Specimen Comparison</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Geist:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Instrument+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --radius: 2px;
+      --status-avail: #34d399;
+      --status-dl: #38bdf8;
+      --status-mon: #fbbf24;
+      --status-miss: #fb7185;
+    }
+
+    [data-preset="indigo"][data-mode="dark"] {
+      --canvas: #0f1117; --rail: #141824; --surface: #171b26; --obi: #1c2233;
+      --border: #252c3f; --border-strong: #36415c;
+      --ink: #eef1f7; --ink-muted: #9aa3b8; --ink-subtle: #646e85;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="indigo"][data-mode="light"] {
+      --canvas: #f8f8fa; --rail: #f0f1f6; --surface: #ffffff; --obi: #eef0f6;
+      --border: #dfe2ec; --border-strong: #c5cadb;
+      --ink: #12151f; --ink-muted: #525b70; --ink-subtle: #7f889e;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="dark"] {
+      --canvas: #121212; --rail: #181818; --surface: #1c1c1c; --obi: #232323;
+      --border: #2c2c2c; --border-strong: #404040;
+      --ink: #f3f3f1; --ink-muted: #a1a19e; --ink-subtle: #6e6e6b;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="light"] {
+      --canvas: #faf9f6; --rail: #f2f0eb; --surface: #ffffff; --obi: #efede8;
+      --border: #e2dfd7; --border-strong: #c9c4b8;
+      --ink: #181715; --ink-muted: #5c5850; --ink-subtle: #8c877c;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #090b0f;
+      color: var(--ink);
+      font-family: 'Geist', sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .specimen {
+      font-family: var(--spec-sans);
+      background: var(--canvas);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .specimen .mono {
+      font-family: var(--spec-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .specimen .micro {
+      font-family: var(--spec-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink-subtle);
+    }
+    .surface-card { background: var(--surface); }
+    .surface-obi { background: var(--obi); }
+    .surface-rail { background: var(--rail); }
+    .hairline { border-color: var(--border); }
+
+    .spec-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      font-size: 10px;
+      font-weight: 500;
+      background: var(--obi);
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+      border-radius: var(--radius);
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- TOP CONTROL BAR -->
+  <div class="sticky top-0 z-50 border-b border-neutral-800 bg-[#0c0e13]/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-300">
+    <div class="flex items-center gap-3">
+      <span class="font-mono text-[11px] font-semibold tracking-widest uppercase text-neutral-400">MARQUEE V2</span>
+      <span class="text-neutral-600">/</span>
+      <span class="font-medium text-white">Typography Specimens (All Self-Hostable via @fontsource-variable)</span>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <button onclick="setLayout('grid')" id="btn-grid" class="px-2.5 py-1 border text-[11px] font-medium cursor-pointer">2×2 Side-by-Side</button>
+      <button onclick="setLayout('stack')" id="btn-stack" class="px-2.5 py-1 border text-[11px] font-medium cursor-pointer">Full-Width Stack</button>
+      <select onchange="document.documentElement.setAttribute('data-preset', this.value)"
+        class="bg-[#151822] border border-neutral-700 text-neutral-200 px-2 py-1 text-[11px] cursor-pointer focus:outline-none">
+        <option value="indigo">Indigo + Vermilion</option>
+        <option value="gallery">Gallery Vermilion</option>
+      </select>
+      <button onclick="toggleMode()" id="btn-mode"
+        class="px-2.5 py-1 border border-neutral-700 hover:border-neutral-500 text-[11px] font-mono cursor-pointer">DARK</button>
+    </div>
+  </div>
+
+  <!-- SPECIMEN GRID -->
+  <main id="specimen-grid" class="flex-1 p-4 md:p-6 max-w-[1440px] w-full mx-auto grid grid-cols-1 xl:grid-cols-2 gap-5">
+    <!-- Rendered by JS -->
+  </main>
+
+  <script>
+    const PAIRINGS = [
+      {
+        id: 'geist',
+        name: '1. Geist + Geist Mono',
+        badge: 'RECOMMENDED · SWISS NEO-GROTESQUE',
+        sans: "'Geist', -apple-system, sans-serif",
+        mono: "'Geist Mono', ui-monospace, monospace",
+        note: 'Univers / Neue Haas lineage. Identical x-height between sans and mono keeps inline specs optically locked.'
+      },
+      {
+        id: 'plex',
+        name: '2. IBM Plex Sans + IBM Plex Mono',
+        badge: 'BROADCAST / ARCHIVAL HARDWARE',
+        sans: "'IBM Plex Sans', -apple-system, sans-serif",
+        mono: "'IBM Plex Mono', ui-monospace, monospace",
+        note: 'Engineered humanist clarity with iconic technical monospace for long filenames, paths, and signal chains.'
+      },
+      {
+        id: 'instrument',
+        name: '3. Instrument Sans + JetBrains Mono',
+        badge: 'MODERNIST EDITORIAL',
+        sans: "'Instrument Sans', -apple-system, sans-serif",
+        mono: "'JetBrains Mono', ui-monospace, monospace",
+        note: 'Tighter gallery-catalog title proportions paired with JetBrains Mono’s tall, scannable spec chips.'
+      },
+      {
+        id: 'inter',
+        name: '4. Inter + JetBrains Mono',
+        badge: 'BASELINE',
+        sans: "'Inter', -apple-system, sans-serif",
+        mono: "'JetBrains Mono', ui-monospace, monospace",
+        note: 'Clean neutral utility baseline for direct side-by-side comparison.'
+      }
+    ];
+
+    let layoutMode = 'grid';
+
+    function toggleMode() {
+      const cur = document.documentElement.getAttribute('data-mode');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-mode', next);
+      document.getElementById('btn-mode').textContent = next.toUpperCase();
+    }
+
+    function setLayout(m) {
+      layoutMode = m;
+      const grid = document.getElementById('specimen-grid');
+      grid.className = m === 'grid'
+        ? 'flex-1 p-4 md:p-6 max-w-[1440px] w-full mx-auto grid grid-cols-1 xl:grid-cols-2 gap-5'
+        : 'flex-1 p-4 md:p-6 max-w-[960px] w-full mx-auto flex flex-col gap-5';
+
+      ['grid', 'stack'].forEach(k => {
+        const b = document.getElementById('btn-' + k);
+        const on = k === m;
+        b.style.background = on ? 'var(--accent)' : 'transparent';
+        b.style.borderColor = on ? 'var(--accent)' : '#404040';
+        b.style.color = on ? 'var(--accent-ink)' : '#d4d4d4';
+      });
+    }
+
+    function renderSpecimens() {
+      document.getElementById('specimen-grid').innerHTML = PAIRINGS.map(p => `
+        <article class="specimen overflow-hidden flex flex-col" style="--spec-sans: ${p.sans}; --spec-mono: ${p.mono};">
+          <!-- Specimen Header -->
+          <div class="px-4 py-3 border-b hairline surface-rail flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-sm font-bold tracking-tight" style="color: var(--ink)">${p.name}</div>
+              <div class="text-[11px] mt-0.5" style="color: var(--ink-muted)">${p.note}</div>
+            </div>
+            <span class="mono text-[10px] font-semibold px-2 py-0.5 border hairline surface-obi" style="border-radius: 2px; color: ${p.id === 'geist' ? 'var(--accent)' : 'var(--ink-muted)'}">
+              ${p.badge}
+            </span>
+          </div>
+
+          <!-- Specimen Body: Real Marquee v2 Slices -->
+          <div class="p-4 space-y-4">
+
+            <!-- Slice 1: Hero Title + Overview + Obi Poster Plate -->
+            <div class="flex gap-4">
+              <div class="w-[88px] shrink-0 border hairline surface-card overflow-hidden" style="border-radius: 2px;">
+                <div class="aspect-[2/3] relative" style="background: linear-gradient(155deg, #431407, #09090b);">
+                  <div class="absolute inset-x-0 bottom-0 h-[2px]" style="background: var(--status-avail)"></div>
+                </div>
+                <div class="surface-obi px-1.5 py-1">
+                  <div class="text-[11px] font-semibold truncate">Dune: Part Two</div>
+                  <div class="mono text-[9px] flex justify-between" style="color: var(--ink-muted)"><span>2024</span><span>4K</span></div>
+                </div>
+              </div>
+
+              <div class="flex-1 min-w-0">
+                <div class="micro">LIBRARIES / MOVIES</div>
+                <h2 class="text-xl font-bold tracking-tight leading-snug mt-0.5" style="text-wrap: balance;">Dune: Part Two</h2>
+                <div class="mono text-[11px] mt-1 flex flex-wrap gap-x-2" style="color: var(--ink-muted)">
+                  <span>2024</span><span>·</span><span>2h 46m</span><span>·</span><span>PG-13</span><span>·</span><span>Sci-Fi</span>
+                </div>
+                <p class="text-xs leading-relaxed mt-2" style="color: var(--ink-muted); text-wrap: pretty;">
+                  Follow the mythic journey of Paul Atreides as he unites with Chani and the Fremen while on a path of revenge against the conspirators who destroyed his family.
+                </p>
+              </div>
+            </div>
+
+            <!-- Slice 2: Signal-Chain Version Target + Filename + Specs -->
+            <div class="border hairline surface-card overflow-hidden" style="border-radius: 2px;">
+              <div class="relative p-3 pl-3.5 border-b hairline surface-obi/50 flex items-center justify-between gap-2">
+                <span class="absolute left-0 top-0 bottom-0 w-[3px]" style="background: var(--status-avail)"></span>
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold">4K Remux <span class="font-normal ml-1" style="color: var(--ink-muted)">· UHD Bluray + Remux (TRaSH)</span></div>
+                </div>
+                <div class="mono text-[10px] font-semibold shrink-0" style="color: var(--status-avail)">CUTOFF MET · CF +1,850</div>
+              </div>
+              <div class="p-3 space-y-2">
+                <div class="flex items-start justify-between gap-2">
+                  <code class="mono text-[11px] break-all min-w-0" style="color: var(--ink)">Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv</code>
+                  <span class="mono text-[11px] shrink-0" style="color: var(--ink-muted)">84.2 GB</span>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <span class="spec-chip mono">2160p</span>
+                  <span class="spec-chip mono">Remux</span>
+                  <span class="spec-chip mono">DV HDR10</span>
+                  <span class="spec-chip mono">HEVC</span>
+                  <span class="spec-chip mono">TrueHD Atmos 7.1</span>
+                  <span class="spec-chip mono">FraMeSToR</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Slice 3: Dashboard KPI Strip (Tabular Numerals Check) -->
+            <div class="grid grid-cols-3 divide-x hairline border hairline surface-card" style="border-radius: 2px;">
+              <div class="p-2.5">
+                <div class="micro">MOVIES</div>
+                <div class="mono text-base font-bold mt-0.5">418</div>
+                <div class="mono text-[10px]" style="color: var(--ink-muted)">404 on disk</div>
+              </div>
+              <div class="p-2.5">
+                <div class="micro">ACTIVE QUEUE</div>
+                <div class="mono text-base font-bold mt-0.5" style="color: var(--status-dl)">48.2 MB/s</div>
+                <div class="mono text-[10px]" style="color: var(--ink-muted)">3 jobs active</div>
+              </div>
+              <div class="p-2.5">
+                <div class="micro">STORAGE</div>
+                <div class="mono text-base font-bold mt-0.5">28.4 TB</div>
+                <div class="mono text-[10px]" style="color: var(--ink-muted)">71% used</div>
+              </div>
+            </div>
+
+          </div>
+        </article>
+      `).join('');
+    }
+
+    renderSpecimens();
+    setLayout('grid');
+  </script>
+</body>
+</html>

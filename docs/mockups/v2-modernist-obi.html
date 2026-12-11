@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Marquee v2 — Modernist Obi Hybrid</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .scrollbar-none::-webkit-scrollbar { display: none; }
+    .scrollbar-none { -ms-overflow-style: none; scrollbar-width: none; }
+    .poster-aspect { aspect-ratio: 2 / 3; }
+    .tabular { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0 min-h-screen">
+  <div class="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <!-- Top Controls -->
+    <header class="flex flex-col gap-3 border-b border-[var(--border)] pb-4 lg:flex-row lg:items-center lg:justify-between">
+      <div class="min-w-0">
+        <div class="text-xs font-medium text-[var(--muted-foreground)]">Marquee v2 · Hybrid Direction</div>
+        <h1 class="text-xl font-semibold tracking-tight">Modernist Obi (World 4 + World 3)</h1>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          Flat architectural 1px hairlines, sharp 2px geometry, generous poster breathing room, and a docked structural Obi-Strip beneath every poster. Compare 3 palette tunings and all 3 library view modes.
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <div role="tablist" aria-label="Palette variants" class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5 text-xs">
+          <button data-variant="vermilion" class="var-btn px-3 py-1.5 rounded-md font-medium cursor-pointer">A. Gallery Vermilion</button>
+          <button data-variant="cobalt" class="var-btn px-3 py-1.5 rounded-md font-medium cursor-pointer">B. Midnight Cobalt</button>
+          <button data-variant="fusion" class="var-btn px-3 py-1.5 rounded-md font-medium cursor-pointer">C. Indigo + Vermilion</button>
+        </div>
+
+        <button id="theme-toggle" class="h-8 px-3 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs font-medium cursor-pointer hover:bg-[var(--accent)]">
+          Mode: Dark
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Mockup Frame -->
+    <main id="stage" class="min-w-0"></main>
+  </div>
+
+  <script>
+    const VARIANTS = {
+      vermilion: {
+        id: 'vermilion',
+        name: 'A · Gallery Vermilion',
+        desc: 'Modernist Museum palette (warm charcoal / gallery stone + bold vermilion accent) paired with sharp architectural Obi-Strips.',
+        dark: {
+          bg: '#131312', rail: '#191817', railBorder: '#2B2926', railFg: '#F4F1EA', railMuted: '#979187',
+          card: '#1A1918', obi: '#1F1E1C', border: '#2D2B28',
+          fg: '#F4F1EA', muted: '#9A948A',
+          accent: '#D9483B', accentFg: '#FFFFFF', accentSoft: 'rgba(217,72,59,0.16)',
+          ok: '#3FA876', warn: '#DDA13B', err: '#E05246', chip: '#282623'
+        },
+        light: {
+          bg: '#F4F2EC', rail: '#EAE6DC', railBorder: '#D5CFC1', railFg: '#161513', railMuted: '#686259',
+          card: '#FDFCF9', obi: '#EFECE4', border: '#DBD6C9',
+          fg: '#161513', muted: '#686259',
+          accent: '#B83428', accentFg: '#FFFFFF', accentSoft: 'rgba(184,52,40,0.11)',
+          ok: '#1F7D52', warn: '#B07014', err: '#B83428', chip: '#E4E0D5'
+        }
+      },
+      cobalt: {
+        id: 'cobalt',
+        name: 'B · Midnight Cobalt',
+        desc: 'World 4’s crisp midnight-ink & indigo rail rebuilt with Modernist’s flat 2px architectural plates, generous grid spacing, and zero shadows.',
+        dark: {
+          bg: '#0E1117', rail: '#141A26', railBorder: '#232C40', railFg: '#EEF2F9', railMuted: '#8D98AD',
+          card: '#141821', obi: '#181F2E', border: '#242C3D',
+          fg: '#EEF2F9', muted: '#8E99AD',
+          accent: '#5B8DEF', accentFg: '#08101F', accentSoft: 'rgba(91,141,239,0.16)',
+          ok: '#36B882', warn: '#E5A23C', err: '#E55C6C', chip: '#212A3D'
+        },
+        light: {
+          bg: '#F6F7FA', rail: '#151D2E', railBorder: '#24304A', railFg: '#EEF2F9', railMuted: '#92A0BC',
+          card: '#FFFFFF', obi: '#EEF1F7', border: '#DCE2EE',
+          fg: '#121826', muted: '#5D687D',
+          accent: '#3064E0', accentFg: '#FFFFFF', accentSoft: 'rgba(48,100,224,0.11)',
+          ok: '#1D8A5C', warn: '#BD7812', err: '#CC3B4C', chip: '#E2E7F2'
+        }
+      },
+      fusion: {
+        id: 'fusion',
+        name: 'C · Indigo + Vermilion (50/50)',
+        desc: 'True fusion: deep midnight-indigo architectural rail & Obi bands paired with Modernist warm stone/charcoal ground and a sharp vermilion accent.',
+        dark: {
+          bg: '#121316', rail: '#151B28', railBorder: '#242E42', railFg: '#F2F0EC', railMuted: '#909BB0',
+          card: '#181A1F', obi: '#171E2C', border: '#282C36',
+          fg: '#F2F0EC', muted: '#959AA6',
+          accent: '#DC4C3E', accentFg: '#FFFFFF', accentSoft: 'rgba(220,76,62,0.16)',
+          ok: '#38B27E', warn: '#E09F3E', err: '#E05246', chip: '#222B3E'
+        },
+        light: {
+          bg: '#F4F2EC', rail: '#171F30', railBorder: '#25314A', railFg: '#F2F0EC', railMuted: '#95A2BC',
+          card: '#FDFCF9', obi: '#EAE9E4', border: '#DAD6CC',
+          fg: '#16171A', muted: '#64676F',
+          accent: '#BD372A', accentFg: '#FFFFFF', accentSoft: 'rgba(189,55,42,0.12)',
+          ok: '#1F8055', warn: '#B37114', err: '#BD372A', chip: '#DFDDD6'
+        }
+      }
+    };
+
+    const ITEMS = [
+      { id: 'dune2', title: 'Dune: Part Two', year: 2024, type: 'MOVIE', status: 'ok', studio: 'Warner Bros.', size: '90.5 GB', palette: ['#d97706', '#581c0c', '#fef3c7'], motif: 'sun', versions: [{ label: '2160p DV', st: 'ok', codec: 'HEVC 10b · TrueHD Atmos', group: 'FraMeSToR', score: 2450, cutoff: 1800, gb: 78.4 }, { label: '1080p', st: 'ok', codec: 'x264 · DD+ 5.1', group: 'DON', score: 1120, cutoff: 1000, gb: 12.1 }] },
+      { id: 'br2049', title: 'Blade Runner 2049', year: 2017, type: 'MOVIE', status: 'warn', studio: 'Alcon', size: '24.6 GB', palette: ['#ea580c', '#1e293b', '#fed7aa'], motif: 'horizon', versions: [{ label: '2160p HDR', st: 'warn', codec: 'HEVC 10b · DTS-HD 7.1', group: 'SPARKS', score: 920, cutoff: 1800, gb: 24.6 }] },
+      { id: 'frieren', title: 'Frieren: Beyond Journey’s End', year: 2023, type: 'ANIME', status: 'ok', studio: 'Madhouse', size: '41.8 GB', eps: '28/28', palette: ['#4f46e5', '#1e1b4b', '#e0e7ff'], motif: 'rings', versions: [{ label: '1080p BD Dual', st: 'ok', codec: 'HEVC 10b · FLAC Dual', group: 'Vodes', score: 2150, cutoff: 1500, gb: 41.8 }] },
+      { id: 'andor', title: 'Andor', year: 2022, type: 'TV', status: 'err', studio: 'Disney+', size: '52.0 GB', eps: '18/24', palette: ['#dc2626', '#1c1917', '#fee2e2'], motif: 'stripes', versions: [{ label: '2160p DV', st: 'err', codec: 'HEVC · DD+ Atmos', group: 'NTb', score: 1410, cutoff: 1200, gb: 52.0 }] },
+      { id: 'spiderverse', title: 'Across the Spider-Verse', year: 2023, type: 'MOVIE', status: 'ok', studio: 'Sony Animation', size: '76.3 GB', palette: ['#e11d48', '#31102f', '#ffe4e6'], motif: 'burst', versions: [{ label: '2160p DV', st: 'ok', codec: 'HEVC 10b · TrueHD Atmos', group: 'CiNEPHiLES', score: 2300, cutoff: 1800, gb: 68.9 }, { label: '1080p', st: 'ok', codec: 'x265 · AAC 5.1', group: 'QxR', score: 1050, cutoff: 1000, gb: 7.4 }] },
+      { id: 'severance', title: 'Severance', year: 2022, type: 'TV', status: 'ok', studio: 'Apple TV+', size: '64.2 GB', eps: '19/19', palette: ['#0d9488', '#0f172a', '#ccfbf1'], motif: 'grid', versions: [{ label: '2160p DV', st: 'ok', codec: 'HEVC · DD+ Atmos', group: 'FLUX', score: 1640, cutoff: 1200, gb: 64.2 }] },
+      { id: 'oppenheimer', title: 'Oppenheimer', year: 2023, type: 'MOVIE', status: 'ok', studio: 'Universal', size: '98.4 GB', palette: ['#c2410c', '#1c1917', '#ffedd5'], motif: 'burst', versions: [{ label: '2160p HDR', st: 'ok', codec: 'HEVC 10b · DTS-HD 5.1', group: 'FraMeSToR', score: 2100, cutoff: 1800, gb: 84.1 }, { label: '1080p', st: 'ok', codec: 'x264 · DD+ 5.1', group: 'DON', score: 1080, cutoff: 1000, gb: 14.3 }] },
+      { id: 'spirited', title: 'Spirited Away', year: 2001, type: 'ANIME', status: 'warn', studio: 'Studio Ghibli', size: '5.2 GB', palette: ['#0284c7', '#0c4a6e', '#e0f2fe'], motif: 'rings', versions: [{ label: '1080p Dual', st: 'warn', codec: 'x264 · DTS-HD Dual', group: 'Judas', score: 680, cutoff: 1500, gb: 5.2 }] },
+    ];
+
+    const state = {
+      variant: 'fusion',
+      theme: 'dark',
+      viewMode: 'shelf', // 'shelf' | 'split' | 'ledger'
+      selectedId: 'dune2',
+      filter: 'all'
+    };
+
+    function stColor(p, st) {
+      return st === 'ok' ? p.ok : st === 'warn' ? p.warn : p.err;
+    }
+
+    function stLabel(st) {
+      return st === 'ok' ? 'Cutoff Met' : st === 'warn' ? 'Upgrade' : 'Missing';
+    }
+
+    function posterSvg(m) {
+      const [c1, c2, c3] = m.palette;
+      let deco = '';
+      if (m.motif === 'sun') deco = `<circle cx="100" cy="110" r="46" fill="${c3}" opacity="0.22"/><circle cx="100" cy="110" r="26" fill="${c3}" opacity="0.38"/><path d="M0 205 Q100 170 200 205 L200 300 L0 300 Z" fill="${c2}" opacity="0.88"/>`;
+      else if (m.motif === 'horizon') deco = `<rect x="0" y="155" width="200" height="145" fill="${c2}" opacity="0.88"/><line x1="0" y1="155" x2="200" y2="155" stroke="${c3}" stroke-width="2" opacity="0.7"/><circle cx="135" cy="95" r="24" fill="${c3}" opacity="0.26"/>`;
+      else if (m.motif === 'rings') deco = `<circle cx="100" cy="120" r="66" fill="none" stroke="${c3}" stroke-opacity="0.25" stroke-width="2"/><circle cx="100" cy="120" r="40" fill="none" stroke="${c3}" stroke-opacity="0.38" stroke-width="2"/><circle cx="100" cy="120" r="16" fill="${c3}" opacity="0.3"/>`;
+      else if (m.motif === 'burst') deco = `<polygon points="100,42 120,105 184,115 130,150 148,212 100,174 52,212 70,150 16,115 80,105" fill="${c3}" opacity="0.18"/>`;
+      else if (m.motif === 'grid') deco = `<g stroke="${c3}" stroke-opacity="0.2" stroke-width="1"><line x1="50" y1="0" x2="50" y2="300"/><line x1="100" y1="0" x2="100" y2="300"/><line x1="150" y1="0" x2="150" y2="300"/><line x1="0" y1="100" x2="200" y2="100"/><line x1="0" y1="200" x2="200" y2="200"/></g>`;
+      else deco = `<rect x="26" y="0" width="16" height="300" fill="${c3}" opacity="0.14"/><rect x="52" y="0" width="7" height="300" fill="${c3}" opacity="0.25"/><rect x="150" y="0" width="22" height="300" fill="${c3}" opacity="0.1"/>`;
+
+      return `<svg viewBox="0 0 200 300" class="w-full h-full block" xmlns="http://www.w3.org/2000/svg">
+        <rect width="200" height="300" fill="${c1}"/>
+        <rect width="200" height="300" fill="${c2}" opacity="0.52"/>
+        ${deco}
+        <text x="14" y="28" fill="${c3}" opacity="0.82" font-size="11" font-weight="700" letter-spacing="1.4">${m.type}</text>
+        <text x="186" y="28" text-anchor="end" fill="${c3}" opacity="0.75" font-size="11" font-weight="600">${m.year}</text>
+        <text x="14" y="268" fill="#ffffff" font-size="17" font-weight="700">${m.title.slice(0, 18)}</text>
+      </svg>`;
+    }
+
+    function filteredItems() {
+      if (state.filter === 'warn') return ITEMS.filter(i => i.status === 'warn');
+      if (state.filter === 'err') return ITEMS.filter(i => i.status === 'err');
+      if (state.filter === 'multi') return ITEMS.filter(i => i.versions.length > 1);
+      return ITEMS;
+    }
+
+    function renderInspector(p, item) {
+      const sc = stColor(p, item.status);
+      return `
+        <aside class="border p-4 space-y-4" style="background:${p.card}; border-color:${p.border}; border-radius:2px;">
+          <!-- Header -->
+          <div class="flex items-start justify-between gap-3 pb-3 border-b" style="border-color:${p.border};">
+            <div class="min-w-0">
+              <div class="text-[11px] font-mono uppercase tracking-wider" style="color:${p.muted};">${item.type} · ${item.year} · ${item.studio}</div>
+              <h3 class="text-base font-bold tracking-tight mt-0.5 leading-snug">${item.title}</h3>
+            </div>
+            <span class="px-2 py-0.5 text-[11px] font-mono uppercase tracking-wider shrink-0 border" style="border-color:${sc}55; background:${sc}18; color:${sc}; border-radius:2px;">
+              ${stLabel(item.status)}
+            </span>
+          </div>
+
+          <!-- Actions -->
+          <div class="grid grid-cols-2 gap-2">
+            <button class="h-8 text-xs font-medium cursor-pointer" style="background:${p.accent}; color:${p.accentFg}; border-radius:2px;">Auto Search</button>
+            <button class="h-8 text-xs font-medium border cursor-pointer" style="border-color:${p.border}; color:${p.fg}; background:${p.bg}; border-radius:2px;">Interactive</button>
+          </div>
+
+          <!-- Signal-Chain Version Targets -->
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider" style="color:${p.muted};">
+              <span>Version Targets (${item.versions.length})</span>
+              <span class="tabular">${item.size}</span>
+            </div>
+            ${item.versions.map(v => {
+              const pct = Math.min(100, Math.round((v.score / v.cutoff) * 100));
+              const vc = stColor(p, v.st);
+              return `
+                <div class="border p-3 space-y-2" style="background:${p.bg}; border-color:${p.border}; border-left: 2px solid ${vc}; border-radius:2px;">
+                  <div class="flex items-center justify-between text-xs">
+                    <span class="font-semibold font-mono">${v.label}</span>
+                    <span class="font-mono tabular" style="color:${p.muted};">${v.gb} GB</span>
+                  </div>
+                  <div class="text-[11px] font-mono" style="color:${p.muted};">${v.codec} · <span style="color:${p.fg};">${v.group}</span></div>
+                  <div class="space-y-1 pt-0.5">
+                    <div class="flex justify-between text-[11px] font-mono tabular">
+                      <span style="color:${p.muted};">CF Score</span>
+                      <span>+${v.score} / ${v.cutoff}</span>
+                    </div>
+                    <div class="h-1 w-full overflow-hidden" style="background:${p.chip};">
+                      <div class="h-full" style="width:${pct}%; background:${vc};"></div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </aside>
+      `;
+    }
+
+    function render() {
+      const v = VARIANTS[state.variant];
+      const p = state.theme === 'dark' ? v.dark : v.light;
+      const items = filteredItems();
+      const selected = items.find(i => i.id === state.selectedId) || items[0] || ITEMS[0];
+
+      document.querySelectorAll('.var-btn').forEach(btn => {
+        const active = btn.dataset.variant === state.variant;
+        btn.className = `var-btn px-3 py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+          active ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+        }`;
+      });
+      document.getElementById('theme-toggle').textContent = `Mode: ${state.theme === 'dark' ? 'Dark' : 'Light'}`;
+
+      let bodyHtml = '';
+      if (state.viewMode === 'shelf') {
+        bodyHtml = `
+          <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            <div class="xl:col-span-8">
+              <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                ${items.map(m => {
+                  const sc = stColor(p, m.status);
+                  const active = m.id === selected.id;
+                  return `
+                    <article
+                      data-select-id="${m.id}"
+                      class="select-item border cursor-pointer transition-colors flex flex-col overflow-hidden"
+                      style="background:${p.card}; border-color:${active ? p.accent : p.border}; border-radius:2px; ${active ? `outline: 1px solid ${p.accent};` : ''}"
+                    >
+                      <div class="relative poster-aspect overflow-hidden">
+                        ${posterSvg(m)}
+                        <!-- Razor-sharp 2px status hairline -->
+                        <div class="absolute inset-x-0 bottom-0 h-[2px]" style="background:${sc};"></div>
+                      </div>
+                      <!-- Modernist Obi-Strip docked cleanly below artwork -->
+                      <div class="p-2.5 border-t space-y-1.5 flex-1 flex flex-col justify-between" style="background:${p.obi}; border-color:${p.border};">
+                        <div class="flex items-baseline justify-between gap-1.5">
+                          <span class="text-xs font-semibold tracking-tight truncate">${m.title}</span>
+                          <span class="text-[11px] font-mono tabular shrink-0" style="color:${p.muted};">${m.year}</span>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-1">
+                          ${m.versions.map(ver => `
+                            <span class="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono uppercase" style="background:${p.chip}; color:${p.fg}; border-radius:2px;">
+                              <span class="w-1.5 h-1.5" style="background:${stColor(p, ver.st)}; border-radius:1px;"></span>${ver.label}
+                            </span>
+                          `).join('')}
+                        </div>
+                      </div>
+                    </article>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+            <div class="xl:col-span-4 xl:sticky xl:top-4">
+              ${renderInspector(p, selected)}
+            </div>
+          </div>
+        `;
+      } else if (state.viewMode === 'split') {
+        bodyHtml = `
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div class="lg:col-span-6 border divide-y" style="background:${p.card}; border-color:${p.border}; border-radius:2px;">
+              ${items.map(m => {
+                const active = m.id === selected.id;
+                const sc = stColor(p, m.status);
+                return `
+                  <button
+                    data-select-id="${m.id}"
+                    class="select-item w-full text-left px-3 py-2.5 flex items-center gap-3 cursor-pointer transition-colors"
+                    style="background:${active ? p.obi : 'transparent'}; border-left: 2px solid ${active ? p.accent : sc}; border-color:${p.border};"
+                  >
+                    <div class="w-8 poster-aspect overflow-hidden shrink-0 border" style="border-color:${p.border};">${posterSvg(m)}</div>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-sm font-semibold truncate">${m.title}</span>
+                        <span class="text-xs font-mono tabular shrink-0" style="color:${p.muted};">${m.size}</span>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5 mt-1">
+                        <span class="text-[11px] font-mono" style="color:${p.muted};">${m.year} · ${m.type}</span>
+                        ${m.versions.map(ver => `<span class="px-1.5 py-0.5 text-[10px] font-mono uppercase" style="background:${p.chip}; color:${p.fg}; border-radius:2px;">${ver.label}</span>`).join('')}
+                      </div>
+                    </div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+            <div class="lg:col-span-6 lg:sticky lg:top-4">
+              ${renderInspector(p, selected)}
+            </div>
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div class="border overflow-x-auto" style="background:${p.card}; border-color:${p.border}; border-radius:2px;">
+            <table class="w-full text-left text-xs">
+              <thead class="border-b font-mono uppercase text-[11px]" style="background:${p.obi}; border-color:${p.border}; color:${p.muted};">
+                <tr>
+                  <th class="py-2.5 px-3">Title</th>
+                  <th class="py-2.5 px-3">Versions</th>
+                  <th class="py-2.5 px-3">MediaInfo</th>
+                  <th class="py-2.5 px-3 text-right">CF Score</th>
+                  <th class="py-2.5 px-3 text-right">Size</th>
+                  <th class="py-2.5 px-3">Status</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y" style="border-color:${p.border};">
+                ${items.map(m => {
+                  const sc = stColor(p, m.status);
+                  const primary = m.versions[0];
+                  return `
+                    <tr data-select-id="${m.id}" class="select-item cursor-pointer" style="border-color:${p.border};">
+                      <td class="py-2.5 px-3">
+                        <div class="flex items-center gap-2.5">
+                          <div class="w-6 poster-aspect overflow-hidden shrink-0 border" style="border-color:${p.border};">${posterSvg(m)}</div>
+                          <div>
+                            <div class="font-semibold text-sm">${m.title}</div>
+                            <div class="text-[11px] font-mono" style="color:${p.muted};">${m.year} · ${m.type}</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td class="py-2.5 px-3">
+                        <div class="flex flex-wrap gap-1">
+                          ${m.versions.map(ver => `<span class="px-1.5 py-0.5 text-[10px] font-mono uppercase" style="background:${p.chip}; border-radius:2px;">${ver.label}</span>`).join('')}
+                        </div>
+                      </td>
+                      <td class="py-2.5 px-3 font-mono" style="color:${p.muted};">${primary.codec}</td>
+                      <td class="py-2.5 px-3 text-right font-mono tabular">+${primary.score}</td>
+                      <td class="py-2.5 px-3 text-right font-mono tabular" style="color:${p.muted};">${m.size}</td>
+                      <td class="py-2.5 px-3">
+                        <span class="px-2 py-0.5 text-[10px] font-mono uppercase border" style="border-color:${sc}55; background:${sc}18; color:${sc}; border-radius:2px;">${stLabel(m.status)}</span>
+                      </td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+
+      document.getElementById('stage').innerHTML = `
+        <div class="border overflow-hidden flex flex-col" style="background:${p.bg}; color:${p.fg}; border-color:${p.border}; border-radius:4px;">
+          <!-- Variant Caption Bar -->
+          <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b text-xs" style="background:${p.card}; border-color:${p.border};">
+            <div class="flex items-center gap-2 min-w-0">
+              <strong class="shrink-0">${v.name}</strong>
+              <span class="truncate" style="color:${p.muted};">— ${v.desc}</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span class="w-4 h-4 border" style="background:${p.bg}; border-color:${p.border};"></span>
+              <span class="w-4 h-4 border" style="background:${p.rail}; border-color:${p.border};"></span>
+              <span class="w-4 h-4 border" style="background:${p.obi}; border-color:${p.border};"></span>
+              <span class="w-4 h-4 border" style="background:${p.accent}; border-color:${p.border};"></span>
+            </div>
+          </div>
+
+          <!-- Full Marquee v2 Shell -->
+          <div class="flex min-h-[600px]">
+            <!-- Architectural Sidebar Rail -->
+            <aside class="w-52 hidden md:flex flex-col justify-between p-4 border-r shrink-0" style="background:${p.rail}; border-color:${p.railBorder}; color:${p.railFg};">
+              <div class="space-y-6">
+                <div class="flex items-center gap-2.5">
+                  <span class="w-6 h-6 inline-flex items-center justify-center font-bold text-xs" style="background:${p.accent}; color:${p.accentFg}; border-radius:2px;">M</span>
+                  <span class="font-semibold text-sm tracking-tight">MARQUEE</span>
+                  <span class="text-[10px] font-mono uppercase px-1 py-0.2 border" style="border-color:${p.railBorder}; color:${p.railMuted};">v2</span>
+                </div>
+
+                <nav class="space-y-0.5 text-xs">
+                  <div class="px-2.5 py-1.5" style="color:${p.railMuted};">Dashboard</div>
+                  <div class="px-2.5 py-1.5 font-medium flex items-center justify-between" style="background:${p.accentSoft}; color:${p.accent}; border-left: 2px solid ${p.accent};">
+                    <span>All Libraries</span>
+                    <span class="font-mono tabular">221</span>
+                  </div>
+                  <div class="px-2.5 py-1.5 flex items-center justify-between" style="color:${p.railMuted};"><span>Movies</span><span class="font-mono tabular">142</span></div>
+                  <div class="px-2.5 py-1.5 flex items-center justify-between" style="color:${p.railMuted};"><span>TV Shows</span><span class="font-mono tabular">48</span></div>
+                  <div class="px-2.5 py-1.5 flex items-center justify-between" style="color:${p.railMuted};"><span>Anime</span><span class="font-mono tabular">31</span></div>
+
+                  <div class="pt-4 pb-1 px-2.5 text-[10px] font-mono uppercase tracking-widest" style="color:${p.railMuted}; opacity:0.7;">Virtual</div>
+                  <div class="px-2.5 py-1.5" style="color:${p.railMuted};">4K Dolby Vision</div>
+                  <div class="px-2.5 py-1.5" style="color:${p.railMuted};">Studio Ghibli</div>
+
+                  <div class="pt-4 pb-1 px-2.5 text-[10px] font-mono uppercase tracking-widest" style="color:${p.railMuted}; opacity:0.7;">Operations</div>
+                  <div class="px-2.5 py-1.5" style="color:${p.railMuted};">Queue & Wanted</div>
+                  <div class="px-2.5 py-1.5" style="color:${p.railMuted};">Calendar</div>
+                </nav>
+              </div>
+              <div class="pt-3 border-t text-xs flex items-center justify-between" style="border-color:${p.railBorder}; color:${p.railMuted};">
+                <span>Settings</span>
+                <span class="font-mono text-[10px]">ADMIN</span>
+              </div>
+            </aside>
+
+            <!-- Content Workspace -->
+            <div class="flex-1 min-w-0 p-5 space-y-5">
+              <!-- Architectural Command Bar -->
+              <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between pb-3.5 border-b" style="border-color:${p.border};">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h2 class="text-lg font-bold tracking-tight">Library</h2>
+                  <span class="text-xs font-mono tabular px-2 py-0.5 border" style="border-color:${p.border}; color:${p.muted}; border-radius:2px;">${items.length} shown · 452.8 GB</span>
+                  <div class="flex items-center gap-1 ml-1 text-xs">
+                    ${[
+                      { id: 'all', label: 'All' },
+                      { id: 'warn', label: 'Upgrades' },
+                      { id: 'err', label: 'Missing' },
+                      { id: 'multi', label: 'Multi-Version' }
+                    ].map(f => `
+                      <button
+                        data-filter="${f.id}"
+                        class="f-btn h-7 px-2.5 font-medium cursor-pointer border"
+                        style="${state.filter === f.id
+                          ? `background:${p.accent}; color:${p.accentFg}; border-color:${p.accent};`
+                          : `background:transparent; color:${p.muted}; border-color:${p.border};`} border-radius:2px;"
+                      >${f.label}</button>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <!-- 3-Way Library View Switcher -->
+                <div class="inline-flex border p-0.5 text-xs shrink-0 self-start sm:self-auto" style="border-color:${p.border}; background:${p.card}; border-radius:2px;">
+                  ${[
+                    { id: 'shelf', label: 'Obi Shelf' },
+                    { id: 'split', label: 'Split Studio' },
+                    { id: 'ledger', label: 'Ledger' }
+                  ].map(vm => `
+                    <button
+                      data-view="${vm.id}"
+                      class="v-btn px-2.5 py-1 font-medium cursor-pointer"
+                      style="${state.viewMode === vm.id
+                        ? `background:${p.obi}; color:${p.fg};`
+                        : `color:${p.muted};`} border-radius:2px;"
+                    >${vm.label}</button>
+                  `).join('')}
+                </div>
+              </div>
+
+              ${bodyHtml}
+            </div>
+          </div>
+        </div>
+      `;
+
+      document.querySelectorAll('.select-item').forEach(el => {
+        el.onclick = () => {
+          state.selectedId = el.dataset.selectId;
+          if (state.viewMode === 'ledger') state.viewMode = 'shelf';
+          render();
+        };
+      });
+      document.querySelectorAll('.f-btn').forEach(el => {
+        el.onclick = () => { state.filter = el.dataset.filter; render(); };
+      });
+      document.querySelectorAll('.v-btn').forEach(el => {
+        el.onclick = () => { state.viewMode = el.dataset.view; render(); };
+      });
+    }
+
+    document.querySelectorAll('.var-btn').forEach(btn => {
+      btn.onclick = () => { state.variant = btn.dataset.variant; render(); };
+    });
+    document.getElementById('theme-toggle').onclick = () => {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      render();
+    };
+
+    render();
+  </script>
+</body>
+</html>

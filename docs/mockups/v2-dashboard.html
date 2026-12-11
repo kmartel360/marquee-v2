@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en" data-preset="indigo" data-mode="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Marquee v2 — Dashboard (/) Mockup</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+      --radius: 2px;
+      --status-avail: #34d399;
+      --status-dl: #38bdf8;
+      --status-mon: #fbbf24;
+      --status-miss: #fb7185;
+    }
+
+    [data-preset="indigo"][data-mode="dark"] {
+      --canvas: #0f1117; --rail: #141824; --surface: #171b26; --obi: #1c2233;
+      --border: #252c3f; --border-strong: #36415c;
+      --ink: #eef1f7; --ink-muted: #9aa3b8; --ink-subtle: #646e85;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="indigo"][data-mode="light"] {
+      --canvas: #f8f8fa; --rail: #f0f1f6; --surface: #ffffff; --obi: #eef0f6;
+      --border: #dfe2ec; --border-strong: #c5cadb;
+      --ink: #12151f; --ink-muted: #525b70; --ink-subtle: #7f889e;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="cobalt"][data-mode="dark"] {
+      --canvas: #0d1016; --rail: #111622; --surface: #151b29; --obi: #1a2234;
+      --border: #232d42; --border-strong: #344363;
+      --ink: #edf2f8; --ink-muted: #93a1ba; --ink-subtle: #62708a;
+      --accent: #3b82f6; --accent-soft: rgba(59, 130, 246, 0.15); --accent-ink: #ffffff;
+    }
+    [data-preset="cobalt"][data-mode="light"] {
+      --canvas: #f7f9fc; --rail: #edf1f7; --surface: #ffffff; --obi: #eaf0f8;
+      --border: #dce3ee; --border-strong: #becae0;
+      --ink: #101622; --ink-muted: #4e5d78; --ink-subtle: #7989a6;
+      --accent: #2563eb; --accent-soft: rgba(37, 99, 235, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="dark"] {
+      --canvas: #121212; --rail: #181818; --surface: #1c1c1c; --obi: #232323;
+      --border: #2c2c2c; --border-strong: #404040;
+      --ink: #f3f3f1; --ink-muted: #a1a19e; --ink-subtle: #6e6e6b;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="light"] {
+      --canvas: #faf9f6; --rail: #f2f0eb; --surface: #ffffff; --obi: #efede8;
+      --border: #e2dfd7; --border-strong: #c9c4b8;
+      --ink: #181715; --ink-muted: #5c5850; --ink-subtle: #8c877c;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="brass"][data-mode="dark"] {
+      --canvas: #100f0d; --rail: #161411; --surface: #1b1815; --obi: #231f1a;
+      --border: #2d2821; --border-strong: #453d32;
+      --ink: #f2ede4; --ink-muted: #a69d8f; --ink-subtle: #736b5e;
+      --accent: #d4a038; --accent-soft: rgba(212, 160, 56, 0.15); --accent-ink: #100f0d;
+    }
+    [data-preset="brass"][data-mode="light"] {
+      --canvas: #faf8f4; --rail: #f3efe6; --surface: #ffffff; --obi: #efeae0;
+      --border: #e3dccd; --border-strong: #cabfa8;
+      --ink: #1a1712; --ink-muted: #5e5648; --ink-subtle: #8d8473;
+      --accent: #b37e17; --accent-soft: rgba(179, 126, 23, 0.12); --accent-ink: #ffffff;
+    }
+    [data-preset="teal"][data-mode="dark"] {
+      --canvas: #0d1212; --rail: #111919; --surface: #151f1f; --obi: #1a2727;
+      --border: #223333; --border-strong: #324b4b;
+      --ink: #ebf3f2; --ink-muted: #8fa8a6; --ink-subtle: #5f7876;
+      --accent: #14b8a6; --accent-soft: rgba(20, 184, 166, 0.15); --accent-ink: #081212;
+    }
+    [data-preset="teal"][data-mode="light"] {
+      --canvas: #f6fafa; --rail: #ebf3f3; --surface: #ffffff; --obi: #e6f0f0;
+      --border: #d5e5e4; --border-strong: #b4cecd;
+      --ink: #0f1c1c; --ink-muted: #4b6564; --ink-subtle: #769190;
+      --accent: #0d9488; --accent-soft: rgba(13, 148, 136, 0.11); --accent-ink: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: #090b0f;
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    .font-mono-num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .micro-label {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink-subtle);
+    }
+    .surface-canvas { background: var(--canvas); color: var(--ink); }
+    .surface-rail { background: var(--rail); color: var(--ink); }
+    .surface-card { background: var(--surface); color: var(--ink); }
+    .surface-obi { background: var(--obi); color: var(--ink); }
+    .hairline { border-color: var(--border); }
+    .hairline-strong { border-color: var(--border-strong); }
+
+    .widget-card {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: var(--radius);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .widget-card.customizing {
+      border-style: dashed;
+      border-color: var(--border-strong);
+    }
+    .action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      border-radius: var(--radius);
+      cursor: pointer;
+    }
+    .action-btn:hover { background: var(--obi); border-color: var(--border-strong); }
+    .action-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+    .mini-tab {
+      padding: 2px 8px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      border-radius: var(--radius);
+      color: var(--ink-muted);
+      cursor: pointer;
+    }
+    .mini-tab.active {
+      background: var(--canvas);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 1px; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- SHOWCASE CONTROL BAR -->
+  <div class="sticky top-0 z-50 border-b border-neutral-800 bg-[#0c0e13]/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-300">
+    <div class="flex items-center gap-3">
+      <span class="font-mono text-[11px] font-semibold tracking-widest uppercase text-neutral-400">MARQUEE V2</span>
+      <span class="text-neutral-600">/</span>
+      <span class="font-medium text-white">Dashboard (`/`) · All 10 Widgets</span>
+    </div>
+
+    <!-- Layout Presets -->
+    <div class="flex flex-wrap items-center gap-1.5">
+      <span class="font-mono text-[10px] uppercase text-neutral-500 mr-1">Preset:</span>
+      <button onclick="applyPreset('balanced')" id="preset-balanced" class="preset-btn px-2.5 py-1 border text-[11px] font-medium cursor-pointer">Balanced</button>
+      <button onclick="applyPreset('focused')" id="preset-focused" class="preset-btn px-2.5 py-1 border text-[11px] font-medium cursor-pointer">Focused (Ops)</button>
+      <button onclick="applyPreset('discover')" id="preset-discover" class="preset-btn px-2.5 py-1 border text-[11px] font-medium cursor-pointer">Discover</button>
+      <button onclick="applyPreset('complete')" id="preset-complete" class="preset-btn px-2.5 py-1 border text-[11px] font-medium cursor-pointer">Complete (10)</button>
+    </div>
+
+    <!-- Toggles & Theme -->
+    <div class="flex flex-wrap items-center gap-2">
+      <label class="flex items-center gap-1.5 cursor-pointer select-none px-2 py-1 border border-neutral-700 hover:border-neutral-500">
+        <input type="checkbox" id="toggle-checklist" onchange="renderDashboard()" class="accent-emerald-500" />
+        <span class="text-[11px]">Setup Checklist</span>
+      </label>
+      <select onchange="document.documentElement.setAttribute('data-preset', this.value)"
+        class="bg-[#151822] border border-neutral-700 text-neutral-200 px-2 py-1 text-[11px] cursor-pointer focus:outline-none">
+        <option value="indigo">Indigo + Vermilion</option>
+        <option value="cobalt">Midnight Cobalt</option>
+        <option value="gallery">Gallery Vermilion</option>
+        <option value="brass">Projection Brass</option>
+        <option value="teal">Theater Teal</option>
+      </select>
+      <button onclick="toggleColorMode()" id="btn-color-mode"
+        class="px-2.5 py-1 border border-neutral-700 hover:border-neutral-500 text-[11px] font-mono cursor-pointer">DARK</button>
+    </div>
+  </div>
+
+  <!-- APP FRAME -->
+  <div class="flex-1 p-4 md:p-6 flex justify-center">
+    <div class="w-full max-w-[1280px] border hairline surface-canvas overflow-hidden flex flex-col" style="border-radius: var(--radius);">
+
+      <!-- TOPBAR (Single-Source Context Breadcrumb — no duplicate H1 on page) -->
+      <header class="h-[52px] border-b hairline surface-canvas px-4 flex items-center justify-between gap-4 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="micro-label">OVERVIEW</span>
+          <span class="text-xs" style="color: var(--ink-subtle)">/</span>
+          <span class="text-sm font-semibold" style="color: var(--ink)">Dashboard</span>
+        </div>
+
+        <!-- Dashboard Command Controls -->
+        <div class="flex items-center gap-2">
+          <button onclick="toggleScanDemo()" class="action-btn hidden sm:inline-flex">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+            Scan All
+          </button>
+          <button class="action-btn primary">
+            + Add Title
+          </button>
+          <button onclick="toggleCustomize()" id="btn-customize" class="action-btn">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
+            <span id="customize-label">Customize</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- LIVE SSE SCAN PROGRESS BAR (Toggleable via "Scan All") -->
+      <div id="scan-bar" class="hidden border-b hairline surface-obi px-4 py-2 flex items-center justify-between gap-4 text-xs font-mono-num">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <span class="w-2 h-2 rounded-full shrink-0" style="background: var(--status-dl)"></span>
+          <span class="font-semibold">SCANNING MOVIES</span>
+          <span class="truncate" style="color: var(--ink-muted)">Dune: Part Two (2024)</span>
+        </div>
+        <div class="flex items-center gap-3 shrink-0">
+          <div class="w-32 h-1.5 surface-canvas border hairline overflow-hidden">
+            <div class="h-full" style="width: 64%; background: var(--status-dl)"></div>
+          </div>
+          <span style="color: var(--ink-muted)">268 / 418</span>
+        </div>
+      </div>
+
+      <!-- CUSTOMIZE TOOLBAR (Visible when Customize Mode is active) -->
+      <div id="customize-bar" class="hidden border-b hairline surface-rail px-4 py-3 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-xs">
+            <span class="px-1.5 py-0.5 font-mono-num text-[10px] font-semibold" style="background: var(--accent-soft); color: var(--accent); border-radius: var(--radius);">CUSTOMIZE LAYOUT</span>
+            <span style="color: var(--ink-muted)">Reorder widgets, switch Half / Full width, or toggle hidden widgets below. Synced per user.</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="applyPreset('balanced')" class="action-btn text-[11px] font-mono-num">Reset Defaults</button>
+            <button onclick="toggleCustomize()" class="action-btn primary text-[11px] font-mono-num">Done</button>
+          </div>
+        </div>
+        <div id="hidden-widgets-tray" class="flex flex-wrap items-center gap-1.5">
+          <!-- Disabled widgets as + Add chips -->
+        </div>
+      </div>
+
+      <!-- MAIN DASHBOARD GRID CANVAS -->
+      <div class="p-4 md:p-5 space-y-4">
+
+        <!-- OPTIONAL ONBOARDING SETUP CHECKLIST (RBAC system.settings, dismissible) -->
+        <div id="checklist-banner" class="hidden border hairline surface-card p-4" style="border-radius: var(--radius);">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="flex items-center gap-2.5">
+              <span class="micro-label">SETUP CHECKLIST</span>
+              <span class="font-mono-num text-xs font-semibold px-1.5 py-0.5 surface-obi border hairline" style="color: var(--status-avail); border-radius: var(--radius);">4 / 6 COMPLETE</span>
+            </div>
+            <button onclick="document.getElementById('toggle-checklist').checked=false; renderDashboard();" class="text-[11px] font-mono-num hover:underline cursor-pointer" style="color: var(--ink-subtle)">Dismiss ✕</button>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+            ${[
+              ['TMDB Metadata', true],
+              ['Libraries', true],
+              ['Download Clients', true],
+              ['Indexers', true],
+              ['Media Servers', false],
+              ['Notifications', false]
+            ].map(([name, done]) => `
+              <div class="px-2.5 py-2 border hairline ${done ? 'surface-obi/60' : 'surface-canvas'} flex items-center gap-2" style="border-radius: var(--radius);">
+                <span class="font-mono-num text-[11px]" style="color: ${done ? 'var(--status-avail)' : 'var(--status-mon)'}">${done ? '✓' : '○'}</span>
+                <span class="truncate ${done ? 'line-through opacity-65' : 'font-medium'}">${name}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+
+        <!-- 2-COLUMN WIDGET GRID (lg:grid-cols-2; full = lg:col-span-2, half = lg:col-span-1) -->
+        <div id="widget-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <!-- Rendered dynamically by JS -->
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const WIDGET_META = {
+      kpi:      { title: 'Library Summary',          defaultWidth: 'full' },
+      discover: { title: 'Discover',                 defaultWidth: 'full' },
+      recent:   { title: 'Recently Added',           defaultWidth: 'full' },
+      overnight:{ title: 'Overnight Activity',       defaultWidth: 'half' },
+      upcoming: { title: 'Upcoming Releases (14d)',  defaultWidth: 'half' },
+      triage:   { title: 'Needs Attention',          defaultWidth: 'half' },
+      storage:  { title: 'Storage & Libraries',      defaultWidth: 'half' },
+      queue:    { title: 'Active Downloads & Queue', defaultWidth: 'half' },
+      services: { title: 'Services & Health',        defaultWidth: 'half' },
+      activity: { title: 'Background Tasks',         defaultWidth: 'half' },
+    };
+
+    const PRESETS = {
+      balanced: [
+        { id: 'kpi', enabled: true, width: 'full' },
+        { id: 'recent', enabled: true, width: 'full' },
+        { id: 'overnight', enabled: true, width: 'half' },
+        { id: 'upcoming', enabled: true, width: 'half' },
+        { id: 'triage', enabled: true, width: 'half' },
+        { id: 'storage', enabled: true, width: 'half' },
+        { id: 'queue', enabled: true, width: 'half' },
+        { id: 'services', enabled: true, width: 'half' },
+        { id: 'discover', enabled: false, width: 'full' },
+        { id: 'activity', enabled: false, width: 'half' },
+      ],
+      focused: [
+        { id: 'kpi', enabled: true, width: 'full' },
+        { id: 'queue', enabled: true, width: 'half' },
+        { id: 'triage', enabled: true, width: 'half' },
+        { id: 'overnight', enabled: true, width: 'half' },
+        { id: 'services', enabled: true, width: 'half' },
+        { id: 'storage', enabled: true, width: 'full' },
+        { id: 'upcoming', enabled: false, width: 'half' },
+        { id: 'recent', enabled: false, width: 'full' },
+        { id: 'discover', enabled: false, width: 'full' },
+        { id: 'activity', enabled: false, width: 'half' },
+      ],
+      discover: [
+        { id: 'kpi', enabled: true, width: 'full' },
+        { id: 'discover', enabled: true, width: 'full' },
+        { id: 'recent', enabled: true, width: 'full' },
+        { id: 'upcoming', enabled: true, width: 'half' },
+        { id: 'overnight', enabled: true, width: 'half' },
+        { id: 'triage', enabled: true, width: 'half' },
+        { id: 'queue', enabled: true, width: 'half' },
+        { id: 'storage', enabled: false, width: 'half' },
+        { id: 'services', enabled: false, width: 'half' },
+        { id: 'activity', enabled: false, width: 'half' },
+      ],
+      complete: [
+        { id: 'kpi', enabled: true, width: 'full' },
+        { id: 'discover', enabled: true, width: 'full' },
+        { id: 'recent', enabled: true, width: 'full' },
+        { id: 'overnight', enabled: true, width: 'half' },
+        { id: 'upcoming', enabled: true, width: 'half' },
+        { id: 'triage', enabled: true, width: 'half' },
+        { id: 'storage', enabled: true, width: 'half' },
+        { id: 'queue', enabled: true, width: 'half' },
+        { id: 'services', enabled: true, width: 'half' },
+        { id: 'activity', enabled: true, width: 'half' },
+      ]
+    };
+
+    let layout = PRESETS.balanced.map(w => ({ ...w }));
+    let activePreset = 'balanced';
+    let customizing = false;
+    let triageTab = 'missing';
+    let recentTab = 'all';
+    let discoverTab = 'foryou';
+
+    function toggleColorMode() {
+      const cur = document.documentElement.getAttribute('data-mode');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-mode', next);
+      document.getElementById('btn-color-mode').textContent = next.toUpperCase();
+    }
+
+    function toggleScanDemo() {
+      document.getElementById('scan-bar').classList.toggle('hidden');
+    }
+
+    function applyPreset(name) {
+      activePreset = name;
+      layout = PRESETS[name].map(w => ({ ...w }));
+      renderDashboard();
+    }
+
+    function toggleCustomize() {
+      customizing = !customizing;
+      document.getElementById('customize-bar').classList.toggle('hidden', !customizing);
+      document.getElementById('customize-label').textContent = customizing ? 'Done' : 'Customize';
+      const btn = document.getElementById('btn-customize');
+      btn.style.borderColor = customizing ? 'var(--accent)' : 'var(--border)';
+      btn.style.color = customizing ? 'var(--accent)' : 'var(--ink)';
+      renderDashboard();
+    }
+
+    function toggleWidget(id) {
+      const w = layout.find(x => x.id === id);
+      if (w) w.enabled = !w.enabled;
+      renderDashboard();
+    }
+
+    function toggleWidth(id) {
+      const w = layout.find(x => x.id === id);
+      if (w) w.width = w.width === 'full' ? 'half' : 'full';
+      renderDashboard();
+    }
+
+    function moveWidget(id, dir) {
+      const enabled = layout.filter(w => w.enabled);
+      const pos = enabled.findIndex(w => w.id === id);
+      const targetPos = pos + dir;
+      if (targetPos < 0 || targetPos >= enabled.length) return;
+      const a = layout.findIndex(w => w.id === enabled[pos].id);
+      const b = layout.findIndex(w => w.id === enabled[targetPos].id);
+      [layout[a], layout[b]] = [layout[b], layout[a]];
+      renderDashboard();
+    }
+
+    function widgetHeader(w, rightHtml = '') {
+      const meta = WIDGET_META[w.id];
+      const controls = customizing ? `
+        <div class="flex items-center gap-1 font-mono-num text-[10px]">
+          <button onclick="moveWidget('${w.id}', -1)" class="px-1.5 py-0.5 border hairline surface-canvas hover:surface-obi cursor-pointer" title="Move up">↑</button>
+          <button onclick="moveWidget('${w.id}', 1)" class="px-1.5 py-0.5 border hairline surface-canvas hover:surface-obi cursor-pointer" title="Move down">↓</button>
+          <button onclick="toggleWidth('${w.id}')" class="px-1.5 py-0.5 border hairline surface-canvas hover:surface-obi cursor-pointer">${w.width === 'full' ? 'FULL' : '1/2'}</button>
+          <button onclick="toggleWidget('${w.id}')" class="px-1.5 py-0.5 border hairline surface-canvas hover:surface-obi cursor-pointer" style="color: var(--status-miss)">Hide</button>
+        </div>
+      ` : rightHtml;
+
+      return `
+        <div class="px-4 py-2.5 border-b hairline surface-obi/60 flex items-center justify-between gap-2 shrink-0">
+          <span class="micro-label" style="color: var(--ink-muted)">${meta.title}</span>
+          <div class="flex items-center gap-1.5">${controls}</div>
+        </div>
+      `;
+    }
+
+    function renderWidgetBody(id) {
+      if (id === 'kpi') {
+        return `
+          <div class="grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x hairline">
+            <div class="p-4">
+              <div class="micro-label">MOVIES</div>
+              <div class="mt-1.5 text-xl font-bold font-mono-num">418</div>
+              <div class="mt-0.5 text-[11px] font-mono-num" style="color: var(--ink-muted)">404 on disk · 14 wanted</div>
+            </div>
+            <div class="p-4">
+              <div class="micro-label">TV &amp; ANIME</div>
+              <div class="mt-1.5 text-xl font-bold font-mono-num">156</div>
+              <div class="mt-0.5 text-[11px] font-mono-num" style="color: var(--ink-muted)">3,842 / 4,010 eps</div>
+            </div>
+            <div class="p-4">
+              <div class="micro-label">ACTIVE QUEUE</div>
+              <div class="mt-1.5 text-xl font-bold font-mono-num flex items-center gap-2" style="color: var(--status-dl)">
+                3 <span class="text-xs font-normal" style="color: var(--ink-muted)">48.2 MB/s</span>
+              </div>
+              <div class="mt-0.5 text-[11px] font-mono-num" style="color: var(--ink-muted)">2 downloading · 1 unpacking</div>
+            </div>
+            <div class="p-4">
+              <div class="micro-label">STORAGE</div>
+              <div class="mt-1.5 text-xl font-bold font-mono-num">28.4 TB</div>
+              <div class="mt-1.5 h-1.5 w-full surface-obi overflow-hidden"><div class="h-full" style="width: 71%; background: var(--accent)"></div></div>
+              <div class="mt-1 text-[10px] font-mono-num" style="color: var(--ink-subtle)">11.6 TB free / 40 TB</div>
+            </div>
+            <div class="p-4 col-span-2 sm:col-span-1">
+              <div class="micro-label">HEALTH</div>
+              <div class="mt-1.5 text-xl font-bold font-mono-num" style="color: var(--status-mon)">2</div>
+              <div class="mt-0.5 text-[11px] font-mono-num" style="color: var(--ink-muted)">1 error · 1 warning</div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (id === 'recent' || id === 'discover') {
+        const items = id === 'recent'
+          ? [
+              { t: 'Dune: Part Two', y: '2024', q: '4K REMUX', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#431407,#09090b)' },
+              { t: 'Severance', y: '2022', q: 'S02E08 · 4K', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#1e3a5f,#0c1424)' },
+              { t: 'Frieren', y: '2023', q: '1080P BD', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#312e81,#111827)' },
+              { t: 'Anora', y: '2024', q: '2160P WEB', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#4c1d95,#18181b)' },
+              { t: 'The Brutalist', y: '2024', q: '4K DV', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#27272a,#09090b)' },
+              { t: 'Shōgun', y: '2024', q: '10/10 EPS', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#14532d,#090d0b)' }
+            ]
+          : [
+              { t: 'Mickey 17', y: '2025', q: '★ 7.8 · + ADD', c: 'var(--accent)', bg: 'linear-gradient(155deg,#1e293b,#09090b)' },
+              { t: 'Sinners', y: '2025', q: '★ 8.1 · + ADD', c: 'var(--accent)', bg: 'linear-gradient(155deg,#3f1d2e,#111827)' },
+              { t: 'Andor S2', y: '2025', q: 'IN LIBRARY', c: 'var(--status-avail)', bg: 'linear-gradient(155deg,#1e3a5f,#09090b)' },
+              { t: '28 Years Later', y: '2025', q: '★ 7.6 · + ADD', c: 'var(--accent)', bg: 'linear-gradient(155deg,#365314,#09090b)' },
+              { t: 'The Studio', y: '2025', q: '★ 8.0 · + ADD', c: 'var(--accent)', bg: 'linear-gradient(155deg,#78350f,#09090b)' },
+              { t: 'Warfare', y: '2025', q: '★ 7.9 · + ADD', c: 'var(--accent)', bg: 'linear-gradient(155deg,#334155,#09090b)' }
+            ];
+        return `
+          <div class="p-3.5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
+            ${items.map(m => `
+              <div class="border hairline surface-card overflow-hidden cursor-pointer hover:hairline-strong" style="border-radius: var(--radius);">
+                <div class="aspect-[2/3] relative" style="background: ${m.bg}">
+                  <div class="absolute inset-x-0 bottom-0 h-[2px]" style="background: ${m.c}"></div>
+                </div>
+                <div class="surface-obi px-2 py-1.5">
+                  <div class="text-xs font-semibold truncate">${m.t}</div>
+                  <div class="font-mono-num text-[10px] mt-0.5 flex justify-between" style="color: var(--ink-muted)">
+                    <span>${m.y}</span><span style="color: ${m.q.includes('ADD') ? 'var(--accent)' : 'var(--ink-muted)'}">${m.q}</span>
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      }
+
+      if (id === 'overnight') {
+        const rows = [
+          { tag: 'IMPORTED', sub: 'HARDLINK', color: 'var(--status-avail)', title: 'Dune.Part.Two.2024.2160p.Remux-FraMeSToR', meta: 'qBittorrent · 2160p Remux', time: '22m' },
+          { tag: 'UPGRADE', sub: 'HARDLINK', color: 'var(--status-dl)', title: 'Severance.S02E08.2160p.ATVP.WEB-DL-FLUX', meta: 'SABnzbd · +1,120 CF', time: '1h' },
+          { tag: 'GRABBED', sub: 'NZBGEEK', color: 'var(--ink-muted)', title: 'Past.Lives.2023.2160p.UHD.BluRay-CtrlHD', meta: 'NZBgeek · 42.1 GB', time: '3h' },
+          { tag: 'FAILED', sub: 'UNPACK', color: 'var(--status-miss)', title: 'The.Zone.of.Interest.2023.2160p-YIFY', meta: 'SABnzbd · CRC error', time: '5h' },
+        ];
+        return `<div class="divide-y hairline text-xs">${rows.map(r => `
+          <div class="px-4 py-2.5 flex items-center justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 mb-0.5">
+                <span class="font-mono-num text-[10px] font-semibold" style="color: ${r.color}">${r.tag}</span>
+                <span class="font-mono-num text-[10px]" style="color: var(--ink-subtle)">· ${r.sub}</span>
+              </div>
+              <div class="font-mono-num text-[11px] truncate">${r.title}</div>
+              <div class="text-[11px]" style="color: var(--ink-muted)">${r.meta}</div>
+            </div>
+            <span class="font-mono-num text-[11px] shrink-0" style="color: var(--ink-subtle)">${r.time}</span>
+          </div>
+        `).join('')}</div>`;
+      }
+
+      if (id === 'upcoming') {
+        const rows = [
+          { date: 'TOMORROW', code: 'S02E09', title: 'Severance — The After Hours', net: 'Apple TV+' },
+          { date: 'DEC 12', code: 'DIGITAL', title: 'The Brutalist (2024)', net: 'Movie Release' },
+          { date: 'DEC 14', code: 'S01E12', title: 'Dandadan — Season Finale', net: 'Crunchyroll' },
+          { date: 'DEC 18', code: '4K DISC', title: 'Anora (2024)', net: 'Physical UHD' },
+        ];
+        return `<div class="divide-y hairline text-xs">${rows.map(r => `
+          <div class="px-4 py-2.5 flex items-center justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="font-medium truncate">${r.title}</div>
+              <div class="font-mono-num text-[10px] mt-0.5" style="color: var(--ink-muted)">${r.code} · ${r.net}</div>
+            </div>
+            <span class="px-2 py-0.5 font-mono-num text-[10px] border hairline surface-obi shrink-0" style="border-radius: var(--radius); color: var(--ink-muted)">${r.date}</span>
+          </div>
+        `).join('')}</div>`;
+      }
+
+      if (id === 'triage') {
+        const lists = {
+          missing: [
+            { t: 'The Zone of Interest', y: '2023', s: 'Movie · 4K Remux missing' },
+            { t: 'Frieren — S01E28', y: '2024', s: 'Anime · 1080p Dual-Audio missing' },
+            { t: 'Civil War', y: '2024', s: 'Movie · 1080p Stream missing' },
+          ],
+          upgrades: [
+            { t: 'Past Lives', y: '2023', s: '1080p WEB-DL → Cutoff: 2160p Remux' },
+            { t: 'Blade Runner 2049', y: '2017', s: '1080p → Cutoff: 2160p DV' },
+          ],
+          unmatched: [
+            { t: 'Akira.1988.Remastered.mkv', y: 'File', s: '/data/media/anime/Akira/' },
+            { t: 'Bonus.Featurette.mkv', y: 'File', s: '/data/media/movies/Dune/' },
+          ]
+        };
+        return `<div class="divide-y hairline text-xs">${lists[triageTab].map(item => `
+          <div class="px-4 py-2.5 flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="font-medium truncate">${item.t} <span class="font-mono-num text-[11px]" style="color: var(--ink-subtle)">${item.y}</span></div>
+              <div class="font-mono-num text-[10px] truncate mt-0.5" style="color: var(--ink-muted)">${item.s}</div>
+            </div>
+            <button class="px-2 py-1 text-[10px] font-mono-num border hairline surface-obi hover:hairline-strong cursor-pointer shrink-0" style="border-radius: var(--radius);">Inspect →</button>
+          </div>
+        `).join('')}</div>`;
+      }
+
+      if (id === 'storage') {
+        const libs = [
+          { name: 'Movies (4K + 1080p)', size: '16.8 TB', pct: 59, count: '418 titles · 612 files' },
+          { name: 'TV Shows', size: '8.4 TB', pct: 30, count: '94 series · 2,980 files' },
+          { name: 'Anime', size: '2.6 TB', pct: 9, count: '62 series · 1,140 files' },
+          { name: 'Music', size: '0.6 TB', pct: 2, count: '210 artists · 3,420 files' },
+        ];
+        return `<div class="p-4 space-y-3 text-xs">${libs.map(l => `
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-medium">${l.name}</span>
+              <span class="font-mono-num text-[11px]" style="color: var(--ink-muted)">${l.size} · ${l.pct}%</span>
+            </div>
+            <div class="h-1.5 w-full surface-obi overflow-hidden"><div class="h-full" style="width: ${l.pct}%; background: var(--accent)"></div></div>
+            <div class="font-mono-num text-[10px] mt-1" style="color: var(--ink-subtle)">${l.count}</div>
+          </div>
+        `).join('')}</div>`;
+      }
+
+      if (id === 'queue') {
+        const jobs = [
+          { title: 'Blade.Runner.2049.2017.2160p.UHD.Remux', client: 'qBittorrent', pct: 68, speed: '34.1 MB/s', rem: '22.4 GB left', color: 'var(--status-dl)' },
+          { title: 'Severance.S02E08.2160p.ATVP.WEB-DL', client: 'SABnzbd', pct: 94, speed: 'Unpacking', rem: '410 MB left', color: 'var(--status-avail)' },
+        ];
+        return `<div class="divide-y hairline text-xs">${jobs.map(j => `
+          <div class="px-4 py-3 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono-num text-[11px] truncate">${j.title}</span>
+              <span class="font-mono-num text-[11px] font-semibold shrink-0" style="color: ${j.color}">${j.pct}%</span>
+            </div>
+            <div class="h-1.5 w-full surface-obi overflow-hidden"><div class="h-full" style="width: ${j.pct}%; background: ${j.color}"></div></div>
+            <div class="flex justify-between font-mono-num text-[10px]" style="color: var(--ink-subtle)">
+              <span>${j.client} · ${j.speed}</span>
+              <span>${j.rem}</span>
+            </div>
+          </div>
+        `).join('')}</div>`;
+      }
+
+      if (id === 'services') {
+        return `
+          <div class="grid grid-cols-3 divide-x hairline border-b hairline text-center py-3">
+            <div><div class="micro-label">CLIENTS</div><div class="font-mono-num text-sm font-semibold mt-1" style="color: var(--status-avail)">2 / 2 OK</div></div>
+            <div><div class="micro-label">INDEXERS</div><div class="font-mono-num text-sm font-semibold mt-1" style="color: var(--status-mon)">4 · 1 BACKOFF</div></div>
+            <div><div class="micro-label">MEDIA SERVERS</div><div class="font-mono-num text-sm font-semibold mt-1" style="color: var(--status-avail)">1 / 1 OK</div></div>
+          </div>
+          <div class="divide-y hairline text-xs">
+            <div class="px-4 py-2.5 flex items-center justify-between gap-2">
+              <span class="truncate"><span class="font-mono-num font-semibold mr-1.5" style="color: var(--status-miss)">ERR</span>Backup disk path approaching 90% capacity</span>
+              <span class="font-mono-num text-[10px] underline shrink-0" style="color: var(--ink-muted)">System →</span>
+            </div>
+            <div class="px-4 py-2.5 flex items-center justify-between gap-2">
+              <span class="truncate"><span class="font-mono-num font-semibold mr-1.5" style="color: var(--status-mon)">WARN</span>Indexer "Nyaa" in temporary backoff (12m)</span>
+              <span class="font-mono-num text-[10px] underline shrink-0" style="color: var(--ink-muted)">Indexers →</span>
+            </div>
+          </div>
+        `;
+      }
+
+      if (id === 'activity') {
+        const tasks = [
+          { name: 'RSS Sync', interval: '15m', last: '6m ago', ok: true },
+          { name: 'Library Health Check', interval: '6h', last: '2h ago', ok: true },
+          { name: 'TRaSH Custom Format Sync', interval: '24h', last: '11h ago', ok: true },
+        ];
+        return `<div class="divide-y hairline text-xs">${tasks.map(t => `
+          <div class="px-4 py-2.5 flex items-center justify-between gap-2">
+            <div>
+              <div class="font-medium">${t.name}</div>
+              <div class="font-mono-num text-[10px]" style="color: var(--ink-subtle)">Every ${t.interval} · Last run ${t.last}</div>
+            </div>
+            <button class="px-2 py-1 font-mono-num text-[10px] border hairline surface-obi hover:hairline-strong cursor-pointer" style="border-radius: var(--radius);">▶ Run</button>
+          </div>
+        `).join('')}</div>`;
+      }
+      return '';
+    }
+
+    function renderDashboard() {
+      // Highlight preset buttons
+      ['balanced', 'focused', 'discover', 'complete'].forEach(p => {
+        const el = document.getElementById('preset-' + p);
+        const on = p === activePreset;
+        el.style.background = on ? 'var(--accent)' : 'transparent';
+        el.style.borderColor = on ? 'var(--accent)' : '#404040';
+        el.style.color = on ? 'var(--accent-ink)' : '#d4d4d4';
+      });
+
+      // Checklist banner
+      document.getElementById('checklist-banner').classList.toggle('hidden', !document.getElementById('toggle-checklist').checked);
+
+      // Hidden widgets tray in Customize Mode
+      const hidden = layout.filter(w => !w.enabled);
+      document.getElementById('hidden-widgets-tray').innerHTML = hidden.length
+        ? `<span class="micro-label mr-1">HIDDEN WIDGETS:</span>` + hidden.map(w =>
+            `<button onclick="toggleWidget('${w.id}')" class="px-2 py-1 text-[11px] font-mono-num border hairline surface-canvas hover:surface-obi cursor-pointer" style="border-radius: var(--radius);">+ ${WIDGET_META[w.id].title}</button>`
+          ).join('')
+        : `<span class="micro-label" style="color: var(--status-avail)">ALL 10 WIDGETS ENABLED</span>`;
+
+      // Render enabled widgets
+      const grid = document.getElementById('widget-grid');
+      grid.innerHTML = layout.filter(w => w.enabled).map(w => {
+        let rightHtml = '';
+        if (w.id === 'recent') {
+          rightHtml = ['all', 'movies', 'tv'].map(k =>
+            `<button onclick="recentTab='${k}'; renderDashboard()" class="mini-tab ${recentTab===k?'active':''}">${k.toUpperCase()}</button>`
+          ).join('');
+        } else if (w.id === 'discover') {
+          rightHtml = [['foryou','FOR YOU'],['digital','DIGITAL'],['theaters','THEATERS'],['physical','4K DISC'],['tv','NEW TV']].map(([k,l]) =>
+            `<button onclick="discoverTab='${k}'; renderDashboard()" class="mini-tab ${discoverTab===k?'active':''}">${l}</button>`
+          ).join('');
+        } else if (w.id === 'triage') {
+          rightHtml = [['missing','MISSING 14'],['upgrades','UPGRADES 9'],['unmatched','UNMATCHED 7']].map(([k,l]) =>
+            `<button onclick="triageTab='${k}'; renderDashboard()" class="mini-tab ${triageTab===k?'active':''}">${l}</button>`
+          ).join('');
+        } else if (w.id === 'queue') {
+          rightHtml = `<span class="font-mono-num text-[10px] underline cursor-pointer" style="color: var(--ink-muted)">Full Queue →</span>`;
+        } else if (w.id === 'upcoming') {
+          rightHtml = `<span class="font-mono-num text-[10px] underline cursor-pointer" style="color: var(--ink-muted)">Calendar →</span>`;
+        }
+
+        return `
+          <section class="widget-card ${customizing ? 'customizing' : ''} ${w.width === 'full' ? 'lg:col-span-2' : 'lg:col-span-1'}">
+            ${widgetHeader(w, rightHtml)}
+            ${renderWidgetBody(w.id)}
+          </section>
+        `;
+      }).join('');
+    }
+
+    renderDashboard();
+  </script>
+</body>
+</html>

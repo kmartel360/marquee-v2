@@ -16,6 +16,7 @@ import {
 } from 'lucide-vue-next';
 import { RouterLink } from 'vue-router';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import { getGeneralSettings, putGeneralSettings } from '@/api/settings';
 import {
@@ -352,6 +353,8 @@ onMounted(() => void loadTab());
         <span>Jobs Running: <strong class="text-fg">{{ diagnostics.jobs_running }}</strong></span>
         <span>Outbox Pending: <strong class="text-fg">{{ diagnostics.outbox_pending }}</strong></span>
       </div>
+
+      <DataAttributionsCard show-license />
     </section>
 
     <!-- Tab 2: Scheduled Tasks -->

@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en" data-preset="indigo" data-mode="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Marquee v2 — Queue, Wanted &amp; Unmatched Mockup</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --font-sans: 'Geist', ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, monospace;
+      --radius: 2px;
+      --status-avail: #34d399;
+      --status-dl: #38bdf8;
+      --status-mon: #fbbf24;
+      --status-miss: #fb7185;
+    }
+
+    [data-preset="indigo"][data-mode="dark"] {
+      --canvas: #0f1117; --rail: #141824; --surface: #171b26; --obi: #1c2233;
+      --border: #252c3f; --border-strong: #36415c;
+      --ink: #eef1f7; --ink-muted: #9aa3b8; --ink-subtle: #646e85;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="indigo"][data-mode="light"] {
+      --canvas: #f8f8fa; --rail: #f0f1f6; --surface: #ffffff; --obi: #eef0f6;
+      --border: #dfe2ec; --border-strong: #c5cadb;
+      --ink: #12151f; --ink-muted: #525b70; --ink-subtle: #7f889e;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="cobalt"][data-mode="dark"] {
+      --canvas: #0d1016; --rail: #111622; --surface: #151b29; --obi: #1a2234;
+      --border: #232d42; --border-strong: #344363;
+      --ink: #edf2f8; --ink-muted: #93a1ba; --ink-subtle: #62708a;
+      --accent: #3b82f6; --accent-soft: rgba(59, 130, 246, 0.15); --accent-ink: #ffffff;
+    }
+    [data-preset="cobalt"][data-mode="light"] {
+      --canvas: #f7f9fc; --rail: #edf1f7; --surface: #ffffff; --obi: #eaf0f8;
+      --border: #dce3ee; --border-strong: #becae0;
+      --ink: #101622; --ink-muted: #4e5d78; --ink-subtle: #7989a6;
+      --accent: #2563eb; --accent-soft: rgba(37, 99, 235, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="dark"] {
+      --canvas: #121212; --rail: #181818; --surface: #1c1c1c; --obi: #232323;
+      --border: #2c2c2c; --border-strong: #404040;
+      --ink: #f3f3f1; --ink-muted: #a1a19e; --ink-subtle: #6e6e6b;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="light"] {
+      --canvas: #faf9f6; --rail: #f2f0eb; --surface: #ffffff; --obi: #efede8;
+      --border: #e2dfd7; --border-strong: #c9c4b8;
+      --ink: #181715; --ink-muted: #5c5850; --ink-subtle: #8c877c;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: #090b0f;
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .micro {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink-subtle);
+    }
+    .surface-canvas { background: var(--canvas); color: var(--ink); }
+    .surface-rail { background: var(--rail); color: var(--ink); }
+    .surface-card { background: var(--surface); color: var(--ink); }
+    .surface-obi { background: var(--obi); color: var(--ink); }
+    .hairline { border-color: var(--border); }
+    .hairline-strong { border-color: var(--border-strong); }
+
+    .tab-btn {
+      position: relative;
+      padding: 10px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      border-bottom: 2px solid transparent;
+    }
+    .tab-btn:hover { color: var(--ink); }
+    .tab-btn.active {
+      color: var(--ink);
+      font-weight: 600;
+      border-bottom-color: var(--accent);
+    }
+
+    .action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      border-radius: var(--radius);
+      cursor: pointer;
+    }
+    .action-btn:hover { background: var(--obi); border-color: var(--border-strong); }
+    .action-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+
+    .spec-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      background: var(--obi);
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+      border-radius: var(--radius);
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- TOP SHOWCASE BAR -->
+  <div class="sticky top-0 z-50 border-b border-neutral-800 bg-[#0c0e13]/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-300">
+    <div class="flex items-center gap-3">
+      <span class="font-mono text-[11px] font-semibold tracking-widest uppercase text-neutral-400">MARQUEE V2</span>
+      <span class="text-neutral-600">/</span>
+      <span class="font-medium text-white">Operations · Queue, Wanted &amp; Unmatched (Geist + Geist Mono)</span>
+    </div>
+
+    <!-- View Switcher -->
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button onclick="setView('queue')" id="view-queue" class="view-btn px-3 py-1 border text-[11px] font-medium cursor-pointer">Queue (`/queue`)</button>
+      <button onclick="setView('wanted')" id="view-wanted" class="view-btn px-3 py-1 border text-[11px] font-medium cursor-pointer">Wanted (`/wanted`)</button>
+      <button onclick="setView('unmatched')" id="view-unmatched" class="view-btn px-3 py-1 border text-[11px] font-medium cursor-pointer">Unmatched (`/unmatched`)</button>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <select onchange="document.documentElement.setAttribute('data-preset', this.value)"
+        class="bg-[#151822] border border-neutral-700 text-neutral-200 px-2 py-1 text-[11px] cursor-pointer focus:outline-none">
+        <option value="indigo">Indigo + Vermilion</option>
+        <option value="cobalt">Midnight Cobalt</option>
+        <option value="gallery">Gallery Vermilion</option>
+      </select>
+      <button onclick="toggleMode()" id="btn-mode"
+        class="px-2.5 py-1 border border-neutral-700 hover:border-neutral-500 text-[11px] font-mono cursor-pointer">DARK</button>
+    </div>
+  </div>
+
+  <!-- APP FRAME -->
+  <div class="flex-1 p-4 md:p-6 flex justify-center">
+    <div class="w-full max-w-[1280px] border hairline surface-canvas overflow-hidden flex flex-col" style="border-radius: var(--radius);">
+
+      <!-- SINGLE-SOURCE TOPBAR -->
+      <header class="h-[52px] border-b hairline surface-canvas px-4 flex items-center justify-between gap-4 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="micro">ACTIVITY</span>
+          <span class="text-xs" style="color: var(--ink-subtle)">/</span>
+          <span id="topbar-title" class="text-sm font-semibold" style="color: var(--ink)">Queue</span>
+        </div>
+        <div id="topbar-right" class="flex items-center gap-2">
+          <!-- Populated per view -->
+        </div>
+      </header>
+
+      <!-- VIEW CANVAS -->
+      <div id="view-canvas" class="flex-1">
+        <!-- Populated by JS -->
+      </div>
+    </div>
+  </div>
+
+  <!-- MANUAL IMPORT MODAL (for Queue) -->
+  <div id="manual-modal" class="hidden fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+    <div class="w-full max-w-lg border hairline-strong surface-canvas overflow-hidden" style="border-radius: var(--radius);">
+      <div class="px-4 py-3 border-b hairline surface-rail flex items-center justify-between">
+        <div>
+          <div class="micro">MANUAL IMPORT</div>
+          <div class="text-sm font-semibold mt-0.5">The.Zone.of.Interest.2023.2160p.UHD.BluRay</div>
+        </div>
+        <button onclick="closeManualModal()" class="w-8 h-8 flex items-center justify-center border hairline hover:surface-obi cursor-pointer" style="border-radius: var(--radius); color: var(--ink-muted)">✕</button>
+      </div>
+      <div class="p-4 space-y-3.5 text-xs">
+        <div>
+          <label class="micro block mb-1">SOURCE FILE CANDIDATE</label>
+          <select class="w-full h-9 px-2.5 surface-card border hairline mono text-xs" style="border-radius: var(--radius); color: var(--ink);">
+            <option>/downloads/complete/The.Zone.of.Interest.2023.2160p.mkv (41.8 GB)</option>
+          </select>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="micro block mb-1">VERSION TARGET</label>
+            <select class="w-full h-9 px-2.5 surface-card border hairline text-xs" style="border-radius: var(--radius); color: var(--ink);">
+              <option>4K Remux (Movies)</option>
+              <option>1080p Stream (Movies)</option>
+            </select>
+          </div>
+          <div>
+            <label class="micro block mb-1">TRANSFER MODE</label>
+            <select class="w-full h-9 px-2.5 surface-card border hairline text-xs" style="border-radius: var(--radius); color: var(--ink);">
+              <option>Hardlink (or Copy)</option>
+              <option>Move</option>
+              <option>Copy</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="px-4 py-3 border-t hairline surface-rail flex justify-end gap-2">
+        <button onclick="closeManualModal()" class="action-btn">Cancel</button>
+        <button onclick="closeManualModal()" class="action-btn primary">Import File</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentView = 'queue';
+    let queueTab = 'active';
+    let wantedTab = 'missing';
+    let unmatchedTab = 'titles';
+    let wantedSelected = new Set(['m1', 'm2']);
+    let expandedUnmatched = 'u1';
+
+    function toggleMode() {
+      const cur = document.documentElement.getAttribute('data-mode');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-mode', next);
+      document.getElementById('btn-mode').textContent = next.toUpperCase();
+    }
+
+    function openManualModal() { document.getElementById('manual-modal').classList.remove('hidden'); }
+    function closeManualModal() { document.getElementById('manual-modal').classList.add('hidden'); }
+
+    function setView(v) {
+      currentView = v;
+      ['queue', 'wanted', 'unmatched'].forEach(k => {
+        const b = document.getElementById('view-' + k);
+        const on = k === v;
+        b.style.background = on ? 'var(--accent)' : 'transparent';
+        b.style.borderColor = on ? 'var(--accent)' : '#404040';
+        b.style.color = on ? 'var(--accent-ink)' : '#d4d4d4';
+      });
+      render();
+    }
+
+    function render() {
+      const titleEl = document.getElementById('topbar-title');
+      const rightEl = document.getElementById('topbar-right');
+      const canvas = document.getElementById('view-canvas');
+
+      if (currentView === 'queue') {
+        titleEl.textContent = 'Queue';
+        rightEl.innerHTML = `
+          <span class="mono text-[11px] px-2 py-1 border hairline surface-obi flex items-center gap-1.5" style="border-radius: var(--radius); color: var(--status-avail)">
+            <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-avail)"></span> AUTO-REFRESH 5S
+          </span>
+          <button class="action-btn">Refresh</button>
+        `;
+        renderQueue(canvas);
+      } else if (currentView === 'wanted') {
+        titleEl.textContent = 'Wanted';
+        rightEl.innerHTML = `
+          <button class="action-btn primary">Search Selected (${wantedSelected.size})</button>
+          <button class="action-btn">Refresh</button>
+        `;
+        renderWanted(canvas);
+      } else {
+        titleEl.textContent = 'Unmatched';
+        rightEl.innerHTML = `
+          <select class="h-[30px] px-2.5 text-xs surface-card border hairline" style="border-radius: var(--radius); color: var(--ink);">
+            <option>All Libraries</option>
+            <option>Movies</option>
+            <option>Anime</option>
+          </select>
+          <button class="action-btn">Refresh</button>
+        `;
+        renderUnmatched(canvas);
+      }
+    }
+
+    function renderQueue(el) {
+      const tabs = [
+        ['active', 'Active', '3'],
+        ['completed', 'Completed', '12'],
+        ['history', 'History', '48'],
+        ['blocklist', 'Blocklist', '4']
+      ];
+
+      let body = '';
+      if (queueTab === 'active') {
+        body = `
+          <!-- Client Status Telemetry Bar -->
+          <div class="px-5 py-2.5 border-b hairline surface-rail flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div class="flex flex-wrap items-center gap-2 mono text-[11px]">
+              <span class="micro mr-1">CLIENTS</span>
+              <span class="px-2 py-0.5 border hairline surface-canvas flex items-center gap-1.5" style="border-radius: 2px;">
+                <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-avail)"></span> qBittorrent · 2 active · 34.1 MB/s
+              </span>
+              <span class="px-2 py-0.5 border hairline surface-canvas flex items-center gap-1.5" style="border-radius: 2px;">
+                <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-avail)"></span> SABnzbd · 1 unpacking
+              </span>
+            </div>
+            <input type="text" placeholder="Filter queue..." class="h-8 px-2.5 text-xs surface-canvas border hairline w-52" style="border-radius: 2px; color: var(--ink);" />
+          </div>
+
+          <div class="p-5 space-y-5">
+            <!-- Active Downloads Ledger -->
+            <div class="border hairline surface-card" style="border-radius: 2px;">
+              <div class="px-4 py-2 border-b hairline surface-obi micro">LIVE DOWNLOADS (3)</div>
+              <div class="divide-y hairline text-xs">
+                <div class="p-4 space-y-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <span class="mono text-[10px] font-semibold px-1.5 py-0.5" style="background: rgba(56,189,248,0.14); color: var(--status-dl); border-radius: 2px;">DOWNLOADING</span>
+                        <span class="font-semibold truncate">Blade Runner 2049 (2017)</span>
+                        <span class="spec-chip">4K Remux</span>
+                      </div>
+                      <div class="mono text-[11px] truncate mt-1" style="color: var(--ink-muted)">Blade.Runner.2049.2017.2160p.UHD.BluRay.Remux.DV.TrueHD.Atmos-FraMeSToR</div>
+                    </div>
+                    <div class="flex items-center gap-3 shrink-0 mono text-[11px]">
+                      <span style="color: var(--status-dl)" class="font-semibold">68.4% · 34.1 MB/s · ETA 11m</span>
+                      <button class="px-2 py-1 border hairline hover:surface-obi cursor-pointer" style="color: var(--status-miss); border-radius: 2px;">Remove</button>
+                    </div>
+                  </div>
+                  <div class="h-1.5 w-full surface-obi overflow-hidden"><div class="h-full" style="width: 68.4%; background: var(--status-dl)"></div></div>
+                  <div class="flex justify-between mono text-[10px]" style="color: var(--ink-subtle)">
+                    <span>qBittorrent (Torrent) · 51.4 GB / 75.2 GB</span>
+                    <span>/downloads/complete/movies-4k</span>
+                  </div>
+                </div>
+
+                <!-- Needs Manual Import Row -->
+                <div class="p-4 space-y-2 relative">
+                  <span class="absolute left-0 top-0 bottom-0 w-[3px]" style="background: var(--status-mon)"></span>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <span class="mono text-[10px] font-semibold px-1.5 py-0.5" style="background: rgba(251,191,36,0.16); color: var(--status-mon); border-radius: 2px;">IMPORT BLOCKED</span>
+                        <span class="font-semibold truncate">The Zone of Interest (2023)</span>
+                      </div>
+                      <div class="mono text-[11px] mt-1" style="color: var(--status-mon)">Multiple video files found in output folder — manual selection required</div>
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <button onclick="openManualModal()" class="action-btn primary text-[11px]">Manual Import</button>
+                      <button class="action-btn text-[11px]">Remove</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Pending Delayed Grabs -->
+            <div class="border hairline surface-card" style="border-radius: 2px;">
+              <div class="px-4 py-2 border-b hairline surface-obi flex items-center justify-between">
+                <span class="micro">PENDING DELAYED GRABS (1)</span>
+                <span class="mono text-[10px]" style="color: var(--ink-subtle)">Waiting for Delay Profile window</span>
+              </div>
+              <div class="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div class="min-w-0 flex-1">
+                  <div class="font-semibold">Severance — S02E09 <span class="spec-chip ml-1.5">WEBDL-2160p</span> <span class="spec-chip ml-1">CF +1,120</span></div>
+                  <div class="mono text-[11px] truncate mt-1" style="color: var(--ink-muted)">Severance.S02E09.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV-FLUX · NZBgeek</div>
+                  <div class="mono text-[10px] mt-1" style="color: var(--status-mon)">Scheduled grab in 42m (Delay Profile: Prefer Usenet / 60m wait)</div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button class="action-btn text-[11px]">Grab Now</button>
+                  <button class="action-btn text-[11px]" style="color: var(--status-miss)">Cancel</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (queueTab === 'history') {
+        body = `
+          <div class="p-5">
+            <div class="border hairline surface-card overflow-x-auto" style="border-radius: 2px;">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead class="surface-obi border-b hairline micro">
+                  <tr>
+                    <th class="py-2.5 px-4">Event</th>
+                    <th class="py-2.5 px-3">Title &amp; Release</th>
+                    <th class="py-2.5 px-3">Quality / CF</th>
+                    <th class="py-2.5 px-3">Source</th>
+                    <th class="py-2.5 px-4 text-right">When</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y hairline">
+                  <tr>
+                    <td class="py-3 px-4 mono text-[10px] font-semibold" style="color: var(--status-avail)">IMPORTED</td>
+                    <td class="py-3 px-3"><div class="font-medium">Dune: Part Two</div><div class="mono text-[11px]" style="color: var(--ink-muted)">Dune.Part.Two.2024.2160p.Remux-FraMeSToR</div></td>
+                    <td class="py-3 px-3"><span class="spec-chip">Remux-2160p</span> <span class="spec-chip">+1,850</span></td>
+                    <td class="py-3 px-3 mono text-[11px]" style="color: var(--ink-muted)">PTP · Hardlink</td>
+                    <td class="py-3 px-4 text-right mono text-[11px]" style="color: var(--ink-subtle)">22m ago</td>
+                  </tr>
+                  <tr>
+                    <td class="py-3 px-4 mono text-[10px] font-semibold" style="color: var(--status-miss)">FAILED</td>
+                    <td class="py-3 px-3"><div class="font-medium">The Zone of Interest</div><div class="mono text-[11px]" style="color: var(--ink-muted)">The.Zone.of.Interest.2023.2160p-BADGRP</div></td>
+                    <td class="py-3 px-3"><span class="spec-chip">Bluray-2160p</span></td>
+                    <td class="py-3 px-3 mono text-[11px]" style="color: var(--ink-muted)">SABnzbd · CRC error</td>
+                    <td class="py-3 px-4 text-right mono text-[11px]" style="color: var(--ink-subtle)">5h ago</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      } else if (queueTab === 'blocklist') {
+        body = `
+          <div class="p-5">
+            <div class="border hairline surface-card divide-y hairline text-xs" style="border-radius: 2px;">
+              <div class="px-4 py-2 surface-obi micro">BLOCKLISTED RELEASES (4)</div>
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="min-w-0">
+                  <div class="mono text-[11px] break-all">The.Zone.of.Interest.2023.2160p.UHD.BluRay-BADGRP</div>
+                  <div class="mono text-[10px] mt-1" style="color: var(--ink-muted)">Usenet · Reason: Failed unpack (CRC error) · Added 5h ago</div>
+                </div>
+                <button class="action-btn text-[11px]" style="color: var(--status-miss)">Remove</button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else {
+        body = `
+          <div class="p-5">
+            <div class="border hairline surface-card p-6 text-center text-xs" style="color: var(--ink-muted); border-radius: 2px;">
+              12 recently completed &amp; imported downloads from the past 24 hours.
+            </div>
+          </div>
+        `;
+      }
+
+      el.innerHTML = `
+        <div class="border-b hairline surface-canvas px-4 flex items-center gap-1 overflow-x-auto">
+          ${tabs.map(([id, label, count]) => `
+            <button onclick="queueTab='${id}'; render()" class="tab-btn ${queueTab===id?'active':''}">
+              <span>${label}</span>
+              <span class="mono text-[10px] px-1.5 py-0.5 surface-obi border hairline" style="border-radius: 2px;">${count}</span>
+            </button>
+          `).join('')}
+        </div>
+        ${body}
+      `;
+    }
+
+    function renderWanted(el) {
+      const items = wantedTab === 'missing'
+        ? [
+            { k: 'm1', title: 'The Zone of Interest', meta: '2023 · Movie', sub: '4K Remux · Released 2024-02-20', air: '2024-02-20' },
+            { k: 'm2', title: 'Frieren: Beyond Journey\'s End', meta: 'S01E28 · Anime', sub: 'It Would Be Embarrassing When We Met Again', air: '2024-03-22' },
+            { k: 'm3', title: 'Civil War', meta: '2024 · Movie', sub: '1080p Stream · Released 2024-05-24', air: '2024-05-24' },
+          ]
+        : [
+            { k: 'c1', title: 'Past Lives', meta: '2023 · Movie', sub: 'Current: 1080p WEB-DL → Profile: UHD Bluray + Remux', air: '1 file' },
+            { k: 'c2', title: 'Blade Runner 2049', meta: '2017 · Movie', sub: 'Current: 1080p Bluray → Profile: UHD Bluray + Remux', air: '2 files' },
+          ];
+
+      el.innerHTML = `
+        <div class="border-b hairline surface-canvas px-4 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1">
+            <button onclick="wantedTab='missing'; render()" class="tab-btn ${wantedTab==='missing'?'active':''}">
+              Missing <span class="mono text-[10px] px-1.5 py-0.5 surface-obi border hairline" style="border-radius: 2px;">14</span>
+            </button>
+            <button onclick="wantedTab='cutoff'; render()" class="tab-btn ${wantedTab==='cutoff'?'active':''}">
+              Cutoff Unmet <span class="mono text-[10px] px-1.5 py-0.5 surface-obi border hairline" style="border-radius: 2px;">9</span>
+            </button>
+          </div>
+          <div class="flex items-center gap-2 py-2 text-xs">
+            <select class="h-8 px-2 surface-card border hairline text-xs" style="border-radius: 2px; color: var(--ink);">
+              <option>All Types</option><option>Movies</option><option>TV</option><option>Anime</option>
+            </select>
+            <select class="h-8 px-2 surface-card border hairline text-xs" style="border-radius: 2px; color: var(--ink);">
+              <option>All Libraries</option><option>Movies</option><option>Anime</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="p-5">
+          <div class="border hairline surface-card overflow-hidden" style="border-radius: 2px;">
+            <div class="px-4 py-2.5 border-b hairline surface-obi flex items-center justify-between text-xs">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" ${wantedSelected.size > 0 ? 'checked' : ''} onchange="toggleAllWanted(this.checked)" />
+                <span class="micro">SELECT ALL ON PAGE (${items.length})</span>
+              </label>
+              <span class="mono text-[10px]" style="color: var(--ink-subtle)">Page 1 of 1</span>
+            </div>
+            <div class="divide-y hairline text-xs">
+              ${items.map(it => `
+                <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:surface-obi/40">
+                  <div class="flex items-center gap-3 min-w-0 flex-1">
+                    <input type="checkbox" ${wantedSelected.has(it.k) ? 'checked' : ''} onchange="toggleWantedKey('${it.k}')" />
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2">
+                        <span class="font-semibold hover:underline cursor-pointer">${it.title}</span>
+                        <span class="spec-chip">${it.meta}</span>
+                      </div>
+                      <div class="mono text-[11px] mt-0.5 truncate" style="color: var(--ink-muted)">${it.sub}</div>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-3 shrink-0">
+                    <span class="mono text-[11px]" style="color: var(--ink-subtle)">${it.air}</span>
+                    <button class="action-btn text-[11px]">Auto Search</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function toggleWantedKey(k) {
+      if (wantedSelected.has(k)) wantedSelected.delete(k);
+      else wantedSelected.add(k);
+      render();
+    }
+    function toggleAllWanted(checked) {
+      wantedSelected = checked ? new Set(['m1', 'm2', 'm3']) : new Set();
+      render();
+    }
+
+    function renderUnmatched(el) {
+      el.innerHTML = `
+        <div class="border-b hairline surface-canvas px-4 flex items-center gap-1">
+          <button onclick="unmatchedTab='titles'; render()" class="tab-btn ${unmatchedTab==='titles'?'active':''}">
+            Unmatched Titles <span class="mono text-[10px] px-1.5 py-0.5 surface-obi border hairline" style="border-radius: 2px; color: var(--status-mon);">2</span>
+          </button>
+          <button onclick="unmatchedTab='files'; render()" class="tab-btn ${unmatchedTab==='files'?'active':''}">
+            Unmatched Episode Files <span class="mono text-[10px] px-1.5 py-0.5 surface-obi border hairline" style="border-radius: 2px; color: var(--status-mon);">5</span>
+          </button>
+        </div>
+
+        <div class="p-5 space-y-4">
+          ${unmatchedTab === 'titles' ? `
+            <div class="border hairline surface-card overflow-hidden" style="border-radius: 2px;">
+              <div class="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold text-sm">Akira (1988) Remastered</span>
+                    <span class="spec-chip">Anime</span>
+                    <span class="mono text-[11px]" style="color: var(--ink-muted)">1 file · 38.4 GB</span>
+                  </div>
+                  <code class="mono text-[11px] block truncate mt-1" style="color: var(--ink-subtle)">/data/media/anime/Akira (1988) Remastered/Akira.1988.2160p.UHD.Remux.mkv</code>
+                </div>
+                <button onclick="expandedUnmatched = expandedUnmatched === 'u1' ? null : 'u1'; render()" class="action-btn primary text-[11px]">
+                  ${expandedUnmatched === 'u1' ? 'Close Matcher' : 'Match on TMDB'}
+                </button>
+              </div>
+
+              ${expandedUnmatched === 'u1' ? `
+                <div class="border-t hairline surface-rail p-4 space-y-3">
+                  <div class="flex gap-2">
+                    <input type="text" value="Akira" class="flex-1 h-9 px-3 text-xs surface-canvas border hairline" style="border-radius: 2px; color: var(--ink);" />
+                    <button class="action-btn">Search TMDB</button>
+                  </div>
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                    <div class="p-3 border hairline surface-card flex items-center justify-between gap-3" style="border-radius: 2px;">
+                      <div class="min-w-0">
+                        <div class="font-semibold">Akira <span class="mono text-[11px] font-normal" style="color: var(--ink-muted)">1988 · TMDB 149</span></div>
+                        <div class="text-[11px] truncate mt-0.5" style="color: var(--ink-muted)">A secret military project endangers Neo-Tokyo when it turns a biker gang member into a rampaging psychic.</div>
+                      </div>
+                      <button class="action-btn primary text-[11px] shrink-0">Match</button>
+                    </div>
+                    <div class="p-3 border hairline surface-card flex items-center justify-between gap-3" style="border-radius: 2px;">
+                      <div class="min-w-0">
+                        <div class="font-semibold">Akira <span class="mono text-[11px] font-normal" style="color: var(--ink-muted)">2016 · TMDB 403594</span></div>
+                        <div class="text-[11px] truncate mt-0.5" style="color: var(--ink-muted)">A college student finds herself framed for a crime she did not commit.</div>
+                      </div>
+                      <button class="action-btn text-[11px] shrink-0">Match</button>
+                    </div>
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          ` : `
+            <div class="border hairline surface-card divide-y hairline text-xs" style="border-radius: 2px;">
+              <div class="px-4 py-2 surface-obi micro">UNASSIGNED EPISODE FILES (5)</div>
+              <div class="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold">Frieren: Beyond Journey's End</span>
+                    <span class="spec-chip">1080p Dual-Audio</span>
+                    <span class="mono text-[11px]" style="color: var(--ink-muted)">1.72 GB · 1080p HEVC FLAC</span>
+                  </div>
+                  <code class="mono text-[11px] block break-all mt-1" style="color: var(--ink-subtle)">Season 01/Frieren - Special OVA 01 [1080p].mkv</code>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                  <select class="h-9 px-2.5 surface-canvas border hairline text-xs" style="border-radius: 2px; color: var(--ink);">
+                    <option>Select episode...</option>
+                    <option>S00E01 — Mini Anime Special</option>
+                    <option>S01E28 — It Would Be Embarrassing...</option>
+                  </select>
+                  <button class="action-btn primary text-[11px]">Assign</button>
+                  <button class="action-btn text-[11px]" style="color: var(--status-miss)">Delete</button>
+                </div>
+              </div>
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    setView('queue');
+  </script>
+</body>
+</html>

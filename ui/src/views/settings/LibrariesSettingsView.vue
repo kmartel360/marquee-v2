@@ -3,8 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   ExternalLink,
-  FolderPlus,
-  FolderSearch,
+  Folder,
   Pencil,
   Plus,
   Power,
@@ -13,18 +12,15 @@ import {
   Trash2,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
-import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import LibraryFormModal from '@/components/settings/LibraryFormModal.vue';
 import {
-  addRootFolder,
   createVirtualLibrary,
   deleteLibrary,
   deleteVirtualLibrary,
   listLibraries,
   listVirtualLibraries,
-  removeRootFolder,
   scanLibrary,
   updateVirtualLibrary,
   type LibraryResponse,
@@ -53,8 +49,6 @@ const genres = ref<GenreResponse[]>([]);
 // Shared Library modal
 const libModalOpen = ref(false);
 const libEditing = ref<LibraryResponse | null>(null);
-const rootInputs = reactive<Record<string, string>>({});
-const browsingRootLibId = ref<string | null>(null);
 
 // Virtual library modal
 const RESOLUTION_CHIPS = ['2160p', '1080p', '720p', '480p'] as const;
@@ -91,7 +85,7 @@ const newTagName = ref('');
 const savingTag = ref(false);
 
 // Delete confirmation
-const deleteTarget = ref<{ kind: 'library' | 'vlib' | 'root' | 'tag'; id: string; label: string } | null>(null);
+const deleteTarget = ref<{ kind: 'library' | 'vlib' | 'tag'; id: string; label: string } | null>(null);
 const deleting = ref(false);
 
 const tabs = computed(() => [
@@ -135,20 +129,23 @@ function openEditLibrary(lib: LibraryResponse): void {
 
 async function onLibrarySaved(): Promise<void> {
   await Promise.all([loadAll(), shell.refreshLibraries()]);
+  if (libEditing.value) {
+    const refreshed = libraries.value.find((l) => String(l.id) === String(libEditing.value?.id));
+    if (refreshed) libEditing.value = refreshed;
+  }
 }
 
-async function handleAddRoot(libraryId: string, pathOverride?: string): Promise<void> {
-  const path = (pathOverride ?? rootInputs[libraryId] ?? '').trim();
-  if (!path) return;
-  error.value = '';
-  try {
-    await addRootFolder(libraryId, { path });
-    rootInputs[libraryId] = '';
-    browsingRootLibId.value = null;
-    await Promise.all([loadAll(), shell.refreshLibraries()]);
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to add root folder.';
+function profileName(profileId: number | string | null | undefined): string {
+  if (profileId == null) return 'None';
+  return profiles.value.find((p) => String(p.id) === String(profileId))?.name ?? `Profile #${profileId}`;
+}
+
+function scanProfileLabel(lib: LibraryResponse): string {
+  if (lib.scan_quality_profile_mode === 'none') return 'Scan: Keep Existing';
+  if (lib.scan_quality_profile_mode === 'explicit' && lib.scan_quality_profile_id != null) {
+    return `Scan: ${profileName(lib.scan_quality_profile_id)}`;
   }
+  return 'Scan: Library Default';
 }
 
 async function handleScan(lib: LibraryResponse): Promise<void> {
@@ -357,7 +354,6 @@ async function confirmDelete(): Promise<void> {
     const { kind, id } = deleteTarget.value;
     if (kind === 'library') await deleteLibrary(id);
     else if (kind === 'vlib') await deleteVirtualLibrary(id);
-    else if (kind === 'root') await removeRootFolder(id);
     else if (kind === 'tag') await deleteTag(id);
     deleteTarget.value = null;
     await Promise.all([loadAll(), shell.refreshLibraries()]);
@@ -436,52 +432,50 @@ onMounted(() => void loadAll());
           </header>
 
           <div class="p-4 space-y-3">
-            <div class="micro-label">ROOT FOLDERS ({{ lib.root_folders.length }})</div>
-            <ul v-if="lib.root_folders.length" class="divide-y divide-border border border-border rounded-ui bg-bg">
-              <li
-                v-for="rf in lib.root_folders"
-                :key="String(rf.id)"
-                class="px-3 py-2 flex items-center justify-between gap-2 text-xs font-mono min-w-0"
-              >
-                <span class="text-fg break-all">{{ rf.path }}</span>
-                <button
-                  type="button"
-                  class="text-muted hover:text-err shrink-0 cursor-pointer"
-                  aria-label="Remove root folder"
-                  @click="deleteTarget = { kind: 'root', id: String(rf.id), label: rf.path }"
+            <!-- Read-only library summary details -->
+            <div class="flex flex-wrap gap-1.5 text-[11px] font-mono">
+              <span class="px-2 py-0.5 border border-border bg-bg text-fg rounded-chip">
+                Profile: {{ profileName(lib.default_quality_profile_id) }}
+              </span>
+              <span class="px-2 py-0.5 border border-border bg-bg text-muted rounded-chip">
+                {{ scanProfileLabel(lib) }}
+              </span>
+              <span class="px-2 py-0.5 border border-border bg-bg text-muted rounded-chip">
+                {{ lib.monitor_on_scan ? 'Monitor on scan' : 'Unmonitored on scan' }}
+              </span>
+              <span v-if="lib.media_type === 'movie'" class="px-2 py-0.5 border border-border bg-bg text-muted rounded-chip">
+                Availability: {{ lib.default_minimum_availability.replace('_', ' ') }}
+              </span>
+              <span v-else class="px-2 py-0.5 border border-border bg-bg text-muted rounded-chip">
+                Preset: {{ lib.default_monitor_preset.replace('_', ' ') }}
+              </span>
+            </div>
+
+            <!-- Read-only root folders list (manage inside Edit modal) -->
+            <div class="space-y-1.5">
+              <div class="micro-label">ROOT FOLDERS ({{ lib.root_folders.length }})</div>
+              <div v-if="lib.root_folders.length === 0" class="text-xs font-mono text-muted">
+                No root folders configured. Click <strong>Edit</strong> to add storage folders.
+              </div>
+              <ul v-else class="divide-y divide-border border border-border rounded-ui bg-bg">
+                <li
+                  v-for="rf in lib.root_folders"
+                  :key="String(rf.id)"
+                  class="px-3 py-2 flex items-center justify-between gap-2 text-xs font-mono min-w-0"
                 >
-                  <Trash2 class="h-3.5 w-3.5" />
-                </button>
-              </li>
-            </ul>
-
-            <form class="flex flex-col sm:flex-row gap-2" @submit.prevent="handleAddRoot(String(lib.id))">
-              <input
-                v-model="rootInputs[String(lib.id)]"
-                type="text"
-                class="field font-mono text-base sm:text-sm flex-1"
-                placeholder="/media/movies"
-              />
-              <button
-                type="button"
-                class="btn btn-sm shrink-0"
-                @click="browsingRootLibId = browsingRootLibId === String(lib.id) ? null : String(lib.id)"
-              >
-                <FolderSearch class="h-3.5 w-3.5" />
-                <span>Browse</span>
-              </button>
-              <button type="submit" class="btn btn-sm shrink-0">
-                <FolderPlus class="h-3.5 w-3.5" />
-                <span>Add Root Folder</span>
-              </button>
-            </form>
-
-            <FolderBrowser
-              v-if="browsingRootLibId === String(lib.id)"
-              :initial-path="rootInputs[String(lib.id)] || '/'"
-              @select="(p) => handleAddRoot(String(lib.id), p)"
-              @cancel="browsingRootLibId = null"
-            />
+                  <span class="flex items-center gap-2 min-w-0">
+                    <Folder class="h-3.5 w-3.5 text-muted shrink-0" />
+                    <span class="text-fg break-all">{{ rf.path }}</span>
+                  </span>
+                  <span
+                    v-if="rf.is_default"
+                    class="px-1.5 py-0.5 text-[10px] uppercase border border-accent/40 bg-card text-accent rounded-chip shrink-0"
+                  >
+                    Default
+                  </span>
+                </li>
+              </ul>
+            </div>
           </div>
         </article>
       </div>

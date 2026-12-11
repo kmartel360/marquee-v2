@@ -12,6 +12,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-vue-next';
+import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
 
 const LANGUAGE_OPTIONS = [
@@ -290,5 +291,7 @@ onMounted(() => void load());
         </button>
       </footer>
     </form>
+
+    <DataAttributionsCard />
   </div>
 </template>

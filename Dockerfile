@@ -53,7 +53,7 @@ FROM debian:trixie-slim AS runtime
 LABEL org.opencontainers.image.title="Marquee v2" \
       org.opencontainers.image.description="Self-contained media management platform with community-grade auth and reverse-proxy reliability" \
       org.opencontainers.image.source="https://github.com/kmartel360/marquee-v2" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 ARG RUNTIME_APT_CACHE_BUST=1
 RUN : "${RUNTIME_APT_CACHE_BUST}" \
@@ -69,6 +69,7 @@ RUN : "${RUNTIME_APT_CACHE_BUST}" \
 
 COPY --from=rust-builder /src/target/release/marquee /usr/local/bin/marquee
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/marquee/
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENV CONFIG_DIR=/config \

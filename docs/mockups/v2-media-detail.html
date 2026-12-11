@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="en" data-preset="indigo" data-mode="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Marquee v2 — Media Detail (/media/:id) Mockup</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+      --radius: 2px;
+      --status-avail: #34d399;
+      --status-dl: #38bdf8;
+      --status-mon: #fbbf24;
+      --status-miss: #fb7185;
+    }
+
+    [data-preset="indigo"][data-mode="dark"] {
+      --canvas: #0f1117; --rail: #141824; --surface: #171b26; --obi: #1c2233;
+      --border: #252c3f; --border-strong: #36415c;
+      --ink: #eef1f7; --ink-muted: #9aa3b8; --ink-subtle: #646e85;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="indigo"][data-mode="light"] {
+      --canvas: #f8f8fa; --rail: #f0f1f6; --surface: #ffffff; --obi: #eef0f6;
+      --border: #dfe2ec; --border-strong: #c5cadb;
+      --ink: #12151f; --ink-muted: #525b70; --ink-subtle: #7f889e;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="cobalt"][data-mode="dark"] {
+      --canvas: #0d1016; --rail: #111622; --surface: #151b29; --obi: #1a2234;
+      --border: #232d42; --border-strong: #344363;
+      --ink: #edf2f8; --ink-muted: #93a1ba; --ink-subtle: #62708a;
+      --accent: #3b82f6; --accent-soft: rgba(59, 130, 246, 0.15); --accent-ink: #ffffff;
+    }
+    [data-preset="cobalt"][data-mode="light"] {
+      --canvas: #f7f9fc; --rail: #edf1f7; --surface: #ffffff; --obi: #eaf0f8;
+      --border: #dce3ee; --border-strong: #becae0;
+      --ink: #101622; --ink-muted: #4e5d78; --ink-subtle: #7989a6;
+      --accent: #2563eb; --accent-soft: rgba(37, 99, 235, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="dark"] {
+      --canvas: #121212; --rail: #181818; --surface: #1c1c1c; --obi: #232323;
+      --border: #2c2c2c; --border-strong: #404040;
+      --ink: #f3f3f1; --ink-muted: #a1a19e; --ink-subtle: #6e6e6b;
+      --accent: #e54d2e; --accent-soft: rgba(229, 77, 46, 0.14); --accent-ink: #ffffff;
+    }
+    [data-preset="gallery"][data-mode="light"] {
+      --canvas: #faf9f6; --rail: #f2f0eb; --surface: #ffffff; --obi: #efede8;
+      --border: #e2dfd7; --border-strong: #c9c4b8;
+      --ink: #181715; --ink-muted: #5c5850; --ink-subtle: #8c877c;
+      --accent: #d93f20; --accent-soft: rgba(217, 63, 32, 0.10); --accent-ink: #ffffff;
+    }
+    [data-preset="brass"][data-mode="dark"] {
+      --canvas: #100f0d; --rail: #161411; --surface: #1b1815; --obi: #231f1a;
+      --border: #2d2821; --border-strong: #453d32;
+      --ink: #f2ede4; --ink-muted: #a69d8f; --ink-subtle: #736b5e;
+      --accent: #d4a038; --accent-soft: rgba(212, 160, 56, 0.15); --accent-ink: #100f0d;
+    }
+    [data-preset="brass"][data-mode="light"] {
+      --canvas: #faf8f4; --rail: #f3efe6; --surface: #ffffff; --obi: #efeae0;
+      --border: #e3dccd; --border-strong: #cabfa8;
+      --ink: #1a1712; --ink-muted: #5e5648; --ink-subtle: #8d8473;
+      --accent: #b37e17; --accent-soft: rgba(179, 126, 23, 0.12); --accent-ink: #ffffff;
+    }
+    [data-preset="teal"][data-mode="dark"] {
+      --canvas: #0d1212; --rail: #111919; --surface: #151f1f; --obi: #1a2727;
+      --border: #223333; --border-strong: #324b4b;
+      --ink: #ebf3f2; --ink-muted: #8fa8a6; --ink-subtle: #5f7876;
+      --accent: #14b8a6; --accent-soft: rgba(20, 184, 166, 0.15); --accent-ink: #081212;
+    }
+    [data-preset="teal"][data-mode="light"] {
+      --canvas: #f6fafa; --rail: #ebf3f3; --surface: #ffffff; --obi: #e6f0f0;
+      --border: #d5e5e4; --border-strong: #b4cecd;
+      --ink: #0f1c1c; --ink-muted: #4b6564; --ink-subtle: #769190;
+      --accent: #0d9488; --accent-soft: rgba(13, 148, 136, 0.11); --accent-ink: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: #090b0f;
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    .font-mono-num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .micro-label {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink-subtle);
+    }
+    .surface-canvas { background: var(--canvas); color: var(--ink); }
+    .surface-rail { background: var(--rail); color: var(--ink); }
+    .surface-card { background: var(--surface); color: var(--ink); }
+    .surface-obi { background: var(--obi); color: var(--ink); }
+    .hairline { border-color: var(--border); }
+    .hairline-strong { border-color: var(--border-strong); }
+
+    .spec-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      background: var(--obi);
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+      border-radius: var(--radius);
+    }
+
+    .version-tab {
+      position: relative;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: var(--radius);
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .version-tab:hover { border-color: var(--border-strong); background: var(--obi); }
+    .version-tab.active {
+      border-color: var(--border-strong);
+      background: var(--obi);
+    }
+
+    .action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 11px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      border-radius: var(--radius);
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .action-btn:hover { background: var(--obi); border-color: var(--border-strong); }
+    .action-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+    .action-btn.danger:hover {
+      border-color: rgba(251, 113, 133, 0.5);
+      color: var(--status-miss);
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 1px; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- SHOWCASE CONTROL BAR -->
+  <div class="sticky top-0 z-50 border-b border-neutral-800 bg-[#0c0e13]/95 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-neutral-300">
+    <div class="flex items-center gap-3">
+      <span class="font-mono text-[11px] font-semibold tracking-widest uppercase text-neutral-400">MARQUEE V2</span>
+      <span class="text-neutral-600">/</span>
+      <span class="font-medium text-white">Media Detail (`/media/:id`)</span>
+    </div>
+
+    <!-- Media Type Switcher -->
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button onclick="setMediaMode('movie')" id="btn-mode-movie"
+        class="ctrl-mode px-2.5 py-1 border text-[11px] font-medium cursor-pointer">
+        Movie · Multi-Version
+      </button>
+      <button onclick="setMediaMode('anime')" id="btn-mode-anime"
+        class="ctrl-mode px-2.5 py-1 border text-[11px] font-medium cursor-pointer">
+        Anime / TV · Seasons &amp; Matrix
+      </button>
+      <button onclick="openReleaseModal()"
+        class="px-2.5 py-1 border border-neutral-600 hover:border-neutral-400 text-[11px] font-medium text-white cursor-pointer">
+        Open Interactive Search Modal
+      </button>
+    </div>
+
+    <!-- Theme Controls -->
+    <div class="flex items-center gap-2">
+      <select onchange="document.documentElement.setAttribute('data-preset', this.value)"
+        class="bg-[#151822] border border-neutral-700 text-neutral-200 px-2 py-1 text-[11px] cursor-pointer focus:outline-none">
+        <option value="indigo">Indigo + Vermilion (Default)</option>
+        <option value="cobalt">Midnight Cobalt</option>
+        <option value="gallery">Gallery Vermilion</option>
+        <option value="brass">Projection Brass</option>
+        <option value="teal">Theater Teal</option>
+      </select>
+      <button onclick="toggleColorMode()" id="btn-color-mode"
+        class="px-2.5 py-1 border border-neutral-700 hover:border-neutral-500 text-[11px] font-mono cursor-pointer">
+        DARK
+      </button>
+    </div>
+  </div>
+
+  <!-- APP FRAME -->
+  <div class="flex-1 p-4 md:p-6 flex justify-center">
+    <div class="w-full max-w-[1280px] border hairline surface-canvas overflow-hidden flex flex-col" style="border-radius: var(--radius);">
+
+      <!-- COMPACT TOPBAR (Single-Source Context Breadcrumb) -->
+      <header class="h-[52px] border-b hairline surface-canvas px-4 flex items-center justify-between gap-4 shrink-0">
+        <div class="flex items-center gap-2 min-w-0 text-xs">
+          <button class="flex items-center gap-1.5 hover:underline cursor-pointer shrink-0" style="color: var(--ink-muted)">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+            <span id="crumb-library">Movies</span>
+          </button>
+          <span style="color: var(--ink-subtle)">/</span>
+          <span id="crumb-title" class="font-semibold truncate" style="color: var(--ink)">Dune: Part Two</span>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono-num border hairline surface-obi" style="border-radius: var(--radius); color: var(--ink-muted)">
+            <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            ⌘K
+          </span>
+          <span class="w-7 h-7 flex items-center justify-center text-[10px] font-mono-num font-semibold"
+            style="background: var(--accent); color: var(--accent-ink); border-radius: var(--radius);">KV</span>
+        </div>
+      </header>
+
+      <!-- HERO HEADER BAND (Restrained architectural backdrop + unobstructed poster plate) -->
+      <section class="relative border-b hairline overflow-hidden">
+        <!-- Subtle atmospheric wash (muted, never competes with typography) -->
+        <div id="hero-wash" class="absolute inset-0 pointer-events-none opacity-35"></div>
+        <div class="relative p-5 md:p-6 flex flex-col sm:flex-row gap-5 md:gap-6">
+          <!-- Unobstructed 2:3 Poster Plate + 2px bottom lifecycle hairline -->
+          <div class="w-[120px] sm:w-[144px] shrink-0">
+            <div class="border hairline overflow-hidden surface-card" style="border-radius: var(--radius);">
+              <div id="hero-poster" class="aspect-[2/3] relative flex items-end p-2.5">
+                <div id="hero-poster-bar" class="absolute inset-x-0 bottom-0 h-[3px]"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Title, Meta & Primary Actions -->
+          <div class="flex-1 min-w-0 flex flex-col justify-between gap-4">
+            <div>
+              <div class="flex flex-wrap items-center gap-2 mb-1.5">
+                <span id="hero-type-badge" class="px-1.5 py-0.5 text-[10px] font-mono-num font-semibold border hairline surface-obi" style="border-radius: var(--radius); color: var(--ink-muted)">MOVIE</span>
+                <span id="hero-status-pill" class="px-1.5 py-0.5 text-[10px] font-mono-num font-semibold" style="border-radius: var(--radius);">RELEASED</span>
+                <span id="hero-collection" class="text-[11px] font-mono-num underline cursor-pointer" style="color: var(--ink-muted)"></span>
+              </div>
+
+              <h1 id="hero-title" class="text-2xl md:text-3xl font-bold tracking-tight leading-tight" style="color: var(--ink)">Dune: Part Two</h1>
+
+              <div id="hero-meta-row" class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono-num" style="color: var(--ink-muted)">
+                <!-- Year · Runtime · Rating · Genres -->
+              </div>
+
+              <p id="hero-overview" class="mt-3 text-xs md:text-[13px] leading-relaxed max-w-3xl" style="color: var(--ink-muted)">
+              </p>
+            </div>
+
+            <!-- Primary Action Bar (flat, RBAC library.manage) -->
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <button class="action-btn primary">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                Auto Search
+              </button>
+              <button onclick="openReleaseModal()" class="action-btn">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                Interactive Search
+              </button>
+              <button class="action-btn">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+                Refresh
+              </button>
+              <button class="action-btn">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                Organize / Rename
+              </button>
+              <button class="action-btn">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                Edit
+              </button>
+              <button class="action-btn">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                Fix Match
+              </button>
+              <button class="action-btn danger ml-auto">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- MAIN 2-COLUMN WORKSPACE (8/9 cols Main + 3/4 cols Right Metadata Rail) -->
+      <div class="grid grid-cols-1 xl:grid-cols-12">
+
+        <!-- LEFT / MAIN COLUMN (Signal-Chain Version Targets + Files / Seasons) -->
+        <div class="xl:col-span-8 p-5 md:p-6 xl:border-r hairline space-y-6 min-w-0">
+
+          <!-- 01. SIGNAL-CHAIN MULTI-VERSION TARGETS -->
+          <div>
+            <div class="flex items-center justify-between mb-3">
+              <div class="flex items-center gap-2">
+                <span class="micro-label">VERSION TARGETS</span>
+                <span id="version-count-pill" class="font-mono-num text-[10px] px-1.5 py-0.5 surface-obi border hairline" style="border-radius: var(--radius); color: var(--ink-muted)">2</span>
+              </div>
+              <button class="text-xs font-mono-num flex items-center gap-1 hover:underline cursor-pointer" style="color: var(--accent)">
+                + Add Version Target
+              </button>
+            </div>
+
+            <!-- Version Target Signal-Chain Selector Strip -->
+            <div id="version-strip" class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+              <!-- Populated by JS -->
+            </div>
+
+            <!-- Active Version Detail Panel (Files + Path + Actions) -->
+            <div id="active-version-panel" class="border hairline surface-card" style="border-radius: var(--radius);">
+              <!-- Populated by JS -->
+            </div>
+          </div>
+
+          <!-- 02. SEASONS & EPISODES (Visible for TV / Anime) -->
+          <div id="seasons-section" class="hidden space-y-3">
+            <!-- Populated by JS -->
+          </div>
+
+        </div>
+
+        <!-- RIGHT METADATA RAIL (4 cols on xl, stacks cleanly below on < xl) -->
+        <aside id="metadata-rail" class="xl:col-span-4 p-5 md:p-6 surface-rail/40 space-y-5 min-w-0">
+          <!-- Populated by JS -->
+        </aside>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════ -->
+  <!-- INTERACTIVE RELEASE PICKER MODAL                                   -->
+  <!-- ═══════════════════════════════════════════════════════════════════ -->
+  <div id="release-modal" class="hidden fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3 md:p-6">
+    <div class="w-full max-w-[1120px] max-h-[88dvh] border hairline-strong surface-canvas flex flex-col overflow-hidden" style="border-radius: var(--radius);">
+      <!-- Modal Header -->
+      <div class="px-5 py-3.5 border-b hairline surface-rail flex items-center justify-between gap-3 shrink-0">
+        <div class="min-w-0">
+          <div class="micro-label">INTERACTIVE RELEASE SEARCH</div>
+          <div id="modal-title" class="text-sm font-semibold truncate mt-0.5">Dune: Part Two (2024) — 4K Remux Target</div>
+        </div>
+        <button onclick="closeReleaseModal()" class="w-8 h-8 flex items-center justify-center border hairline hover:surface-obi cursor-pointer" style="border-radius: var(--radius); color: var(--ink-muted)">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <!-- Indexer Status Telemetry Strip -->
+      <div class="px-5 py-2.5 border-b hairline surface-canvas flex flex-wrap items-center gap-2 text-[11px] font-mono-num shrink-0">
+        <span class="micro-label mr-1">INDEXERS</span>
+        <span class="px-2 py-0.5 border hairline surface-obi flex items-center gap-1.5" style="border-radius: var(--radius);">
+          <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-avail)"></span>
+          PTP (Torrent) · 18 · 142ms
+        </span>
+        <span class="px-2 py-0.5 border hairline surface-obi flex items-center gap-1.5" style="border-radius: var(--radius);">
+          <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-avail)"></span>
+          NZBgeek (Usenet) · 12 · 218ms
+        </span>
+        <span class="px-2 py-0.5 border hairline surface-obi flex items-center gap-1.5" style="border-radius: var(--radius);">
+          <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-mon)"></span>
+          Nyaa (Torrent) · 0 · 890ms
+        </span>
+      </div>
+
+      <!-- Pinned Filter & Sort Bar -->
+      <div class="px-5 py-2.5 border-b hairline surface-rail flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button onclick="setReleaseFilter('all')" id="rf-all" class="rf-btn px-2.5 py-1 border hairline font-mono-num text-[11px] cursor-pointer" style="border-radius: var(--radius);">ALL (4)</button>
+          <button onclick="setReleaseFilter('accepted')" id="rf-accepted" class="rf-btn px-2.5 py-1 border hairline font-mono-num text-[11px] cursor-pointer" style="border-radius: var(--radius);">ACCEPTED (3)</button>
+          <button onclick="setReleaseFilter('rejected')" id="rf-rejected" class="rf-btn px-2.5 py-1 border hairline font-mono-num text-[11px] cursor-pointer" style="border-radius: var(--radius);">REJECTED (1)</button>
+        </div>
+        <div class="flex items-center gap-2">
+          <input id="release-filter-input" type="text" placeholder="Filter release title or group..." oninput="renderReleases()"
+            class="h-8 px-2.5 text-xs surface-canvas border hairline focus:outline-none w-56" style="border-radius: var(--radius); color: var(--ink);" />
+        </div>
+      </div>
+
+      <!-- Release Ledger Table -->
+      <div class="flex-1 overflow-auto">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead class="sticky top-0 surface-obi border-b hairline micro-label">
+            <tr>
+              <th class="py-2.5 px-4">Source</th>
+              <th class="py-2.5 px-3">Age</th>
+              <th class="py-2.5 px-3">Release &amp; Matched Formats</th>
+              <th class="py-2.5 px-3 text-right">Size</th>
+              <th class="py-2.5 px-3">Quality</th>
+              <th class="py-2.5 px-3 text-right">CF Score</th>
+              <th class="py-2.5 px-4 text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody id="release-tbody" class="divide-y hairline">
+            <!-- Populated by JS -->
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let mediaMode = 'movie';
+    let activeVersionIdx = 0;
+    let releaseFilter = 'all';
+
+    const DATA = {
+      movie: {
+        library: 'Movies',
+        typeLabel: 'MOVIE',
+        status: 'RELEASED',
+        statusColor: 'var(--status-avail)',
+        collection: 'Dune Collection →',
+        title: 'Dune: Part Two',
+        meta: ['2024', '2h 46m', 'PG-13', 'Sci-Fi · Adventure'],
+        overview: 'Follow the mythic journey of Paul Atreides as he unites with Chani and the Fremen while on a path of revenge against the conspirators who destroyed his family.',
+        posterBg: 'linear-gradient(155deg, #431407 0%, #1c1917 55%, #09090b 100%)',
+        washBg: 'radial-gradient(ellipse at 20% 0%, rgba(229,77,46,0.32), transparent 65%)',
+        versions: [
+          {
+            label: '4K Remux',
+            profile: 'UHD Bluray + Remux (TRaSH)',
+            monitored: true,
+            cutoffMet: true,
+            statusColor: 'var(--status-avail)',
+            statusText: 'CUTOFF MET',
+            size: '84.2 GB',
+            cfScore: '+1,850',
+            folder: '/data/media/movies-4k/Dune Part Two (2024)',
+            minAvail: 'Released',
+            edition: 'Theatrical',
+            files: [
+              {
+                path: 'Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv',
+                size: '84.2 GB',
+                cf: '+1,850',
+                specs: ['2160p', 'Remux', 'DV HDR10', 'HEVC', 'TrueHD Atmos 7.1', 'FraMeSToR']
+              }
+            ]
+          },
+          {
+            label: '1080p Stream',
+            profile: 'HD-1080p Web + Bluray',
+            monitored: true,
+            cutoffMet: false,
+            statusColor: 'var(--status-mon)',
+            statusText: 'UPGRADE WANTED',
+            size: '14.8 GB',
+            cfScore: '+420',
+            folder: '/data/media/movies-1080p/Dune Part Two (2024)',
+            minAvail: 'Released',
+            edition: 'Theatrical',
+            files: [
+              {
+                path: 'Dune.Part.Two.2024.1080p.MA.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv',
+                size: '14.8 GB',
+                cf: '+420',
+                specs: ['1080p', 'WEB-DL', 'SDR', 'H.264', 'DDP 5.1 Atmos', 'FLUX']
+              }
+            ]
+          }
+        ],
+        rail: [
+          {
+            heading: 'RELEASE WINDOWS',
+            rows: [
+              ['In Cinemas', '2024-03-01'],
+              ['Digital', '2024-04-16'],
+              ['Physical', '2024-05-14'],
+              ['Min Availability', 'Released']
+            ]
+          },
+          {
+            heading: 'STORAGE & FOOTPRINT',
+            rows: [
+              ['Total Footprint', '99.0 GB'],
+              ['Versions', '2 Targets · 2 Files'],
+              ['Recycle Bin', '/data/recycle-bin']
+            ]
+          },
+          {
+            heading: 'IDENTIFIERS & LINKS',
+            rows: [
+              ['TMDB', '693134 ↗'],
+              ['IMDb', 'tt15239678 ↗'],
+              ['Last Sync', '2h ago']
+            ]
+          }
+        ],
+        seasons: []
+      },
+
+      anime: {
+        library: 'Anime',
+        typeLabel: 'ANIME · SERIES',
+        status: 'CONTINUING',
+        statusColor: 'var(--status-dl)',
+        collection: '',
+        title: 'Frieren: Beyond Journey\'s End',
+        meta: ['2023', '24m', 'TV-14', 'Fantasy · Adventure · Drama', 'Madhouse'],
+        overview: 'After a ten-year quest to defeat the Demon King, the elf mage Frieren and her fellow heroes part ways. As decades pass and her human companions grow old, Frieren sets out on a quiet journey to understand humanity.',
+        posterBg: 'linear-gradient(155deg, #1e3a5f 0%, #1e1b4b 55%, #09090b 100%)',
+        washBg: 'radial-gradient(ellipse at 20% 0%, rgba(56,189,248,0.28), transparent 65%)',
+        versions: [
+          {
+            label: '1080p Dual-Audio (SeaDex)',
+            profile: 'Anime 1080p Dual-Audio (TRaSH)',
+            monitored: true,
+            cutoffMet: true,
+            statusColor: 'var(--status-avail)',
+            statusText: '27 / 28 OWNED',
+            size: '46.4 GB',
+            cfScore: '+2,100',
+            folder: '/data/media/anime/Frieren Beyond Journeys End (2023)',
+            minAvail: 'Aired',
+            edition: 'Dual Audio',
+            files: [
+              {
+                path: 'Season 01/Frieren - S01E01 - The Journey\'s End [Bluray-1080p][HEVC 10bit][FLAC 2.0][Dual-Audio]-EMBER.mkv',
+                size: '1.84 GB',
+                cf: '+2,100',
+                specs: ['1080p', 'Bluray', 'HEVC 10-bit', 'FLAC 2.0', 'DUAL AUDIO', 'EMBER']
+              }
+            ]
+          },
+          {
+            label: '4K Upscale Archive',
+            profile: 'Anime 2160p Archive',
+            monitored: false,
+            cutoffMet: false,
+            statusColor: 'var(--ink-subtle)',
+            statusText: 'UNMONITORED',
+            size: '0 B',
+            cfScore: '—',
+            folder: '/data/media/anime-4k/Frieren Beyond Journeys End (2023)',
+            minAvail: 'Aired',
+            edition: null,
+            files: []
+          }
+        ],
+        rail: [
+          {
+            heading: 'SERIES & ORDERING',
+            rows: [
+              ['Series Type', 'Anime (Absolute)'],
+              ['Episode Ordering', 'Aired (TMDB)'],
+              ['Season Folders', 'Enabled'],
+              ['Network', 'Nippon TV']
+            ]
+          },
+          {
+            heading: 'ANIME METADATA & SEADEX',
+            rows: [
+              ['AniList ID', '154587 ↗'],
+              ['MAL ID', '52991 ↗'],
+              ['AniDB ID', '17617 ↗'],
+              ['SeaDex Best', 'EMBER / SubsPlease']
+            ]
+          },
+          {
+            heading: 'STORAGE & FOOTPRINT',
+            rows: [
+              ['Total Footprint', '46.4 GB'],
+              ['Episodes Owned', '27 / 28 (96%)'],
+              ['Last Sync', '14m ago']
+            ]
+          }
+        ],
+        seasons: [
+          {
+            num: 1,
+            name: 'Season 1',
+            year: '2023–2024',
+            owned: 27,
+            total: 28,
+            episodes: [
+              { ep: 'E01', abs: '#01', title: 'The Journey\'s End', air: '2023-09-29', mon: true, status: 'avail', spec: '1080p Bluray · HEVC 10-bit · FLAC · EMBER · 1.84 GB', matrix: [{ v: '1080p', ok: true }, { v: '4K', ok: false }] },
+              { ep: 'E02', abs: '#02', title: 'It Didn\'t Have to Be Magic...', air: '2023-09-29', mon: true, status: 'avail', spec: '1080p Bluray · HEVC 10-bit · FLAC · EMBER · 1.62 GB', matrix: [{ v: '1080p', ok: true }, { v: '4K', ok: false }] },
+              { ep: 'E27', abs: '#27', title: 'An Era of Humans', air: '2024-03-15', mon: true, status: 'avail', spec: '1080p WEB-DL · H.264 · AAC · SubsPlease · 1.41 GB', matrix: [{ v: '1080p', ok: true }, { v: '4K', ok: false }] },
+              { ep: 'E28', abs: '#28', title: 'It Would Be Embarrassing When We Met Again', air: '2024-03-22', mon: true, status: 'miss', spec: 'Missing — Monitored (Upgrade / Grab Needed)', matrix: [{ v: '1080p', ok: false }, { v: '4K', ok: false }] }
+            ]
+          }
+        ]
+      }
+    };
+
+    const RELEASES = [
+      {
+        indexer: 'PTP', protocol: 'Torrent', seeders: 142, age: '14d',
+        title: 'Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR',
+        size: '84.2 GB', quality: 'Remux-2160p', score: '+1,850', accepted: true, seadex: false,
+        cfs: ['DV HDR10 +1500', 'TrueHD Atmos +500', 'Remux Tier 01 +1850']
+      },
+      {
+        indexer: 'NZBgeek', protocol: 'Usenet', seeders: null, age: '19d',
+        title: 'Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX',
+        size: '27.4 GB', quality: 'WEBDL-2160p', score: '+1,120', accepted: true, seadex: false,
+        cfs: ['DV +600', 'DDP Atmos +320', 'WEB Tier 01 +200']
+      },
+      {
+        indexer: 'Nyaa', protocol: 'Torrent', seeders: 88, age: '42d',
+        title: '[EMBER] Sousou no Frieren - 01-28 (BD 1080p HEVC 10bit Dual-Audio FLAC)',
+        size: '46.4 GB', quality: 'Bluray-1080p', score: '+2,100', accepted: true, seadex: true,
+        cfs: ['SeaDex Best +1000', 'Dual Audio +800', 'Anime BD Tier 01 +300']
+      },
+      {
+        indexer: 'NZBgeek', protocol: 'Usenet', seeders: null, age: '31d',
+        title: 'Dune.Part.Two.2024.2160p.UHD.BluRay.x265-YIFY',
+        size: '4.1 GB', quality: 'Bluray-2160p', score: '-10,000', accepted: false, seadex: false,
+        cfs: ['LQ -10000'],
+        rejection: 'Custom Format score (-10000) below minimum threshold (0)'
+      }
+    ];
+
+    function toggleColorMode() {
+      const cur = document.documentElement.getAttribute('data-mode');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-mode', next);
+      document.getElementById('btn-color-mode').textContent = next.toUpperCase();
+    }
+
+    function setMediaMode(mode) {
+      mediaMode = mode;
+      activeVersionIdx = 0;
+
+      ['movie', 'anime'].forEach(m => {
+        const btn = document.getElementById('btn-mode-' + m);
+        const on = m === mode;
+        btn.style.background = on ? 'var(--accent)' : 'transparent';
+        btn.style.borderColor = on ? 'var(--accent)' : '#404040';
+        btn.style.color = on ? 'var(--accent-ink)' : '#d4d4d4';
+      });
+
+      renderAll();
+    }
+
+    function selectVersion(idx) {
+      activeVersionIdx = idx;
+      renderVersions();
+    }
+
+    function renderAll() {
+      const d = DATA[mediaMode];
+      document.getElementById('crumb-library').textContent = d.library;
+      document.getElementById('crumb-title').textContent = d.title;
+      document.getElementById('hero-wash').style.background = d.washBg;
+      document.getElementById('hero-poster').style.background = d.posterBg;
+      document.getElementById('hero-poster-bar').style.background = d.statusColor;
+      document.getElementById('hero-type-badge').textContent = d.typeLabel;
+
+      const sp = document.getElementById('hero-status-pill');
+      sp.textContent = d.status;
+      sp.style.background = 'var(--obi)';
+      sp.style.color = d.statusColor;
+      sp.style.border = '1px solid var(--border)';
+
+      const col = document.getElementById('hero-collection');
+      col.textContent = d.collection;
+      col.classList.toggle('hidden', !d.collection);
+
+      document.getElementById('hero-title').textContent = d.title;
+      document.getElementById('hero-meta-row').innerHTML = d.meta.map((m, i) =>
+        (i > 0 ? '<span style="color:var(--ink-subtle)">·</span>' : '') + `<span>${m}</span>`
+      ).join('');
+      document.getElementById('hero-overview').textContent = d.overview;
+
+      renderVersions();
+      renderSeasons();
+      renderRail();
+    }
+
+    function renderVersions() {
+      const d = DATA[mediaMode];
+      document.getElementById('version-count-pill').textContent = String(d.versions.length);
+
+      const strip = document.getElementById('version-strip');
+      strip.innerHTML = d.versions.map((v, idx) => {
+        const active = idx === activeVersionIdx;
+        return `
+          <button onclick="selectVersion(${idx})" class="version-tab ${active ? 'active' : ''} text-left p-3 pl-3.5 overflow-hidden">
+            <span class="absolute left-0 top-0 bottom-0 w-[3px]" style="background: ${v.statusColor}"></span>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold truncate" style="color: var(--ink)">${v.label}</span>
+              <span class="font-mono-num text-[10px] font-semibold shrink-0" style="color: ${v.statusColor}">${v.statusText}</span>
+            </div>
+            <div class="text-[11px] truncate mt-0.5" style="color: var(--ink-muted)">${v.profile}</div>
+            <div class="mt-2 flex items-center justify-between text-[10px] font-mono-num" style="color: var(--ink-subtle)">
+              <span>${v.monitored ? '● MONITORED' : '○ UNMONITORED'}</span>
+              <span>CF ${v.cfScore} · ${v.size}</span>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      const v = d.versions[activeVersionIdx];
+      const panel = document.getElementById('active-version-panel');
+      const filesHtml = v.files.length === 0
+        ? `<div class="p-5 text-xs text-center" style="color: var(--ink-subtle)">No files imported for this version target yet.</div>`
+        : v.files.map(f => `
+            <div class="p-3.5 border-t hairline space-y-2">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <code class="text-xs font-mono-num break-all min-w-0 flex-1" style="color: var(--ink)">${f.path}</code>
+                <div class="flex items-center gap-2 shrink-0 font-mono-num text-[11px]">
+                  <span class="px-1.5 py-0.5 border hairline surface-obi font-semibold" style="color: var(--status-avail); border-radius: var(--radius);">CF ${f.cf}</span>
+                  <span style="color: var(--ink-muted)">${f.size}</span>
+                  <button class="px-1.5 py-0.5 border hairline hover:surface-obi cursor-pointer" style="color: var(--status-miss); border-radius: var(--radius);" title="Delete file">✕</button>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                ${f.specs.map(s => `<span class="spec-chip">${s}</span>`).join('')}
+              </div>
+            </div>
+          `).join('');
+
+      panel.innerHTML = `
+        <div class="p-3.5 surface-obi/50 flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="micro-label">TARGET FOLDER · ${v.label.toUpperCase()}</div>
+            <code class="text-[11px] font-mono-num break-all" style="color: var(--ink-muted)">${v.folder}</code>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button onclick="openReleaseModal()" class="px-2 py-1 text-[11px] font-mono-num border hairline surface-canvas hover:surface-obi cursor-pointer" style="border-radius: var(--radius);">Search Target</button>
+            <button class="px-2 py-1 text-[11px] font-mono-num border hairline surface-canvas hover:surface-obi cursor-pointer" style="border-radius: var(--radius);">Edit Target</button>
+          </div>
+        </div>
+        ${filesHtml}
+      `;
+    }
+
+    function renderSeasons() {
+      const d = DATA[mediaMode];
+      const sec = document.getElementById('seasons-section');
+      if (!d.seasons.length) {
+        sec.classList.add('hidden');
+        return;
+      }
+      sec.classList.remove('hidden');
+      sec.innerHTML = `
+        <div class="flex items-center justify-between">
+          <span class="micro-label">SEASONS &amp; EPISODES</span>
+          <span class="font-mono-num text-[11px]" style="color: var(--ink-muted)">Multi-Version Matrix Active</span>
+        </div>
+        ${d.seasons.map(s => `
+          <div class="border hairline surface-card" style="border-radius: var(--radius);">
+            <div class="px-4 py-3 surface-obi border-b hairline flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <span class="text-sm font-semibold">${s.name}</span>
+                <span class="font-mono-num text-xs" style="color: var(--ink-subtle)">${s.year}</span>
+                <span class="font-mono-num text-xs font-semibold px-1.5 py-0.5 border hairline surface-canvas" style="color: var(--status-avail); border-radius: var(--radius);">${s.owned} / ${s.total}</span>
+              </div>
+              <div class="flex items-center gap-2 text-[11px] font-mono-num">
+                <button class="px-2 py-1 border hairline surface-canvas hover:surface-obi cursor-pointer" style="border-radius: var(--radius);">Auto Search Season</button>
+                <button onclick="openReleaseModal()" class="px-2 py-1 border hairline surface-canvas hover:surface-obi cursor-pointer" style="border-radius: var(--radius);">Interactive</button>
+              </div>
+            </div>
+            <div class="divide-y hairline">
+              ${s.episodes.map(ep => `
+                <div class="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:surface-obi/40">
+                  <div class="flex items-start gap-3 min-w-0 flex-1">
+                    <span class="font-mono-num text-xs font-semibold shrink-0 mt-0.5" style="color: ${ep.status === 'avail' ? 'var(--status-avail)' : 'var(--status-miss)'}">${ep.ep}</span>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-xs font-medium truncate" style="color: var(--ink)">${ep.title}</span>
+                        <span class="font-mono-num text-[10px] shrink-0" style="color: var(--ink-subtle)">${ep.abs}</span>
+                      </div>
+                      <div class="font-mono-num text-[10px] mt-0.5 truncate" style="color: ${ep.status === 'avail' ? 'var(--ink-muted)' : 'var(--status-miss)'}">${ep.spec}</div>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-3 shrink-0 font-mono-num text-[11px]">
+                    <div class="flex items-center gap-1">
+                      ${ep.matrix.map(m => `<span class="px-1.5 py-0.5 text-[10px] border hairline" style="border-radius: var(--radius); color: ${m.ok ? 'var(--status-avail)' : 'var(--ink-subtle)'}; background: ${m.ok ? 'rgba(52,211,153,0.10)' : 'transparent'}">${m.v}</span>`).join('')}
+                    </div>
+                    <span class="w-20 text-right" style="color: var(--ink-subtle)">${ep.air}</span>
+                    <button onclick="openReleaseModal()" class="px-2 py-1 border hairline surface-canvas hover:surface-obi cursor-pointer" style="border-radius: var(--radius);" title="Search episode">⌕</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `).join('')}
+      `;
+    }
+
+    function renderRail() {
+      const d = DATA[mediaMode];
+      const rail = document.getElementById('metadata-rail');
+      rail.innerHTML = d.rail.map(block => `
+        <div class="border hairline surface-card" style="border-radius: var(--radius);">
+          <div class="px-3.5 py-2 border-b hairline surface-obi micro-label">${block.heading}</div>
+          <div class="divide-y hairline text-xs">
+            ${block.rows.map(([k, val]) => `
+              <div class="px-3.5 py-2 flex items-center justify-between gap-2">
+                <span style="color: var(--ink-muted)">${k}</span>
+                <span class="font-mono-num text-right truncate" style="color: var(--ink)">${val}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    // ── Interactive Release Picker Modal ──
+    function openReleaseModal() {
+      const d = DATA[mediaMode];
+      const v = d.versions[activeVersionIdx];
+      document.getElementById('modal-title').textContent = `${d.title} — ${v.label}`;
+      document.getElementById('release-modal').classList.remove('hidden');
+      setReleaseFilter('all');
+    }
+    function closeReleaseModal() {
+      document.getElementById('release-modal').classList.add('hidden');
+    }
+    function setReleaseFilter(f) {
+      releaseFilter = f;
+      ['all', 'accepted', 'rejected'].forEach(k => {
+        const el = document.getElementById('rf-' + k);
+        const on = k === f;
+        el.style.background = on ? 'var(--accent)' : 'transparent';
+        el.style.borderColor = on ? 'var(--accent)' : 'var(--border)';
+        el.style.color = on ? 'var(--accent-ink)' : 'var(--ink-muted)';
+      });
+      renderReleases();
+    }
+    function renderReleases() {
+      const q = (document.getElementById('release-filter-input').value || '').trim().toLowerCase();
+      const rows = RELEASES.filter(r => {
+        if (releaseFilter === 'accepted' && !r.accepted) return false;
+        if (releaseFilter === 'rejected' && r.accepted) return false;
+        if (q && !r.title.toLowerCase().includes(q) && !r.indexer.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      document.getElementById('release-tbody').innerHTML = rows.map(r => `
+        <tr class="hover:surface-obi/50 ${r.accepted ? '' : 'opacity-65'}">
+          <td class="py-3 px-4 align-top whitespace-nowrap">
+            <div class="font-medium">${r.indexer}</div>
+            <div class="font-mono-num text-[10px]" style="color: var(--ink-subtle)">${r.protocol}${r.seeders != null ? ' · ' + r.seeders + 'S' : ''}</div>
+          </td>
+          <td class="py-3 px-3 align-top font-mono-num whitespace-nowrap" style="color: var(--ink-muted)">${r.age}</td>
+          <td class="py-3 px-3 align-top max-w-[440px]">
+            <div class="font-mono-num text-[11px] break-all" style="color: var(--ink)">${r.title}</div>
+            <div class="mt-1.5 flex flex-wrap gap-1">
+              ${r.seadex ? `<span class="px-1.5 py-0.5 font-mono-num text-[10px] font-semibold" style="background: rgba(56,189,248,0.16); color: var(--status-dl); border-radius: var(--radius);">SEADEX BEST</span>` : ''}
+              ${r.cfs.map(c => `<span class="spec-chip">${c}</span>`).join('')}
+            </div>
+            ${r.rejection ? `<div class="mt-1.5 text-[11px] font-mono-num" style="color: var(--status-miss)">✕ ${r.rejection}</div>` : ''}
+          </td>
+          <td class="py-3 px-3 align-top text-right font-mono-num whitespace-nowrap">${r.size}</td>
+          <td class="py-3 px-3 align-top whitespace-nowrap"><span class="spec-chip">${r.quality}</span></td>
+          <td class="py-3 px-3 align-top text-right font-mono-num font-semibold whitespace-nowrap" style="color: ${r.accepted ? 'var(--status-avail)' : 'var(--status-miss)'}">${r.score}</td>
+          <td class="py-3 px-4 align-top text-right whitespace-nowrap">
+            <button onclick="closeReleaseModal()" class="px-2.5 py-1 text-[11px] font-mono-num font-semibold cursor-pointer"
+              style="background: ${r.accepted ? 'var(--accent)' : 'var(--obi)'}; color: ${r.accepted ? 'var(--accent-ink)' : 'var(--ink-muted)'}; border-radius: var(--radius);">
+              ${r.accepted ? 'Grab' : 'Override'}
+            </button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeReleaseModal();
+    });
+
+    setMediaMode('movie');
+  </script>
+</body>
+</html>

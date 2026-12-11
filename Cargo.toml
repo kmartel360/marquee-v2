@@ -13,7 +13,7 @@ resolver = "2"
 version = "2.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.94"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 repository = "http://192.168.0.19:3000/kmartel/marquee-v2"
 
 [workspace.dependencies]

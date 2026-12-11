@@ -7,6 +7,7 @@ import {
   addRootFolder,
   createLibrary,
   removeRootFolder,
+  scanLibrary,
   updateLibrary,
   type LibraryResponse,
 } from '@/api/libraries';
@@ -38,6 +39,7 @@ const folderInput = ref('');
 const stagedFolders = ref<string[]>([]);
 const showBrowser = ref(false);
 const busyRootAction = ref(false);
+const scanOnAdd = ref(true);
 
 const form = reactive({
   name: '',
@@ -115,6 +117,7 @@ watch(
       form.default_use_season_folders = true;
       form.monitor_on_scan = false;
       form.enabled = true;
+      scanOnAdd.value = true;
       stagedFolders.value = preset?.root_folder ? [normalizeFolderPath(preset.root_folder)] : [];
     }
   },
@@ -235,6 +238,9 @@ async function submit(): Promise<void> {
         enabled: form.enabled,
         root_folders: rootFolders,
       });
+      if (scanOnAdd.value && rootFolders.length > 0) {
+        void scanLibrary(String(saved.id)).catch(() => {});
+      }
       emit('saved', saved);
       emit('close');
     }
@@ -498,6 +504,13 @@ async function submit(): Promise<void> {
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="form.enabled" type="checkbox" class="accent-[var(--accent)]" />
           <span>Enabled</span>
+        </label>
+        <label
+          v-if="!editing"
+          class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer"
+        >
+          <input v-model="scanOnAdd" type="checkbox" class="accent-[var(--accent)]" />
+          <span>Scan library immediately after adding</span>
         </label>
       </div>
 
