@@ -31,7 +31,7 @@ use crate::middleware::{
     AuthRateLimiter, MAX_SSE_CONNECTIONS, SESSION_COOKIE_NAME, ServerState, csrf_guard_middleware,
     security_headers_middleware,
 };
-use crate::proxy::{ProxyConfig, proxy_context_middleware};
+use crate::proxy::{ProxyConfig, ProxyConfigHandle, proxy_context_middleware};
 use crate::routes;
 
 static REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -270,12 +270,16 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
     openapi
 }
 
-pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
-    let proxy_arc = Arc::new(proxy);
+pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router {
+    if proxy.mounted_base_path.is_empty() && !proxy.base_path.is_empty() {
+        proxy.mounted_base_path = proxy.base_path.clone();
+    }
+    let mounted_base_path = proxy.mounted_base_path.clone();
+    let proxy_handle = ProxyConfigHandle::new(proxy);
     let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
     let state = Arc::new(ServerState {
         runtime: runtime.clone(),
-        proxy: proxy_arc.clone(),
+        proxy: proxy_handle.clone(),
         sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
@@ -307,7 +311,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
             Duration::from_secs(120),
         ))
         .layer(middleware::from_fn_with_state(
-            proxy_arc.clone(),
+            proxy_handle.clone(),
             csrf_guard_middleware,
         ));
 
@@ -356,20 +360,20 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
                 .layer(arr_timeout),
         );
 
-    let spa_proxy = proxy_arc.clone();
+    let spa_proxy = proxy_handle.clone();
     let core_app = core_app.fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
         let proxy = spa_proxy.clone();
         async move { crate::spa::spa_fallback(proxy, method, uri).await }
     });
 
-    let base_scoped = if proxy_arc.base_path.is_empty() {
+    let base_scoped = if mounted_base_path.is_empty() {
         core_app
     } else {
         // Keep `/healthz` reachable at the root for container HEALTHCHECK probes
         // in addition to `{base_path}/healthz`.
         Router::new()
             .route("/healthz", get(healthz))
-            .nest(&proxy_arc.base_path, core_app)
+            .nest(&mounted_base_path, core_app)
     };
 
     let outer_layers = ServiceBuilder::new()
@@ -396,11 +400,11 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         )
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
-            proxy_arc.clone(),
+            proxy_handle.clone(),
             proxy_context_middleware,
         ))
         .layer(middleware::from_fn_with_state(
-            proxy_arc,
+            proxy_handle,
             security_headers_middleware,
         ));
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,10 @@ pub struct OidcPublicConfig {
     pub client_id: String,
     #[serde(default = "default_oidc_scopes")]
     pub scopes: String,
+    #[serde(default = "default_group_claim")]
+    pub group_claim: String,
+    #[serde(default)]
+    pub group_role_map: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_provision: bool,
     #[serde(default = "default_auto_role")]
@@ -103,6 +109,9 @@ pub struct OidcPublicConfig {
 
 fn default_oidc_scopes() -> String {
     "openid profile email".to_string()
+}
+fn default_group_claim() -> String {
+    "groups".to_string()
 }
 fn default_auto_role() -> String {
     "User".to_string()
@@ -116,6 +125,8 @@ impl Default for OidcPublicConfig {
             issuer_url: String::new(),
             client_id: String::new(),
             scopes: default_oidc_scopes(),
+            group_claim: default_group_claim(),
+            group_role_map: BTreeMap::new(),
             auto_provision: false,
             default_role: default_auto_role(),
             allow_insecure_tls: false,
@@ -153,6 +164,8 @@ impl Default for PlexAuthConfig {
 pub struct JellyfinAuthConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_jellyfin_server_type")]
+    pub server_type: String,
     #[serde(default)]
     pub server_url: String,
     #[serde(default)]
@@ -163,10 +176,15 @@ pub struct JellyfinAuthConfig {
     pub allow_insecure_tls: bool,
 }
 
+fn default_jellyfin_server_type() -> String {
+    "jellyfin".to_string()
+}
+
 impl Default for JellyfinAuthConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            server_type: default_jellyfin_server_type(),
             server_url: String::new(),
             auto_provision: false,
             default_role: default_auto_role(),
@@ -179,18 +197,27 @@ impl Default for JellyfinAuthConfig {
 pub struct ForwardAuthConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_forward_auth_preset")]
+    pub preset: String,
     #[serde(default = "default_user_header")]
     pub user_header: String,
     #[serde(default = "default_email_header")]
     pub email_header: String,
     #[serde(default = "default_groups_header")]
     pub groups_header: String,
+    #[serde(default = "default_group_delimiter")]
+    pub group_delimiter: String,
+    #[serde(default)]
+    pub group_role_map: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_provision: bool,
     #[serde(default = "default_auto_role")]
     pub default_role: String,
 }
 
+fn default_forward_auth_preset() -> String {
+    "custom".to_string()
+}
 fn default_user_header() -> String {
     "Remote-User".to_string()
 }
@@ -200,14 +227,53 @@ fn default_email_header() -> String {
 fn default_groups_header() -> String {
     "Remote-Groups".to_string()
 }
+fn default_group_delimiter() -> String {
+    ",".to_string()
+}
+
+impl ForwardAuthConfig {
+    /// Returns `(user_header, email_header, groups_header, group_delimiter)` honoring
+    /// well-known proxy presets when `preset != "custom"`.
+    pub fn effective_headers(&self) -> (&str, &str, &str, &str) {
+        match self.preset.trim().to_ascii_lowercase().as_str() {
+            "authelia" | "pangolin" => ("Remote-User", "Remote-Email", "Remote-Groups", ","),
+            "authentik" => (
+                "X-authentik-username",
+                "X-authentik-email",
+                "X-authentik-groups",
+                "|",
+            ),
+            "tailscale" => ("Tailscale-User-Login", "Tailscale-User-Login", "", ","),
+            "cloudflare" => (
+                "Cf-Access-Authenticated-User-Email",
+                "Cf-Access-Authenticated-User-Email",
+                "",
+                ",",
+            ),
+            _ => (
+                self.user_header.as_str(),
+                self.email_header.as_str(),
+                self.groups_header.as_str(),
+                if self.group_delimiter.is_empty() {
+                    ","
+                } else {
+                    self.group_delimiter.as_str()
+                },
+            ),
+        }
+    }
+}
 
 impl Default for ForwardAuthConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            preset: default_forward_auth_preset(),
             user_header: default_user_header(),
             email_header: default_email_header(),
             groups_header: default_groups_header(),
+            group_delimiter: default_group_delimiter(),
+            group_role_map: BTreeMap::new(),
             auto_provision: false,
             default_role: default_auto_role(),
         }
@@ -597,32 +663,79 @@ impl SettingsService {
             ));
         }
 
-        // Validate that every configured default_role exists in the roles table.
+        input.settings.jellyfin.server_type = input
+            .settings
+            .jellyfin
+            .server_type
+            .trim()
+            .to_ascii_lowercase();
+        if input.settings.jellyfin.server_type.is_empty() {
+            input.settings.jellyfin.server_type = "jellyfin".to_string();
+        }
+        if !matches!(input.settings.jellyfin.server_type.as_str(), "jellyfin" | "emby") {
+            return Err(CoreError::validation(
+                "jellyfin.server_type must be 'jellyfin' or 'emby'",
+                Some("jellyfin.server_type"),
+            ));
+        }
+
+        input.settings.forward_auth.preset = input
+            .settings
+            .forward_auth
+            .preset
+            .trim()
+            .to_ascii_lowercase();
+        if input.settings.forward_auth.preset.is_empty() {
+            input.settings.forward_auth.preset = "custom".to_string();
+        }
+        if !matches!(
+            input.settings.forward_auth.preset.as_str(),
+            "authelia" | "authentik" | "pangolin" | "tailscale" | "cloudflare" | "custom"
+        ) {
+            return Err(CoreError::validation(
+                "forward_auth.preset must be one of authelia, authentik, pangolin, tailscale, cloudflare, or custom",
+                Some("forward_auth.preset"),
+            ));
+        }
+
+        // Validate that every configured default_role and group_role_map target exists in the roles table.
         {
             use marquee_db::entities::roles;
             use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-            let role_checks = [
-                ("oidc.default_role", input.settings.oidc.default_role.trim()),
-                ("plex.default_role", input.settings.plex.default_role.trim()),
+            let mut role_checks: Vec<(&'static str, String)> = vec![
+                (
+                    "oidc.default_role",
+                    input.settings.oidc.default_role.trim().to_string(),
+                ),
+                (
+                    "plex.default_role",
+                    input.settings.plex.default_role.trim().to_string(),
+                ),
                 (
                     "jellyfin.default_role",
-                    input.settings.jellyfin.default_role.trim(),
+                    input.settings.jellyfin.default_role.trim().to_string(),
                 ),
                 (
                     "forward_auth.default_role",
-                    input.settings.forward_auth.default_role.trim(),
+                    input.settings.forward_auth.default_role.trim().to_string(),
                 ),
             ];
+            for role_name in input.settings.oidc.group_role_map.values() {
+                role_checks.push(("oidc.group_role_map", role_name.trim().to_string()));
+            }
+            for role_name in input.settings.forward_auth.group_role_map.values() {
+                role_checks.push(("forward_auth.group_role_map", role_name.trim().to_string()));
+            }
             for (field, role_name) in role_checks {
                 if role_name.is_empty() {
                     return Err(CoreError::validation(
-                        "default_role must not be empty",
+                        "Role name must not be empty",
                         Some(field),
                     ));
                 }
                 let exists = roles::Entity::find()
-                    .filter(roles::Column::Name.eq(role_name))
+                    .filter(roles::Column::Name.eq(&role_name))
                     .one(self.config.db().read().conn())
                     .await?
                     .is_some();

@@ -81,9 +81,10 @@ async fn run_server() -> Result<()> {
         config_dir.clone(),
     ));
 
-    // Apply persisted log_level from General Settings unless RUST_LOG explicitly overrides it.
+    // Load persisted General Settings once at startup to apply log_level and reverse-proxy config.
+    let persisted_general = runtime.settings.get_general().await.ok();
     if std::env::var_os("RUST_LOG").is_none()
-        && let Ok(general) = runtime.settings.get_general().await
+        && let Some(ref general) = persisted_general
     {
         marquee_server::logging::apply_log_level(&general.log_level);
     }
@@ -97,7 +98,7 @@ async fn run_server() -> Result<()> {
     JobEngine::spawn_workers(runtime.clone());
     OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
 
-    let proxy = ProxyConfig::from_env();
+    let proxy = ProxyConfig::from_env_and_general(persisted_general.as_ref());
     let app = build_router(runtime.clone(), proxy);
 
     tracing::info!(

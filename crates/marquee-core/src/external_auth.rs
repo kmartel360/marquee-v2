@@ -190,6 +190,18 @@ struct OidcTokenResponse {
     id_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OidcDiscoveryTestResult {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JellyfinConnectionTestResult {
+    pub server_name: String,
+    pub version: String,
+}
+
 #[derive(Deserialize)]
 struct OidcClaims {
     sub: String,
@@ -201,6 +213,59 @@ struct OidcClaims {
     email: Option<String>,
     #[serde(default)]
     nonce: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+fn extract_claim_groups(extra: &serde_json::Map<String, Value>, claim_name: &str) -> Vec<String> {
+    let key = claim_name.trim();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    match extra.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(raw)) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_mapped_role<'a>(
+    groups: &[String],
+    group_role_map: &'a std::collections::BTreeMap<String, String>,
+    default_role: &'a str,
+) -> &'a str {
+    if group_role_map.is_empty() || groups.is_empty() {
+        return default_role;
+    }
+    // Prefer an exact match first, then case-insensitive match.
+    for g in groups {
+        if let Some(role) = group_role_map.get(g)
+            && !role.trim().is_empty()
+        {
+            return role.trim();
+        }
+    }
+    for g in groups {
+        if let Some((_, role)) = group_role_map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(g))
+            && !role.trim().is_empty()
+        {
+            return role.trim();
+        }
+    }
+    default_role
 }
 
 #[derive(Clone)]
@@ -532,6 +597,9 @@ impl ExternalAuthService {
             if ui_claims.email.is_none() {
                 ui_claims.email = id_claims.email;
             }
+            for (k, v) in id_claims.extra {
+                ui_claims.extra.entry(k).or_insert(v);
+            }
             ui_claims
         } else {
             id_claims
@@ -543,6 +611,13 @@ impl ExternalAuthService {
             .or_else(|| claims.email.as_deref().and_then(|e| e.split('@').next().map(str::to_string)))
             .unwrap_or_else(|| format!("oidc_{}", claims.sub.chars().take(12).collect::<String>()));
 
+        let oidc_groups = extract_claim_groups(&claims.extra, &cfg.oidc.group_claim);
+        let resolved_role = resolve_mapped_role(
+            &oidc_groups,
+            &cfg.oidc.group_role_map,
+            &cfg.oidc.default_role,
+        );
+
         let user_id = self
             .resolve_or_provision_identity(
                 "oidc",
@@ -550,13 +625,121 @@ impl ExternalAuthService {
                 &username,
                 claims.email.as_deref(),
                 cfg.oidc.auto_provision,
-                &cfg.oidc.default_role,
+                resolved_role,
             )
             .await?;
 
         self.auth
             .issue_session_for_user(user_id, "oidc", ip, ua, Some(cfg.session_lifetime_days))
             .await
+    }
+
+    pub async fn test_oidc_discovery(
+        &self,
+        issuer_url: &str,
+        allow_insecure_tls: bool,
+    ) -> Result<OidcDiscoveryTestResult, CoreError> {
+        let issuer = issuer_url.trim().trim_end_matches('/');
+        if issuer.is_empty() {
+            return Err(CoreError::validation(
+                "OIDC issuer_url is required",
+                Some("issuer_url"),
+            ));
+        }
+        let validated = marquee_integrations::http::validate_base_url(issuer, "")
+            .map_err(|e| CoreError::validation(e.to_string(), Some("issuer_url")))?;
+        let discovery_url = format!(
+            "{}/.well-known/openid-configuration",
+            validated.trim_end_matches('/')
+        );
+        reject_cloud_metadata_url(&discovery_url)
+            .map_err(|e| CoreError::validation(e.to_string(), Some("issuer_url")))?;
+
+        let client = self
+            .http
+            .get_or_build_no_redirects(allow_insecure_tls, None)
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+        let res = client
+            .get(&discovery_url)
+            .send()
+            .await
+            .map_err(|e| CoreError::External(format!("OIDC discovery failed: {}", e.without_url())))?;
+        if !res.status().is_success() {
+            return Err(CoreError::External(format!(
+                "OIDC discovery returned HTTP {}",
+                res.status()
+            )));
+        }
+        let doc: OidcDiscoveryDoc = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| CoreError::External(format!("Invalid OIDC discovery document: {e}")))?;
+
+        Ok(OidcDiscoveryTestResult {
+            issuer: doc.issuer.unwrap_or_else(|| validated.clone()),
+            authorization_endpoint: doc.authorization_endpoint,
+        })
+    }
+
+    pub async fn test_jellyfin_connection(
+        &self,
+        server_url: &str,
+        allow_insecure_tls: bool,
+    ) -> Result<JellyfinConnectionTestResult, CoreError> {
+        let base = server_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(CoreError::validation(
+                "Jellyfin/Emby server_url is required",
+                Some("server_url"),
+            ));
+        }
+        let validated = marquee_integrations::http::validate_base_url(base, "")
+            .map_err(|e| CoreError::validation(e.to_string(), Some("server_url")))?;
+        let info_url = format!("{}/System/Info/Public", validated.trim_end_matches('/'));
+        reject_cloud_metadata_url(&info_url)
+            .map_err(|e| CoreError::validation(e.to_string(), Some("server_url")))?;
+
+        let client = self
+            .http
+            .get_or_build_no_redirects(allow_insecure_tls, None)
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+        let res = client
+            .get(&info_url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::External(format!(
+                    "Jellyfin/Emby connection failed: {}",
+                    e.without_url()
+                ))
+            })?;
+        if !res.status().is_success() {
+            return Err(CoreError::External(format!(
+                "Jellyfin/Emby server returned HTTP {}",
+                res.status()
+            )));
+        }
+        let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| CoreError::External(format!("Invalid Jellyfin/Emby response: {e}")))?;
+        let server_name = body
+            .get("ServerName")
+            .and_then(Value::as_str)
+            .unwrap_or("Media Server")
+            .to_string();
+        let version = body
+            .get("Version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        Ok(JellyfinConnectionTestResult {
+            server_name,
+            version,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -923,6 +1106,7 @@ impl ExternalAuthService {
         &self,
         remote_user: &str,
         remote_email: Option<&str>,
+        remote_groups: &[String],
         ip: Option<String>,
         ua: Option<String>,
     ) -> Result<(AuthPrincipal, String), CoreError> {
@@ -939,6 +1123,12 @@ impl ExternalAuthService {
             ));
         }
 
+        let resolved_role = resolve_mapped_role(
+            remote_groups,
+            &cfg.forward_auth.group_role_map,
+            &cfg.forward_auth.default_role,
+        );
+
         let user_id = self
             .resolve_or_provision_identity(
                 "forward_auth",
@@ -946,7 +1136,7 @@ impl ExternalAuthService {
                 subject,
                 remote_email.map(str::trim).filter(|s| !s.is_empty()),
                 cfg.forward_auth.auto_provision,
-                &cfg.forward_auth.default_role,
+                resolved_role,
             )
             .await?;
 

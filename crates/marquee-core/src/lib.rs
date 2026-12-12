@@ -55,8 +55,9 @@ pub use error::CoreError;
 pub use events::{DomainEvent, EventBus};
 pub use external_auth::{
     AuthProvidersSummary, ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView,
-    ExternalServerUserView, GrantExternalUserInput, MarqueeUserOptionView, OidcStartResponse,
-    PlexLoginPinResponse, PlexLoginPollResponse,
+    ExternalServerUserView, GrantExternalUserInput, JellyfinConnectionTestResult,
+    MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexLoginPinResponse,
+    PlexLoginPollResponse,
 };
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,

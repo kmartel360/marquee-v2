@@ -2372,6 +2372,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/auth/jellyfin/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_jellyfin_auth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/auth/jellyfin/users": {
         parameters: {
             query?: never;
@@ -2382,6 +2398,22 @@ export interface paths {
         get: operations["list_jellyfin_auth_users"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/auth/oidc/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_oidc_discovery"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3029,6 +3061,7 @@ export interface components {
             plex: components["schemas"]["PlexAuthConfigDto"];
             /** Format: int64 */
             session_lifetime_days: number;
+            trusted_proxies_configured: boolean;
         };
         AuthStatusResponse: {
             initialized: boolean;
@@ -3704,7 +3737,12 @@ export interface components {
             default_role?: string;
             email_header?: string;
             enabled?: boolean;
+            group_delimiter?: string;
+            group_role_map?: {
+                [key: string]: string;
+            };
             groups_header?: string;
+            preset?: string;
             user_header?: string;
         };
         /** @enum {string} */
@@ -3942,6 +3980,7 @@ export interface components {
             auto_provision?: boolean;
             default_role?: string;
             enabled?: boolean;
+            server_type?: string;
             server_url?: string;
         };
         /** @example 1 */
@@ -4387,6 +4426,10 @@ export interface components {
             default_role?: string;
             display_name?: string;
             enabled?: boolean;
+            group_claim?: string;
+            group_role_map?: {
+                [key: string]: string;
+            };
             issuer_url?: string;
             scopes?: string;
         };
@@ -4843,6 +4886,7 @@ export interface components {
             effective_origin?: string | null;
             is_https: boolean;
             matched_trusted_proxy: boolean;
+            mounted_base_path: string;
             observed_headers: components["schemas"]["ObservedProxyHeadersDto"];
             observed_peer_ip?: string | null;
             oidc_callback_url: string;
@@ -5570,6 +5614,22 @@ export interface components {
             base_url: string;
             id?: components["schemas"]["IndexerId"] | null;
             protocol: components["schemas"]["IndexerProtocol"];
+        };
+        TestJellyfinAuthBody: {
+            allow_insecure_tls?: boolean;
+            server_url: string;
+        };
+        TestJellyfinAuthResponse: {
+            server_name: string;
+            version: string;
+        };
+        TestOidcDiscoveryBody: {
+            allow_insecure_tls?: boolean;
+            issuer_url: string;
+        };
+        TestOidcDiscoveryResponse: {
+            authorization_endpoint: string;
+            issuer: string;
         };
         TestTmdbBody: {
             api_key?: string | null;
@@ -11531,6 +11591,48 @@ export interface operations {
             };
         };
     };
+    test_jellyfin_auth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestJellyfinAuthBody"];
+            };
+        };
+        responses: {
+            /** @description Jellyfin/Emby connection succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestJellyfinAuthResponse"];
+                };
+            };
+            /** @description Invalid server URL */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Jellyfin/Emby connection failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_jellyfin_auth_users: {
         parameters: {
             query?: {
@@ -11549,6 +11651,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExternalAuthUsersResponse"];
+                };
+            };
+        };
+    };
+    test_oidc_discovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestOidcDiscoveryBody"];
+            };
+        };
+        responses: {
+            /** @description OIDC discovery succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestOidcDiscoveryResponse"];
+                };
+            };
+            /** @description Invalid issuer URL */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description OIDC discovery failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

@@ -911,7 +911,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
     // 3a. Forward-Auth auto-provision + session validation
     let (fa_principal, fa_token) = runtime
         .external_auth
-        .authenticate_forward_auth("alice", Some("alice@example.com"), None, None)
+        .authenticate_forward_auth("alice", Some("alice@example.com"), &[], None, None)
         .await
         .expect("forward auth login");
     assert_eq!(fa_principal.username, "alice");

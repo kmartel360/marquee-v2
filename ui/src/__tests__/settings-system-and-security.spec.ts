@@ -7,6 +7,7 @@ import MediaServersSettingsView from '@/views/settings/MediaServersSettingsView.
 import NotificationsSettingsView from '@/views/settings/NotificationsSettingsView.vue';
 import IntegrationsSettingsView from '@/views/settings/IntegrationsSettingsView.vue';
 import MetadataSettingsView from '@/views/settings/MetadataSettingsView.vue';
+import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import AuthSettingsView from '@/views/settings/AuthSettingsView.vue';
 import IamSettingsView from '@/views/settings/IamSettingsView.vue';
 import SecuritySettingsView from '@/views/settings/SecuritySettingsView.vue';
@@ -83,6 +84,32 @@ vi.mock('@/api/settings', () => ({
     analytics_enabled: false,
   }),
   putGeneralSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
+  getProxyDiagnostics: vi.fn().mockResolvedValue({
+    observed_peer_ip: '172.18.0.5',
+    is_trusted_peer: false,
+    effective_client_ip: '172.18.0.5',
+    effective_scheme: 'https',
+    effective_host: 'marquee.kmartel.com',
+    effective_origin: 'https://marquee.kmartel.com',
+    active_base_path: '',
+    mounted_base_path: '',
+    active_public_origin: 'https://marquee.kmartel.com',
+    active_trusted_proxies: [],
+    observed_headers: {
+      host: '127.0.0.1:9898',
+      origin: 'https://marquee.kmartel.com',
+      x_forwarded_for: '203.0.113.10',
+      x_forwarded_proto: 'https',
+      x_forwarded_host: 'marquee.kmartel.com',
+    },
+    detected_forward_auth_headers: {
+      'Remote-User': null,
+      'Remote-Email': null,
+      'Remote-Groups': null,
+    },
+    warnings: ['Peer IP 172.18.0.5 is not in Trusted Proxies.'],
+    suggestions: ['Add 172.18.0.5/32 to Trusted Proxies.'],
+  }),
   getAutomationSettings: vi.fn().mockResolvedValue({
     rss_sync_interval_minutes: 15,
     missing_upgrade_sweep_interval_minutes: 60,
@@ -118,12 +145,47 @@ vi.mock('@/api/settings', () => ({
     local_auth_enabled: true,
     session_lifetime_days: 14,
     has_oidc_client_secret: false,
-    oidc: { enabled: false },
+    trusted_proxies_configured: false,
+    oidc: { enabled: false, group_claim: 'groups', group_role_map: {} },
     plex: { enabled: false },
-    jellyfin: { enabled: false },
-    forward_auth: { enabled: false },
+    jellyfin: { enabled: false, server_url: 'http://jellyfin:8096', server_type: 'jellyfin' },
+    forward_auth: {
+      enabled: false,
+      preset: 'authelia',
+      user_header: 'Remote-User',
+      email_header: 'Remote-Email',
+      groups_header: 'Remote-Groups',
+      group_delimiter: ',',
+      group_role_map: {},
+    },
   }),
-  putAuthSettings: vi.fn(),
+  putAuthSettings: vi.fn().mockImplementation((b) =>
+    Promise.resolve({
+      local_auth_enabled: b.local_auth_enabled ?? true,
+      session_lifetime_days: b.session_lifetime_days ?? 14,
+      has_oidc_client_secret: false,
+      trusted_proxies_configured: false,
+      oidc: b.oidc ?? { enabled: false },
+      plex: b.plex ?? { enabled: false },
+      jellyfin: b.jellyfin ?? { enabled: false },
+      forward_auth: b.forward_auth ?? { enabled: false },
+    }),
+  ),
+  testOidcDiscovery: vi.fn().mockResolvedValue({
+    issuer: 'https://auth.example.com',
+    authorization_endpoint: 'https://auth.example.com/authorize',
+    token_endpoint: 'https://auth.example.com/token',
+    userinfo_endpoint: null,
+  }),
+  testJellyfinAuth: vi.fn().mockResolvedValue({
+    server_name: 'Home Jellyfin',
+    version: '10.10.0',
+    product_name: 'Jellyfin Server',
+  }),
+  listPlexAuthUsers: vi.fn().mockResolvedValue({ server_users: [], linked_users: [], marquee_users: [] }),
+  listJellyfinAuthUsers: vi.fn().mockResolvedValue({ server_users: [], linked_users: [], marquee_users: [] }),
+  grantExternalAuthUser: vi.fn(),
+  revokeExternalAuthUser: vi.fn(),
 }));
 
 vi.mock('@/api/iam', () => ({
@@ -261,10 +323,54 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('(Configured)');
   });
 
-  it('renders AuthSettingsView', async () => {
-    const wrapper = mount(AuthSettingsView, { global: { plugins: [i18n] } });
+  it('renders GeneralSettingsView with both Network & URLs tabs and Trust IP action', async () => {
+    const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Proxy & URLs');
+    expect(wrapper.text()).toContain('Proxy & Auth Diagnostics');
+    expect(wrapper.text()).toContain('172.18.0.5');
+    expect(wrapper.text()).toContain('Trust IP');
+
+    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Diagnostics'));
+    expect(diagTab).toBeDefined();
+    await diagTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('OBSERVED PROXY HEADERS');
+  });
+
+  it('renders AuthSettingsView and persists jellyfin.server_url + forward-auth warning', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: AuthSettingsView },
+        { path: '/settings/general', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/');
+    await router.isReady();
+    const wrapper = mount(AuthSettingsView, { global: { plugins: [i18n, router] } });
     await flushPromises();
     expect(wrapper.text()).toContain('OIDC / SSO');
+    expect(wrapper.text()).toContain('EXTERNAL IDENTITY PROVIDERS');
+
+    // Switch to Forward-Auth tab and confirm trusted-proxies warning appears
+    const faTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Forward-Auth'));
+    await faTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('No Trusted Proxies configured');
+
+    // Submit form and verify jellyfin.server_url is sent (not base_url)
+    const { putAuthSettings } = await import('@/api/settings');
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+    expect(putAuthSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        jellyfin: expect.objectContaining({
+          server_url: 'http://jellyfin:8096',
+          server_type: 'jellyfin',
+        }),
+      }),
+    );
   });
 
   it('renders IamSettingsView users and roles', async () => {

@@ -121,6 +121,7 @@ pub struct ProxyDiagnosticsResponse {
     pub matched_trusted_proxy: bool,
     pub active_trusted_proxies: Vec<String>,
     pub active_base_path: String,
+    pub mounted_base_path: String,
     pub active_frame_ancestors: String,
     pub observed_headers: ObservedProxyHeadersDto,
     pub detected_forward_auth_headers: BTreeMap<String, String>,
@@ -141,12 +142,32 @@ pub struct OidcPublicConfigDto {
     pub client_id: String,
     #[serde(default)]
     pub scopes: String,
+    #[serde(default = "default_group_claim_dto")]
+    pub group_claim: String,
+    #[serde(default)]
+    pub group_role_map: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_provision: bool,
     #[serde(default)]
     pub default_role: String,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+}
+
+fn default_group_claim_dto() -> String {
+    "groups".to_string()
+}
+
+fn default_jellyfin_server_type_dto() -> String {
+    "jellyfin".to_string()
+}
+
+fn default_forward_auth_preset_dto() -> String {
+    "custom".to_string()
+}
+
+fn default_group_delimiter_dto() -> String {
+    ",".to_string()
 }
 
 impl From<OidcPublicConfig> for OidcPublicConfigDto {
@@ -157,6 +178,8 @@ impl From<OidcPublicConfig> for OidcPublicConfigDto {
             issuer_url: c.issuer_url,
             client_id: c.client_id,
             scopes: c.scopes,
+            group_claim: c.group_claim,
+            group_role_map: c.group_role_map,
             auto_provision: c.auto_provision,
             default_role: c.default_role,
             allow_insecure_tls: c.allow_insecure_tls,
@@ -172,6 +195,8 @@ impl From<OidcPublicConfigDto> for OidcPublicConfig {
             issuer_url: c.issuer_url,
             client_id: c.client_id,
             scopes: c.scopes,
+            group_claim: c.group_claim,
+            group_role_map: c.group_role_map,
             auto_provision: c.auto_provision,
             default_role: c.default_role,
             allow_insecure_tls: c.allow_insecure_tls,
@@ -221,6 +246,8 @@ impl From<PlexAuthConfigDto> for PlexAuthConfig {
 pub struct JellyfinAuthConfigDto {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_jellyfin_server_type_dto")]
+    pub server_type: String,
     #[serde(default)]
     pub server_url: String,
     #[serde(default)]
@@ -235,6 +262,7 @@ impl From<JellyfinAuthConfig> for JellyfinAuthConfigDto {
     fn from(c: JellyfinAuthConfig) -> Self {
         Self {
             enabled: c.enabled,
+            server_type: c.server_type,
             server_url: c.server_url,
             auto_provision: c.auto_provision,
             default_role: c.default_role,
@@ -247,6 +275,7 @@ impl From<JellyfinAuthConfigDto> for JellyfinAuthConfig {
     fn from(c: JellyfinAuthConfigDto) -> Self {
         Self {
             enabled: c.enabled,
+            server_type: c.server_type,
             server_url: c.server_url,
             auto_provision: c.auto_provision,
             default_role: c.default_role,
@@ -259,12 +288,18 @@ impl From<JellyfinAuthConfigDto> for JellyfinAuthConfig {
 pub struct ForwardAuthConfigDto {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_forward_auth_preset_dto")]
+    pub preset: String,
     #[serde(default)]
     pub user_header: String,
     #[serde(default)]
     pub email_header: String,
     #[serde(default)]
     pub groups_header: String,
+    #[serde(default = "default_group_delimiter_dto")]
+    pub group_delimiter: String,
+    #[serde(default)]
+    pub group_role_map: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_provision: bool,
     #[serde(default)]
@@ -275,9 +310,12 @@ impl From<ForwardAuthConfig> for ForwardAuthConfigDto {
     fn from(c: ForwardAuthConfig) -> Self {
         Self {
             enabled: c.enabled,
+            preset: c.preset,
             user_header: c.user_header,
             email_header: c.email_header,
             groups_header: c.groups_header,
+            group_delimiter: c.group_delimiter,
+            group_role_map: c.group_role_map,
             auto_provision: c.auto_provision,
             default_role: c.default_role,
         }
@@ -288,9 +326,12 @@ impl From<ForwardAuthConfigDto> for ForwardAuthConfig {
     fn from(c: ForwardAuthConfigDto) -> Self {
         Self {
             enabled: c.enabled,
+            preset: c.preset,
             user_header: c.user_header,
             email_header: c.email_header,
             groups_header: c.groups_header,
+            group_delimiter: c.group_delimiter,
+            group_role_map: c.group_role_map,
             auto_provision: c.auto_provision,
             default_role: c.default_role,
         }
@@ -306,10 +347,11 @@ pub struct AuthSettingsResponse {
     pub jellyfin: JellyfinAuthConfigDto,
     pub forward_auth: ForwardAuthConfigDto,
     pub has_oidc_client_secret: bool,
+    pub trusted_proxies_configured: bool,
 }
 
-impl From<AuthSettingsView> for AuthSettingsResponse {
-    fn from(v: AuthSettingsView) -> Self {
+impl AuthSettingsResponse {
+    fn from_view(v: AuthSettingsView, trusted_proxies_configured: bool) -> Self {
         Self {
             local_auth_enabled: v.settings.local_auth_enabled,
             session_lifetime_days: v.settings.session_lifetime_days,
@@ -318,8 +360,35 @@ impl From<AuthSettingsView> for AuthSettingsResponse {
             jellyfin: v.settings.jellyfin.into(),
             forward_auth: v.settings.forward_auth.into(),
             has_oidc_client_secret: v.has_oidc_client_secret,
+            trusted_proxies_configured,
         }
     }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TestOidcDiscoveryBody {
+    pub issuer_url: String,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TestOidcDiscoveryResponse {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TestJellyfinAuthBody {
+    pub server_url: String,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TestJellyfinAuthResponse {
+    pub server_name: String,
+    pub version: String,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -557,6 +626,7 @@ async fn update_general(
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
     let updated = state.runtime.settings.update_general(body.into()).await?;
+    state.proxy.reload_from_general(&updated);
     crate::logging::apply_log_level(&updated.log_level);
     Ok(Json(updated.into()))
 }
@@ -574,7 +644,11 @@ async fn get_auth(
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let cfg = state.runtime.settings.get_auth().await?;
-    Ok(Json(cfg.into()))
+    let trusted_proxies_configured = !state.proxy.snapshot().trusted_proxies.is_empty();
+    Ok(Json(AuthSettingsResponse::from_view(
+        cfg,
+        trusted_proxies_configured,
+    )))
 }
 
 #[utoipa::path(
@@ -606,7 +680,69 @@ async fn update_auth(
             oidc_client_secret: body.oidc_client_secret,
         })
         .await?;
-    Ok(Json(updated.into()))
+    let trusted_proxies_configured = !state.proxy.snapshot().trusted_proxies.is_empty();
+    Ok(Json(AuthSettingsResponse::from_view(
+        updated,
+        trusted_proxies_configured,
+    )))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/auth/oidc/test",
+    tag = "Settings",
+    request_body = TestOidcDiscoveryBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "OIDC discovery succeeded", body = TestOidcDiscoveryResponse),
+        (status = 400, description = "Invalid issuer URL", body = ErrorEnvelope),
+        (status = 502, description = "OIDC discovery failed", body = ErrorEnvelope)
+    )
+)]
+async fn test_oidc_discovery(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<TestOidcDiscoveryBody>,
+) -> Result<Json<TestOidcDiscoveryResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .external_auth
+        .test_oidc_discovery(&body.issuer_url, body.allow_insecure_tls)
+        .await?;
+    Ok(Json(TestOidcDiscoveryResponse {
+        issuer: res.issuer,
+        authorization_endpoint: res.authorization_endpoint,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/auth/jellyfin/test",
+    tag = "Settings",
+    request_body = TestJellyfinAuthBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Jellyfin/Emby connection succeeded", body = TestJellyfinAuthResponse),
+        (status = 400, description = "Invalid server URL", body = ErrorEnvelope),
+        (status = 502, description = "Jellyfin/Emby connection failed", body = ErrorEnvelope)
+    )
+)]
+async fn test_jellyfin_auth(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<TestJellyfinAuthBody>,
+) -> Result<Json<TestJellyfinAuthResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state
+        .runtime
+        .external_auth
+        .test_jellyfin_connection(&body.server_url, body.allow_insecure_tls)
+        .await?;
+    Ok(Json(TestJellyfinAuthResponse {
+        server_name: res.server_name,
+        version: res.version,
+    }))
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -643,14 +779,17 @@ async fn get_proxy_diagnostics(
         cf_connecting_ip: header_str(&headers, "cf-connecting-ip"),
     };
 
+    let (fa_user, fa_email, fa_groups, _) = auth.settings.forward_auth.effective_headers();
     let mut detected_forward_auth_headers = BTreeMap::new();
     for hname in [
-        auth.settings.forward_auth.user_header.as_str(),
-        auth.settings.forward_auth.email_header.as_str(),
-        auth.settings.forward_auth.groups_header.as_str(),
+        fa_user,
+        fa_email,
+        fa_groups,
         "remote-user",
         "x-forwarded-user",
         "x-authentik-username",
+        "tailscale-user-login",
+        "cf-access-authenticated-user-email",
     ] {
         let key = hname.trim().to_ascii_lowercase();
         if !key.is_empty()
@@ -661,14 +800,15 @@ async fn get_proxy_diagnostics(
         }
     }
 
+    let proxy = state.proxy.snapshot();
     let base_origin = if !general.public_url.trim().is_empty() {
         general.public_url.trim().trim_end_matches('/').to_string()
-    } else if let Some(origin) = state.proxy.public_origin.as_deref() {
-        format!("{}{}", origin.trim_end_matches('/'), state.proxy.base_path)
+    } else if let Some(origin) = proxy.public_origin.as_deref() {
+        format!("{}{}", origin.trim_end_matches('/'), proxy.base_path)
     } else if let Some(origin) = ctx.effective_origin() {
-        format!("{}{}", origin.trim_end_matches('/'), state.proxy.base_path)
+        format!("{}{}", origin.trim_end_matches('/'), proxy.base_path)
     } else {
-        "http://localhost:9897".to_string()
+        "http://localhost:9898".to_string()
     };
 
     let mut suggestions = Vec::new();
@@ -677,13 +817,13 @@ async fn get_proxy_diagnostics(
         || observed_headers.x_forwarded_host.is_some();
     if has_forwarded && !ctx.is_trusted_proxy {
         suggestions.push(
-            "X-Forwarded-* headers were received, but the TCP peer IP is not in TRUSTED_PROXIES. Add your proxy subnet to TRUSTED_PROXIES (env var) and restart Marquee."
+            "X-Forwarded-* headers were received, but the TCP peer IP is not in Trusted Proxies. Add your proxy IP or subnet in Network & URLs (or click Trust IP) and save — changes apply immediately."
                 .to_string(),
         );
     }
     if base_origin.starts_with("https://") && !ctx.is_https {
         suggestions.push(
-            "Public URL uses HTTPS, but the current request was not detected as HTTPS. Ensure your reverse proxy sends X-Forwarded-Proto: https and is trusted."
+            "Public URL uses HTTPS, but the current request was not detected as HTTPS. Ensure your reverse proxy sends X-Forwarded-Proto: https and is listed in Trusted Proxies."
                 .to_string(),
         );
     }
@@ -693,6 +833,13 @@ async fn get_proxy_diagnostics(
                 .to_string(),
         );
     }
+    if proxy.base_path != proxy.mounted_base_path {
+        suggestions.push(format!(
+            "Public URL subpath changed from '{}' to '{}'. Restart Marquee to re-mount routes under the new subpath.",
+            if proxy.mounted_base_path.is_empty() { "/" } else { &proxy.mounted_base_path },
+            if proxy.base_path.is_empty() { "/" } else { &proxy.base_path },
+        ));
+    }
 
     Ok(Json(ProxyDiagnosticsResponse {
         observed_peer_ip: ctx.peer_ip.map(|ip| ip.to_string()),
@@ -700,14 +847,14 @@ async fn get_proxy_diagnostics(
         effective_origin: ctx.effective_origin(),
         is_https: ctx.is_https,
         matched_trusted_proxy: ctx.is_trusted_proxy,
-        active_trusted_proxies: state
-            .proxy
+        active_trusted_proxies: proxy
             .trusted_proxies
             .iter()
             .map(ToString::to_string)
             .collect(),
-        active_base_path: state.proxy.base_path.clone(),
-        active_frame_ancestors: state.proxy.frame_ancestors.clone(),
+        active_base_path: proxy.base_path.clone(),
+        mounted_base_path: proxy.mounted_base_path.clone(),
+        active_frame_ancestors: proxy.frame_ancestors.clone(),
         observed_headers,
         detected_forward_auth_headers,
         oidc_callback_url: format!("{base_origin}/auth/oidc/callback"),
@@ -1165,6 +1312,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(get_general, update_general))
         .routes(routes!(get_proxy_diagnostics))
         .routes(routes!(get_auth, update_auth))
+        .routes(routes!(test_oidc_discovery))
+        .routes(routes!(test_jellyfin_auth))
         .routes(routes!(list_plex_auth_users))
         .routes(routes!(list_jellyfin_auth_users))
         .routes(routes!(grant_external_auth_user))

@@ -9516,6 +9516,67 @@
         ]
       }
     },
+    "/api/v1/settings/auth/jellyfin/test": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "test_jellyfin_auth",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestJellyfinAuthBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Jellyfin/Emby connection succeeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestJellyfinAuthResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid server URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Jellyfin/Emby connection failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/auth/jellyfin/users": {
       "get": {
         "tags": [
@@ -9546,6 +9607,67 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ExternalAuthUsersResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/auth/oidc/test": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "test_oidc_discovery",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestOidcDiscoveryBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OIDC discovery succeeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestOidcDiscoveryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid issuer URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OIDC discovery failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -12062,7 +12184,8 @@
           "plex",
           "jellyfin",
           "forward_auth",
-          "has_oidc_client_secret"
+          "has_oidc_client_secret",
+          "trusted_proxies_configured"
         ],
         "properties": {
           "forward_auth": {
@@ -12086,6 +12209,9 @@
           "session_lifetime_days": {
             "type": "integer",
             "format": "int64"
+          },
+          "trusted_proxies_configured": {
+            "type": "boolean"
           }
         }
       },
@@ -14842,7 +14968,22 @@
           "enabled": {
             "type": "boolean"
           },
+          "group_delimiter": {
+            "type": "string"
+          },
+          "group_role_map": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "groups_header": {
+            "type": "string"
+          },
+          "preset": {
             "type": "string"
           },
           "user_header": {
@@ -15707,6 +15848,9 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "server_type": {
+            "type": "string"
           },
           "server_url": {
             "type": "string"
@@ -17387,6 +17531,18 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "group_claim": {
+            "type": "string"
+          },
+          "group_role_map": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "issuer_url": {
             "type": "string"
@@ -19158,6 +19314,7 @@
           "matched_trusted_proxy",
           "active_trusted_proxies",
           "active_base_path",
+          "mounted_base_path",
           "active_frame_ancestors",
           "observed_headers",
           "detected_forward_auth_headers",
@@ -19204,6 +19361,9 @@
           },
           "matched_trusted_proxy": {
             "type": "boolean"
+          },
+          "mounted_base_path": {
+            "type": "string"
           },
           "observed_headers": {
             "$ref": "#/components/schemas/ObservedProxyHeadersDto"
@@ -21932,6 +22092,64 @@
           },
           "protocol": {
             "$ref": "#/components/schemas/IndexerProtocol"
+          }
+        }
+      },
+      "TestJellyfinAuthBody": {
+        "type": "object",
+        "required": [
+          "server_url"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "server_url": {
+            "type": "string"
+          }
+        }
+      },
+      "TestJellyfinAuthResponse": {
+        "type": "object",
+        "required": [
+          "server_name",
+          "version"
+        ],
+        "properties": {
+          "server_name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "TestOidcDiscoveryBody": {
+        "type": "object",
+        "required": [
+          "issuer_url"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "issuer_url": {
+            "type": "string"
+          }
+        }
+      },
+      "TestOidcDiscoveryResponse": {
+        "type": "object",
+        "required": [
+          "issuer",
+          "authorization_endpoint"
+        ],
+        "properties": {
+          "authorization_endpoint": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
           }
         }
       },

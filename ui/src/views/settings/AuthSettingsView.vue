@@ -1,17 +1,28 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
 import {
+  AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Server,
+  ShieldCheck,
   Trash2,
   UserCheck,
+  X,
 } from 'lucide-vue-next';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import type { PageTabItem } from '@/components/primitives/types';
 import {
   listMediaServers,
   pollPlexPin,
@@ -26,18 +37,103 @@ import {
   listPlexAuthUsers,
   putAuthSettings,
   revokeExternalAuthUser,
+  testJellyfinAuth,
+  testOidcDiscovery,
+  type AuthSettingsResponse,
   type ExternalLinkedUserResponse,
   type ExternalServerUserResponse,
+  type JellyfinConnectionTestResult,
   type MarqueeUserOptionResponse,
+  type OidcDiscoveryTestResult,
 } from '@/api/settings';
-import { ApiClientError } from '@/lib/api';
+import { ApiClientError, apiUrl } from '@/lib/api';
 
-const activeTab = ref<'local' | 'oidc' | 'plex' | 'jellyfin' | 'forward'>('local');
+type AuthTab = 'local' | 'oidc' | 'plex' | 'jellyfin' | 'forward';
+type RoleOption = 'Viewer' | 'User' | 'Moderator' | 'Admin';
+
+interface GroupRoleRow {
+  group: string;
+  role: RoleOption;
+}
+
+const ROLE_OPTIONS: RoleOption[] = ['Viewer', 'User', 'Moderator', 'Admin'];
+
+const FORWARD_AUTH_PRESETS = [
+  {
+    id: 'authelia',
+    label: 'Authelia',
+    userHeader: 'Remote-User',
+    emailHeader: 'Remote-Email',
+    groupsHeader: 'Remote-Groups',
+    delimiter: ',',
+    description: 'Standard Authelia Forward-Auth headers (comma-separated groups).',
+  },
+  {
+    id: 'authentik',
+    label: 'Authentik',
+    userHeader: 'X-authentik-username',
+    emailHeader: 'X-authentik-email',
+    groupsHeader: 'X-authentik-groups',
+    delimiter: '|',
+    description: 'Authentik Proxy Outpost headers (pipe-delimited groups).',
+  },
+  {
+    id: 'pangolin',
+    label: 'Pangolin',
+    userHeader: 'Remote-User',
+    emailHeader: 'Remote-Email',
+    groupsHeader: 'Remote-Groups',
+    delimiter: ',',
+    description: 'Pangolin tunnel identity headers (configure Trusted Proxies for the tunnel peer IP).',
+  },
+  {
+    id: 'tailscale',
+    label: 'Tailscale',
+    userHeader: 'Tailscale-User-Login',
+    emailHeader: 'Tailscale-User-Login',
+    groupsHeader: '',
+    delimiter: ',',
+    description: 'Tailscale Serve / Funnel identity headers.',
+  },
+  {
+    id: 'cloudflare',
+    label: 'Cloudflare Access',
+    userHeader: 'Cf-Access-Authenticated-User-Email',
+    emailHeader: 'Cf-Access-Authenticated-User-Email',
+    groupsHeader: '',
+    delimiter: ',',
+    description: 'Cloudflare Zero Trust Access authenticated email header.',
+  },
+  {
+    id: 'custom',
+    label: 'Custom',
+    userHeader: 'Remote-User',
+    emailHeader: 'Remote-Email',
+    groupsHeader: 'Remote-Groups',
+    delimiter: ',',
+    description: 'Specify custom reverse-proxy identity header names.',
+  },
+] as const;
+
+const activeTab = ref<AuthTab>('local');
 const loading = ref(true);
 const saving = ref(false);
 const error = ref('');
 const feedback = ref('');
 const hasOidcSecret = ref(false);
+const trustedProxiesConfigured = ref(false);
+const showOidcSecret = ref(false);
+const clearOidcSecret = ref(false);
+const confirmDisableLocal = ref(false);
+const copiedRedirect = ref(false);
+
+const testingOidc = ref(false);
+const oidcTestResult = ref<OidcDiscoveryTestResult | null>(null);
+const oidcTestError = ref('');
+
+const testingJellyfin = ref(false);
+const jellyfinTestResult = ref<JellyfinConnectionTestResult | null>(null);
+const jellyfinTestError = ref('');
 
 const mediaServers = ref<MediaServerResponse[]>([]);
 const jellyfinEmbyServers = computed(() =>
@@ -55,34 +151,103 @@ const form = reactive({
     client_id: '',
     scopes: 'openid profile email',
     auto_provision: false,
-    default_role: 'Viewer',
+    default_role: 'Viewer' as RoleOption,
+    group_claim: 'groups',
     allow_insecure_tls: false,
   },
+  oidc_group_rows: [] as GroupRoleRow[],
   plex: {
     enabled: false,
     auto_provision: false,
-    default_role: 'Viewer',
+    default_role: 'Viewer' as RoleOption,
     require_server_access: true,
     allowed_machine_ids_text: '',
   },
   jellyfin: {
     enabled: false,
-    base_url: '',
+    server_url: '',
+    server_type: 'jellyfin',
     auto_provision: false,
-    default_role: 'Viewer',
+    default_role: 'Viewer' as RoleOption,
     allow_insecure_tls: false,
   },
   forward_auth: {
     enabled: false,
+    preset: 'authelia',
     user_header: 'Remote-User',
     email_header: 'Remote-Email',
     groups_header: 'Remote-Groups',
+    group_delimiter: ',',
     auto_provision: false,
-    default_role: 'Viewer',
+    default_role: 'Viewer' as RoleOption,
   },
+  forward_group_rows: [] as GroupRoleRow[],
 });
 
-const ROLE_OPTIONS = ['Viewer', 'User', 'Moderator', 'Admin'] as const;
+const savedSnapshot = ref('');
+
+function currentSnapshot(): string {
+  return JSON.stringify({
+    local_auth_enabled: form.local_auth_enabled,
+    session_lifetime_days: form.session_lifetime_days,
+    oidc_client_secret: form.oidc_client_secret,
+    clearOidcSecret: clearOidcSecret.value,
+    oidc: form.oidc,
+    oidc_group_rows: form.oidc_group_rows,
+    plex: form.plex,
+    jellyfin: form.jellyfin,
+    forward_auth: form.forward_auth,
+    forward_group_rows: form.forward_group_rows,
+  });
+}
+
+const isDirty = computed(() => savedSnapshot.value !== '' && currentSnapshot() !== savedSnapshot.value);
+
+const oidcRedirectUri = computed(() => {
+  if (typeof window === 'undefined') return '/auth/oidc/callback';
+  return new URL(apiUrl('/auth/oidc/callback'), window.location.origin).toString();
+});
+
+const anyExternalEnabled = computed(
+  () =>
+    form.oidc.enabled ||
+    form.plex.enabled ||
+    form.jellyfin.enabled ||
+    form.forward_auth.enabled,
+);
+
+const tabs = computed<PageTabItem[]>(() => [
+  {
+    id: 'local',
+    label: 'Local & Sessions',
+    count: form.local_auth_enabled ? 'ON' : undefined,
+    tone: form.local_auth_enabled ? 'ok' : undefined,
+  },
+  {
+    id: 'oidc',
+    label: 'OIDC / SSO',
+    count: form.oidc.enabled ? 'ON' : undefined,
+    tone: form.oidc.enabled ? 'ok' : undefined,
+  },
+  {
+    id: 'plex',
+    label: 'Plex Auth',
+    count: form.plex.enabled ? 'ON' : undefined,
+    tone: form.plex.enabled ? 'ok' : undefined,
+  },
+  {
+    id: 'jellyfin',
+    label: 'Jellyfin / Emby',
+    count: form.jellyfin.enabled ? 'ON' : undefined,
+    tone: form.jellyfin.enabled ? 'ok' : undefined,
+  },
+  {
+    id: 'forward',
+    label: 'Forward-Auth',
+    count: form.forward_auth.enabled ? 'ON' : undefined,
+    tone: form.forward_auth.enabled ? 'ok' : undefined,
+  },
+]);
 
 // ── Plex Explicit Access Grant State ───────────────────────────────────────
 const plexPolling = ref(false);
@@ -107,14 +272,6 @@ const jellyfinGrantSelection = reactive<Record<string, string>>({});
 const loadingJellyfinUsers = ref(false);
 const busyJellyfinId = ref<string | null>(null);
 
-const tabs = [
-  { id: 'local', label: 'Local & Sessions' },
-  { id: 'oidc', label: 'OIDC / SSO' },
-  { id: 'plex', label: 'Plex Auth' },
-  { id: 'jellyfin', label: 'Jellyfin / Emby Auth' },
-  { id: 'forward', label: 'Forward-Auth' },
-];
-
 let isDisposed = false;
 let plexSessionSeq = 0;
 
@@ -132,6 +289,78 @@ onBeforeUnmount(() => {
   stopPlexPolling();
 });
 
+function normalizeRole(role?: string | null): RoleOption {
+  return (ROLE_OPTIONS.includes(role as RoleOption) ? role : 'Viewer') as RoleOption;
+}
+
+function mapToRows(map?: Record<string, string> | null): GroupRoleRow[] {
+  if (!map) return [];
+  return Object.entries(map).map(([group, role]) => ({
+    group,
+    role: normalizeRole(role),
+  }));
+}
+
+function rowsToMap(rows: GroupRoleRow[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    const key = row.group.trim();
+    if (key) {
+      out[key] = row.role;
+    }
+  }
+  return out;
+}
+
+function applyAuthResponse(a: AuthSettingsResponse): void {
+  form.local_auth_enabled = a.local_auth_enabled;
+  form.session_lifetime_days = a.session_lifetime_days;
+  hasOidcSecret.value = a.has_oidc_client_secret;
+  trustedProxiesConfigured.value = Boolean(a.trusted_proxies_configured);
+  form.oidc_client_secret = '';
+  clearOidcSecret.value = false;
+  confirmDisableLocal.value = false;
+
+  form.oidc.enabled = Boolean(a.oidc.enabled);
+  form.oidc.display_name = a.oidc.display_name || 'SSO';
+  form.oidc.issuer_url = a.oidc.issuer_url || '';
+  form.oidc.client_id = a.oidc.client_id || '';
+  form.oidc.scopes = a.oidc.scopes || 'openid profile email';
+  form.oidc.auto_provision = Boolean(a.oidc.auto_provision);
+  form.oidc.default_role = normalizeRole(a.oidc.default_role);
+  form.oidc.group_claim = a.oidc.group_claim || 'groups';
+  form.oidc.allow_insecure_tls = Boolean(a.oidc.allow_insecure_tls);
+  form.oidc_group_rows = mapToRows(a.oidc.group_role_map);
+
+  form.plex.enabled = Boolean(a.plex.enabled);
+  form.plex.auto_provision = Boolean(a.plex.auto_provision);
+  form.plex.default_role = normalizeRole(a.plex.default_role);
+  form.plex.require_server_access = a.plex.require_server_access ?? true;
+  form.plex.allowed_machine_ids_text = (a.plex.allowed_machine_ids ?? []).join(', ');
+  if (a.plex.allowed_machine_ids?.[0]) {
+    selectedPlexMachineId.value = a.plex.allowed_machine_ids[0];
+  }
+
+  form.jellyfin.enabled = Boolean(a.jellyfin.enabled);
+  form.jellyfin.server_url = a.jellyfin.server_url || '';
+  form.jellyfin.server_type = a.jellyfin.server_type || 'jellyfin';
+  form.jellyfin.auto_provision = Boolean(a.jellyfin.auto_provision);
+  form.jellyfin.default_role = normalizeRole(a.jellyfin.default_role);
+  form.jellyfin.allow_insecure_tls = Boolean(a.jellyfin.allow_insecure_tls);
+
+  form.forward_auth.enabled = Boolean(a.forward_auth.enabled);
+  form.forward_auth.preset = a.forward_auth.preset || 'authelia';
+  form.forward_auth.user_header = a.forward_auth.user_header || 'Remote-User';
+  form.forward_auth.email_header = a.forward_auth.email_header || 'Remote-Email';
+  form.forward_auth.groups_header = a.forward_auth.groups_header || 'Remote-Groups';
+  form.forward_auth.group_delimiter = a.forward_auth.group_delimiter || ',';
+  form.forward_auth.auto_provision = Boolean(a.forward_auth.auto_provision);
+  form.forward_auth.default_role = normalizeRole(a.forward_auth.default_role);
+  form.forward_group_rows = mapToRows(a.forward_auth.group_role_map);
+
+  savedSnapshot.value = currentSnapshot();
+}
+
 async function load(): Promise<void> {
   loading.value = true;
   error.value = '';
@@ -141,26 +370,12 @@ async function load(): Promise<void> {
       listMediaServers().catch(() => [] as MediaServerResponse[]),
     ]);
     mediaServers.value = servers;
-    form.local_auth_enabled = a.local_auth_enabled;
-    form.session_lifetime_days = a.session_lifetime_days;
-    hasOidcSecret.value = a.has_oidc_client_secret;
-    form.oidc_client_secret = '';
-    Object.assign(form.oidc, a.oidc);
-    form.plex.enabled = Boolean(a.plex.enabled);
-    form.plex.auto_provision = Boolean(a.plex.auto_provision);
-    form.plex.default_role = a.plex.default_role || 'Viewer';
-    form.plex.require_server_access = a.plex.require_server_access ?? true;
-    form.plex.allowed_machine_ids_text = (a.plex.allowed_machine_ids ?? []).join(', ');
-    if (a.plex.allowed_machine_ids?.[0]) {
-      selectedPlexMachineId.value = a.plex.allowed_machine_ids[0];
-    }
-    Object.assign(form.jellyfin, a.jellyfin);
-    Object.assign(form.forward_auth, a.forward_auth);
+    applyAuthResponse(a);
 
     // Preselect matching Jellyfin/Emby server if configured
     if (!selectedJellyfinServerId.value && jellyfinEmbyServers.value.length > 0) {
       const matched = jellyfinEmbyServers.value.find(
-        (s) => s.base_url.replace(/\/+$/, '') === form.jellyfin.base_url.replace(/\/+$/, ''),
+        (s) => s.base_url.replace(/\/+$/, '') === form.jellyfin.server_url.replace(/\/+$/, ''),
       );
       selectedJellyfinServerId.value = String((matched ?? jellyfinEmbyServers.value[0]).id);
     }
@@ -175,6 +390,93 @@ watch(activeTab, (tab) => {
   if (tab === 'plex') void loadPlexUsers();
   else if (tab === 'jellyfin') void loadJellyfinUsers();
 });
+
+function toggleLocalAuth(next: boolean): void {
+  if (!next && form.local_auth_enabled) {
+    confirmDisableLocal.value = true;
+    return;
+  }
+  confirmDisableLocal.value = false;
+  form.local_auth_enabled = next;
+}
+
+function confirmDisableLocalAuth(): void {
+  form.local_auth_enabled = false;
+  confirmDisableLocal.value = false;
+}
+
+function selectForwardPreset(presetId: string): void {
+  const preset = FORWARD_AUTH_PRESETS.find((p) => p.id === presetId);
+  form.forward_auth.preset = presetId;
+  if (preset && preset.id !== 'custom') {
+    form.forward_auth.user_header = preset.userHeader;
+    form.forward_auth.email_header = preset.emailHeader;
+    form.forward_auth.groups_header = preset.groupsHeader;
+    form.forward_auth.group_delimiter = preset.delimiter;
+  }
+}
+
+async function copyRedirectUri(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(oidcRedirectUri.value);
+    copiedRedirect.value = true;
+    setTimeout(() => {
+      copiedRedirect.value = false;
+    }, 1800);
+  } catch {
+    // Clipboard unavailable
+  }
+}
+
+async function runOidcTest(): Promise<void> {
+  testingOidc.value = true;
+  oidcTestResult.value = null;
+  oidcTestError.value = '';
+  try {
+    oidcTestResult.value = await testOidcDiscovery({
+      issuer_url: form.oidc.issuer_url.trim(),
+      allow_insecure_tls: form.oidc.allow_insecure_tls,
+    });
+  } catch (err) {
+    oidcTestError.value =
+      err instanceof ApiClientError ? err.message : 'OIDC discovery test failed.';
+  } finally {
+    testingOidc.value = false;
+  }
+}
+
+async function runJellyfinTest(): Promise<void> {
+  testingJellyfin.value = true;
+  jellyfinTestResult.value = null;
+  jellyfinTestError.value = '';
+  try {
+    jellyfinTestResult.value = await testJellyfinAuth({
+      server_url: form.jellyfin.server_url.trim(),
+      allow_insecure_tls: form.jellyfin.allow_insecure_tls,
+    });
+  } catch (err) {
+    jellyfinTestError.value =
+      err instanceof ApiClientError ? err.message : 'Jellyfin / Emby connection test failed.';
+  } finally {
+    testingJellyfin.value = false;
+  }
+}
+
+function addOidcGroupRow(): void {
+  form.oidc_group_rows.push({ group: '', role: 'Viewer' });
+}
+
+function removeOidcGroupRow(idx: number): void {
+  form.oidc_group_rows.splice(idx, 1);
+}
+
+function addForwardGroupRow(): void {
+  form.forward_group_rows.push({ group: '', role: 'Viewer' });
+}
+
+function removeForwardGroupRow(idx: number): void {
+  form.forward_group_rows.splice(idx, 1);
+}
 
 async function beginPlexDiscovery(): Promise<void> {
   stopPlexPolling();
@@ -283,8 +585,13 @@ async function loadJellyfinUsers(): Promise<void> {
 
 function onSelectJellyfinServer(): void {
   const srv = jellyfinEmbyServers.value.find((s) => String(s.id) === selectedJellyfinServerId.value);
-  if (srv && !form.jellyfin.base_url.trim()) {
-    form.jellyfin.base_url = srv.base_url;
+  if (srv) {
+    if (!form.jellyfin.server_url.trim()) {
+      form.jellyfin.server_url = srv.base_url;
+    }
+    if (srv.server_type === 'emby' || srv.server_type === 'jellyfin') {
+      form.jellyfin.server_type = srv.server_type;
+    }
   }
   void loadJellyfinUsers();
 }
@@ -342,11 +649,25 @@ async function save(): Promise<void> {
   error.value = '';
   feedback.value = '';
   try {
+    const secretPayload = clearOidcSecret.value
+      ? ''
+      : form.oidc_client_secret.trim() || undefined;
     const saved = await putAuthSettings({
       local_auth_enabled: form.local_auth_enabled,
       session_lifetime_days: form.session_lifetime_days,
-      oidc: { ...form.oidc },
-      oidc_client_secret: form.oidc_client_secret.trim() || undefined,
+      oidc: {
+        enabled: form.oidc.enabled,
+        display_name: form.oidc.display_name.trim() || 'SSO',
+        issuer_url: form.oidc.issuer_url.trim(),
+        client_id: form.oidc.client_id.trim(),
+        scopes: form.oidc.scopes.trim() || 'openid profile email',
+        auto_provision: form.oidc.auto_provision,
+        default_role: form.oidc.default_role,
+        group_claim: form.oidc.group_claim.trim() || 'groups',
+        group_role_map: rowsToMap(form.oidc_group_rows),
+        allow_insecure_tls: form.oidc.allow_insecure_tls,
+      },
+      oidc_client_secret: secretPayload,
       plex: {
         enabled: form.plex.enabled,
         auto_provision: form.plex.auto_provision,
@@ -357,11 +678,27 @@ async function save(): Promise<void> {
           .map((s) => s.trim())
           .filter(Boolean),
       },
-      jellyfin: { ...form.jellyfin },
-      forward_auth: { ...form.forward_auth },
+      jellyfin: {
+        enabled: form.jellyfin.enabled,
+        server_url: form.jellyfin.server_url.trim(),
+        server_type: form.jellyfin.server_type,
+        auto_provision: form.jellyfin.auto_provision,
+        default_role: form.jellyfin.default_role,
+        allow_insecure_tls: form.jellyfin.allow_insecure_tls,
+      },
+      forward_auth: {
+        enabled: form.forward_auth.enabled,
+        preset: form.forward_auth.preset,
+        user_header: form.forward_auth.user_header.trim() || 'Remote-User',
+        email_header: form.forward_auth.email_header.trim() || 'Remote-Email',
+        groups_header: form.forward_auth.groups_header.trim(),
+        group_delimiter: form.forward_auth.group_delimiter || ',',
+        auto_provision: form.forward_auth.auto_provision,
+        default_role: form.forward_auth.default_role,
+        group_role_map: rowsToMap(form.forward_group_rows),
+      },
     });
-    hasOidcSecret.value = saved.has_oidc_client_secret;
-    form.oidc_client_secret = '';
+    applyAuthResponse(saved);
     feedback.value = 'Authentication settings saved.';
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save authentication settings.';
@@ -375,9 +712,17 @@ onMounted(() => void load());
 
 <template>
   <div class="space-y-4 max-w-4xl min-w-0">
-    <p class="text-sm text-muted">
-      Configure local login, OIDC SSO, and explicit-grant Plex / Jellyfin / Emby authentication.
-    </p>
+    <div class="flex flex-wrap items-start justify-between gap-2">
+      <p class="text-sm text-muted">
+        Configure local login, OIDC SSO, Plex, Jellyfin / Emby, and Reverse Proxy Forward-Auth.
+      </p>
+      <span
+        v-if="isDirty"
+        class="inline-flex items-center gap-1.5 rounded-chip border border-warn/40 bg-warn-soft px-2.5 py-1 font-mono text-[11px] font-semibold text-warn"
+      >
+        Unsaved changes
+      </span>
+    </div>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Authentication providers" />
 
@@ -394,48 +739,254 @@ onMounted(() => void load());
     <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading auth settings…</div>
 
     <form v-else class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="save">
-      <div class="p-4 space-y-4">
+      <div class="p-4 sm:p-5 space-y-5">
         <!-- Local -->
         <template v-if="activeTab === 'local'">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.local_auth_enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enable Local Username &amp; Password Login</span>
-          </label>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-ui border border-border bg-obi/60 p-3.5">
+            <div class="space-y-0.5 min-w-0">
+              <div class="text-sm font-semibold text-fg">Local Username &amp; Password Login</div>
+              <p class="text-xs text-muted">
+                Built-in Marquee accounts. Keep enabled unless another identity provider is tested and active.
+              </p>
+            </div>
+            <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                :checked="form.local_auth_enabled"
+                class="accent-[var(--accent)]"
+                @change="toggleLocalAuth(($event.target as HTMLInputElement).checked)"
+              />
+              <span>{{ form.local_auth_enabled ? 'Enabled' : 'Disabled' }}</span>
+            </label>
+          </div>
+
+          <div
+            v-if="confirmDisableLocal"
+            class="rounded-ui border border-warn/40 bg-warn-soft p-3.5 space-y-2.5"
+            role="alert"
+          >
+            <div class="flex items-start gap-2 text-xs text-warn">
+              <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
+              <div class="space-y-1">
+                <div class="font-semibold">Disable local password login?</div>
+                <p class="text-fg/90">
+                  {{
+                    anyExternalEnabled
+                      ? 'Make sure you have already verified an external provider can sign in as an Admin before saving.'
+                      : 'No external authentication provider is enabled right now. Saving with local login disabled will be rejected to prevent lockout.'
+                  }}
+                </p>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="btn btn-sm btn-danger" @click="confirmDisableLocalAuth">
+                Disable Local Login
+              </button>
+              <button type="button" class="btn btn-sm" @click="confirmDisableLocal = false">
+                Keep Enabled
+              </button>
+            </div>
+          </div>
+
           <label class="block space-y-1 max-w-xs">
             <span class="micro-label">Session Lifetime (days)</span>
-            <input v-model.number="form.session_lifetime_days" type="number" min="1" max="365" class="field font-mono text-base sm:text-sm" />
+            <input
+              v-model.number="form.session_lifetime_days"
+              type="number"
+              min="1"
+              max="365"
+              class="field font-mono text-base sm:text-sm"
+            />
+            <span class="block text-[11px] text-muted">
+              Cookie session expiration (1–365 days). Applies to new logins.
+            </span>
           </label>
+
+          <div class="space-y-2 pt-2 border-t border-border">
+            <div class="micro-label">EXTERNAL IDENTITY PROVIDERS</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3.5 py-2.5 text-left transition-colors hover:border-accent/60 cursor-pointer"
+                @click="activeTab = 'oidc'"
+              >
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-fg">OIDC / OpenID Connect</div>
+                  <div class="text-[11px] text-muted truncate">
+                    {{ form.oidc.issuer_url || 'Authelia, Authentik, Pocket ID, Keycloak' }}
+                  </div>
+                </div>
+                <span
+                  class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip shrink-0"
+                  :class="form.oidc.enabled ? 'bg-ok-soft text-ok' : 'bg-obi text-muted'"
+                >
+                  {{ form.oidc.enabled ? 'ON' : 'OFF' }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3.5 py-2.5 text-left transition-colors hover:border-accent/60 cursor-pointer"
+                @click="activeTab = 'plex'"
+              >
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-fg">Plex Account SSO</div>
+                  <div class="text-[11px] text-muted truncate">
+                    Sign in with Plex.tv PIN &amp; explicit access grants
+                  </div>
+                </div>
+                <span
+                  class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip shrink-0"
+                  :class="form.plex.enabled ? 'bg-ok-soft text-ok' : 'bg-obi text-muted'"
+                >
+                  {{ form.plex.enabled ? 'ON' : 'OFF' }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3.5 py-2.5 text-left transition-colors hover:border-accent/60 cursor-pointer"
+                @click="activeTab = 'jellyfin'"
+              >
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-fg">Jellyfin / Emby</div>
+                  <div class="text-[11px] text-muted truncate">
+                    {{ form.jellyfin.server_url || 'Authenticate against your media server' }}
+                  </div>
+                </div>
+                <span
+                  class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip shrink-0"
+                  :class="form.jellyfin.enabled ? 'bg-ok-soft text-ok' : 'bg-obi text-muted'"
+                >
+                  {{ form.jellyfin.enabled ? 'ON' : 'OFF' }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3.5 py-2.5 text-left transition-colors hover:border-accent/60 cursor-pointer"
+                @click="activeTab = 'forward'"
+              >
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-fg">Reverse Proxy Forward-Auth</div>
+                  <div class="text-[11px] text-muted truncate">
+                    {{ form.forward_auth.preset }} · {{ form.forward_auth.user_header }}
+                  </div>
+                </div>
+                <span
+                  class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip shrink-0"
+                  :class="form.forward_auth.enabled ? 'bg-ok-soft text-ok' : 'bg-obi text-muted'"
+                >
+                  {{ form.forward_auth.enabled ? 'ON' : 'OFF' }}
+                </span>
+              </button>
+            </div>
+          </div>
         </template>
 
         <!-- OIDC -->
         <template v-else-if="activeTab === 'oidc'">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.oidc.enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enable OIDC / OpenID Connect</span>
-          </label>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-ui border border-border bg-obi/60 p-3.5">
+            <div class="space-y-0.5">
+              <div class="text-sm font-semibold text-fg">OIDC / OpenID Connect</div>
+              <p class="text-xs text-muted">
+                Supports PKCE S256 discovery for Authelia, Authentik, Pocket ID, Keycloak, and Okta.
+              </p>
+            </div>
+            <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer shrink-0">
+              <input v-model="form.oidc.enabled" type="checkbox" class="accent-[var(--accent)]" />
+              <span>{{ form.oidc.enabled ? 'Enabled' : 'Disabled' }}</span>
+            </label>
+          </div>
+
+          <div class="rounded-ui border border-border bg-bg p-3 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="micro-label">CALLBACK / REDIRECT URI (REGISTER IN YOUR IDP)</span>
+              <button type="button" class="btn btn-sm" @click="copyRedirectUri">
+                <Check v-if="copiedRedirect" class="h-3.5 w-3.5 text-ok" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span>{{ copiedRedirect ? 'Copied' : 'Copy' }}</span>
+              </button>
+            </div>
+            <code class="block font-mono text-xs text-fg break-all">{{ oidcRedirectUri }}</code>
+          </div>
+
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label class="block space-y-1">
-              <span class="micro-label">Display Name</span>
-              <input v-model="form.oidc.display_name" type="text" class="field text-base sm:text-sm" />
+              <span class="micro-label">Button Display Name</span>
+              <input v-model="form.oidc.display_name" type="text" class="field text-base sm:text-sm" placeholder="SSO" />
             </label>
             <label class="block space-y-1">
               <span class="micro-label">Issuer URL</span>
-              <input v-model="form.oidc.issuer_url" type="url" class="field font-mono text-base sm:text-sm" />
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model="form.oidc.issuer_url"
+                  type="url"
+                  class="field font-mono text-base sm:text-sm flex-1 min-w-0"
+                  placeholder="https://auth.example.com"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm shrink-0"
+                  :disabled="testingOidc || !form.oidc.issuer_url.trim()"
+                  @click="runOidcTest"
+                >
+                  <Loader2 v-if="testingOidc" class="h-3.5 w-3.5 animate-spin" />
+                  <ShieldCheck v-else class="h-3.5 w-3.5" />
+                  <span>Test</span>
+                </button>
+              </div>
             </label>
             <label class="block space-y-1">
               <span class="micro-label">Client ID</span>
               <input v-model="form.oidc.client_id" type="text" class="field font-mono text-base sm:text-sm" />
             </label>
-            <label class="block space-y-1">
-              <span class="micro-label">Client Secret {{ hasOidcSecret ? '(configured)' : '' }}</span>
-              <input
-                v-model="form.oidc_client_secret"
-                type="password"
-                class="field font-mono text-base sm:text-sm"
-                :placeholder="hasOidcSecret ? '•••••••• (leave blank to keep)' : ''"
-                autocomplete="off"
-              />
-            </label>
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="micro-label">
+                  Client Secret
+                  <span v-if="hasOidcSecret && !clearOidcSecret" class="text-ok">(stored)</span>
+                  <span v-else-if="clearOidcSecret" class="text-warn">(will clear)</span>
+                </span>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    v-if="hasOidcSecret && !clearOidcSecret"
+                    type="button"
+                    class="text-[11px] text-err hover:underline cursor-pointer"
+                    @click="clearOidcSecret = true; form.oidc_client_secret = ''"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    v-if="clearOidcSecret"
+                    type="button"
+                    class="text-[11px] text-accent hover:underline cursor-pointer"
+                    @click="clearOidcSecret = false"
+                  >
+                    Undo
+                  </button>
+                </div>
+              </div>
+              <div class="relative flex items-center">
+                <input
+                  v-model="form.oidc_client_secret"
+                  :type="showOidcSecret ? 'text' : 'password'"
+                  :disabled="clearOidcSecret"
+                  class="field font-mono text-base sm:text-sm pr-9"
+                  :placeholder="hasOidcSecret && !clearOidcSecret ? '•••••••• (leave blank to keep)' : 'Optional for public PKCE clients'"
+                  autocomplete="off"
+                />
+                <button
+                  type="button"
+                  class="absolute right-2 text-muted hover:text-fg cursor-pointer"
+                  :aria-label="showOidcSecret ? 'Hide secret' : 'Show secret'"
+                  @click="showOidcSecret = !showOidcSecret"
+                >
+                  <EyeOff v-if="showOidcSecret" class="h-4 w-4" />
+                  <Eye v-else class="h-4 w-4" />
+                </button>
+              </div>
+            </div>
             <label class="block space-y-1">
               <span class="micro-label">Scopes</span>
               <input v-model="form.oidc.scopes" type="text" class="field font-mono text-base sm:text-sm" />
@@ -447,10 +998,78 @@ onMounted(() => void load());
               </select>
             </label>
           </div>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.oidc.auto_provision" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Auto-provision new users on first OIDC login</span>
-          </label>
+
+          <div v-if="oidcTestResult" class="rounded-ui border border-ok/40 bg-ok-soft p-3 text-xs text-ok space-y-1">
+            <div class="font-semibold flex items-center gap-1.5">
+              <CheckCircle2 class="h-4 w-4 shrink-0" />
+              <span>Discovery document verified</span>
+            </div>
+            <div class="font-mono text-[11px] text-fg/90 break-all">
+              Issuer: {{ oidcTestResult.issuer }}
+            </div>
+            <div class="font-mono text-[11px] text-muted break-all">
+              Auth: {{ oidcTestResult.authorization_endpoint }}
+            </div>
+          </div>
+          <p v-if="oidcTestError" class="alert alert-err" role="alert">{{ oidcTestError }}</p>
+
+          <div class="flex flex-wrap gap-4">
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="form.oidc.auto_provision" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Auto-provision new users on first OIDC login</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="form.oidc.allow_insecure_tls" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Allow Insecure TLS (self-signed IdP cert)</span>
+            </label>
+          </div>
+
+          <div class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="micro-label">GROUP → ROLE MAPPING</div>
+                <p class="text-xs text-muted mt-0.5">
+                  Map OIDC token or userinfo group claims to Marquee roles (highest matching role wins).
+                </p>
+              </div>
+              <button type="button" class="btn btn-sm" @click="addOidcGroupRow">
+                <Plus class="h-3.5 w-3.5" />
+                <span>Add Mapping</span>
+              </button>
+            </div>
+            <label class="block space-y-1 max-w-xs">
+              <span class="micro-label">Group Claim Name</span>
+              <input v-model="form.oidc.group_claim" type="text" class="field font-mono text-base sm:text-sm" placeholder="groups" />
+            </label>
+            <div v-if="form.oidc_group_rows.length" class="space-y-2">
+              <div
+                v-for="(row, idx) in form.oidc_group_rows"
+                :key="idx"
+                class="flex flex-wrap items-center gap-2"
+              >
+                <input
+                  v-model="row.group"
+                  type="text"
+                  class="field font-mono text-base sm:text-sm flex-1 min-w-[160px]"
+                  placeholder="e.g. marquee-admins"
+                />
+                <select v-model="row.role" class="field w-auto text-base sm:text-sm">
+                  <option v-for="r in ROLE_OPTIONS" :key="r" :value="r">{{ r }}</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  aria-label="Remove mapping"
+                  @click="removeOidcGroupRow(idx)"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            <p v-else class="text-xs text-muted">
+              No group mappings configured. New users will receive the Default Role ({{ form.oidc.default_role }}).
+            </p>
+          </div>
         </template>
 
         <!-- Plex Auth + Explicit Access Grants -->
@@ -620,23 +1239,66 @@ onMounted(() => void load());
 
         <!-- Jellyfin / Emby Auth + Explicit Access Grants (Same Model as Plex!) -->
         <template v-else-if="activeTab === 'jellyfin'">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.jellyfin.enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enable Sign in with Jellyfin / Emby</span>
-          </label>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-ui border border-border bg-obi/60 p-3.5">
+            <div class="space-y-0.5">
+              <div class="text-sm font-semibold text-fg">Jellyfin / Emby Authentication</div>
+              <p class="text-xs text-muted">
+                Verify credentials directly against your Jellyfin or Emby server via AuthenticateByName.
+              </p>
+            </div>
+            <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer shrink-0">
+              <input v-model="form.jellyfin.enabled" type="checkbox" class="accent-[var(--accent)]" />
+              <span>{{ form.jellyfin.enabled ? 'Enabled' : 'Disabled' }}</span>
+            </label>
+          </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label class="block space-y-1">
-              <span class="micro-label">Jellyfin / Emby Base URL</span>
-              <input v-model="form.jellyfin.base_url" type="url" class="field font-mono text-base sm:text-sm" placeholder="http://jellyfin:8096" />
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label class="block space-y-1 sm:col-span-2">
+              <span class="micro-label">Server URL</span>
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model="form.jellyfin.server_url"
+                  type="url"
+                  class="field font-mono text-base sm:text-sm flex-1 min-w-0"
+                  placeholder="http://jellyfin:8096"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm shrink-0"
+                  :disabled="testingJellyfin || !form.jellyfin.server_url.trim()"
+                  @click="runJellyfinTest"
+                >
+                  <Loader2 v-if="testingJellyfin" class="h-3.5 w-3.5 animate-spin" />
+                  <ShieldCheck v-else class="h-3.5 w-3.5" />
+                  <span>Test</span>
+                </button>
+              </div>
             </label>
             <label class="block space-y-1">
-              <span class="micro-label">Default Role (when granting new users)</span>
-              <select v-model="form.jellyfin.default_role" class="field text-base sm:text-sm">
-                <option v-for="r in ROLE_OPTIONS" :key="r" :value="r">{{ r }}</option>
+              <span class="micro-label">Server Type</span>
+              <select v-model="form.jellyfin.server_type" class="field text-base sm:text-sm">
+                <option value="jellyfin">Jellyfin</option>
+                <option value="emby">Emby</option>
               </select>
             </label>
           </div>
+
+          <div v-if="jellyfinTestResult" class="rounded-ui border border-ok/40 bg-ok-soft p-3 text-xs text-ok flex items-center gap-2">
+            <CheckCircle2 class="h-4 w-4 shrink-0" />
+            <span>
+              Connected to <strong>{{ jellyfinTestResult.server_name || 'Media Server' }}</strong>
+              <span v-if="jellyfinTestResult.version" class="font-mono"> (v{{ jellyfinTestResult.version }})</span>
+              <span v-if="jellyfinTestResult.product_name"> · {{ jellyfinTestResult.product_name }}</span>
+            </span>
+          </div>
+          <p v-if="jellyfinTestError" class="alert alert-err" role="alert">{{ jellyfinTestError }}</p>
+
+          <label class="block space-y-1 max-w-xs">
+            <span class="micro-label">Default Role (when granting new users)</span>
+            <select v-model="form.jellyfin.default_role" class="field text-base sm:text-sm">
+              <option v-for="r in ROLE_OPTIONS" :key="r" :value="r">{{ r }}</option>
+            </select>
+          </label>
 
           <div class="flex flex-wrap gap-4">
             <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
@@ -775,32 +1437,173 @@ onMounted(() => void load());
 
         <!-- Forward-Auth -->
         <template v-else>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="form.forward_auth.enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Enable Reverse-Proxy Forward-Auth (requires TRUSTED_PROXIES)</span>
-          </label>
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-ui border border-border bg-obi/60 p-3.5">
+            <div class="space-y-0.5">
+              <div class="text-sm font-semibold text-fg">Reverse Proxy Forward-Auth</div>
+              <p class="text-xs text-muted">
+                Trust authenticated identity headers injected by a reverse proxy (only honored from Trusted Proxies).
+              </p>
+            </div>
+            <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer shrink-0">
+              <input v-model="form.forward_auth.enabled" type="checkbox" class="accent-[var(--accent)]" />
+              <span>{{ form.forward_auth.enabled ? 'Enabled' : 'Disabled' }}</span>
+            </label>
+          </div>
+
+          <div
+            v-if="!trustedProxiesConfigured"
+            class="flex flex-wrap items-start justify-between gap-3 rounded-ui border border-warn/40 bg-warn-soft p-3.5 text-xs"
+            role="alert"
+          >
+            <div class="flex items-start gap-2 min-w-0">
+              <AlertTriangle class="h-4 w-4 shrink-0 text-warn mt-0.5" />
+              <div class="space-y-0.5">
+                <div class="font-semibold text-warn">No Trusted Proxies configured</div>
+                <p class="text-fg/90">
+                  Forward-Auth headers are ignored until your reverse proxy or tunnel peer IP / CIDR is added to Trusted Proxies.
+                </p>
+              </div>
+            </div>
+            <RouterLink to="/settings/general" class="btn btn-sm shrink-0">
+              Open Network &amp; URLs
+            </RouterLink>
+          </div>
+
+          <div class="space-y-2">
+            <span class="micro-label block">PROXY / IDENTITY PROVIDER PRESET</span>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="p in FORWARD_AUTH_PRESETS"
+                :key="p.id"
+                type="button"
+                class="px-2.5 py-1.5 rounded-ui border text-xs transition-colors cursor-pointer"
+                :class="
+                  form.forward_auth.preset === p.id
+                    ? 'border-accent bg-accent text-accent-fg font-semibold'
+                    : 'border-border bg-bg text-fg hover:border-accent/60'
+                "
+                @click="selectForwardPreset(p.id)"
+              >
+                {{ p.label }}
+              </button>
+            </div>
+            <p class="text-[11px] text-muted">
+              {{ FORWARD_AUTH_PRESETS.find((p) => p.id === form.forward_auth.preset)?.description }}
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label class="block space-y-1">
               <span class="micro-label">User Header</span>
-              <input v-model="form.forward_auth.user_header" type="text" class="field font-mono text-base sm:text-sm" />
+              <input
+                v-model="form.forward_auth.user_header"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                @input="form.forward_auth.preset = 'custom'"
+              />
             </label>
             <label class="block space-y-1">
               <span class="micro-label">Email Header</span>
-              <input v-model="form.forward_auth.email_header" type="text" class="field font-mono text-base sm:text-sm" />
+              <input
+                v-model="form.forward_auth.email_header"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                @input="form.forward_auth.preset = 'custom'"
+              />
             </label>
             <label class="block space-y-1">
-              <span class="micro-label">Groups Header</span>
-              <input v-model="form.forward_auth.groups_header" type="text" class="field font-mono text-base sm:text-sm" />
+              <span class="micro-label">Groups Header (optional)</span>
+              <input
+                v-model="form.forward_auth.groups_header"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+                placeholder="Remote-Groups"
+                @input="form.forward_auth.preset = 'custom'"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Group Delimiter</span>
+              <input
+                v-model="form.forward_auth.group_delimiter"
+                type="text"
+                maxlength="4"
+                class="field font-mono text-base sm:text-sm"
+                placeholder=","
+                @input="form.forward_auth.preset = 'custom'"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Default Role</span>
+              <select v-model="form.forward_auth.default_role" class="field text-base sm:text-sm">
+                <option v-for="r in ROLE_OPTIONS" :key="r" :value="r">{{ r }}</option>
+              </select>
             </label>
           </div>
+
           <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
             <input v-model="form.forward_auth.auto_provision" type="checkbox" class="accent-[var(--accent)]" />
             <span>Auto-provision new users from trusted proxy headers</span>
           </label>
+
+          <div class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="micro-label">GROUP → ROLE MAPPING</div>
+                <p class="text-xs text-muted mt-0.5">
+                  Map proxy group header values to Marquee roles (highest matching role wins).
+                </p>
+              </div>
+              <button type="button" class="btn btn-sm" @click="addForwardGroupRow">
+                <Plus class="h-3.5 w-3.5" />
+                <span>Add Mapping</span>
+              </button>
+            </div>
+            <div v-if="form.forward_group_rows.length" class="space-y-2">
+              <div
+                v-for="(row, idx) in form.forward_group_rows"
+                :key="idx"
+                class="flex flex-wrap items-center gap-2"
+              >
+                <input
+                  v-model="row.group"
+                  type="text"
+                  class="field font-mono text-base sm:text-sm flex-1 min-w-[160px]"
+                  placeholder="e.g. admins"
+                />
+                <select v-model="row.role" class="field w-auto text-base sm:text-sm">
+                  <option v-for="r in ROLE_OPTIONS" :key="r" :value="r">{{ r }}</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  aria-label="Remove mapping"
+                  @click="removeForwardGroupRow(idx)"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            <p v-else class="text-xs text-muted">
+              No group mappings configured. New users will receive the Default Role ({{ form.forward_auth.default_role }}).
+            </p>
+          </div>
         </template>
       </div>
 
-      <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
+      <footer class="border-t border-border bg-obi px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <button
+          v-if="isDirty"
+          type="button"
+          class="btn btn-sm"
+          :disabled="saving"
+          @click="load"
+        >
+          <RotateCcw class="h-3.5 w-3.5" />
+          <span>Discard</span>
+        </button>
+        <div v-else class="text-[11px] font-mono text-muted">
+          Changes apply immediately after saving.
+        </div>
         <button type="submit" class="btn btn-primary" :disabled="saving">
           <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
           <Save v-else class="h-3.5 w-3.5" />
