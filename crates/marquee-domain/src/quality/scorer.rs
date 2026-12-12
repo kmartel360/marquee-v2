@@ -577,6 +577,151 @@ fn evaluate_condition(
     }
 }
 
+/// Lightweight file descriptor used to match a scanned target's files to the best Simple profile.
+#[derive(Debug, Clone)]
+pub struct ProfileMatchFile<'a> {
+    pub release_name: &'a str,
+    /// Optional probed/stored canonical quality tier (takes precedence over filename-parsed tier).
+    pub quality_tier: Option<&'a str>,
+    pub size_bytes: Option<u64>,
+    pub runtime_mins: Option<i32>,
+    pub original_language: Option<&'a str>,
+}
+
+/// Select the best-matching **Simple** quality profile for a scanned target's files.
+///
+/// Only profiles matching `media_type` with `simple_config.is_some()` are considered.
+/// Candidates must accept at least one file (allowed quality tier and score >= `min_format_score`),
+/// and are ranked by:
+/// 1. Most accepted files
+/// 2. Most files meeting the profile's cutoff
+/// 3. Most files sitting directly at the profile's cutoff tier/group
+/// 4. Smallest total rank distance from cutoff across accepted files
+/// 5. Highest total format / Simple rule score across accepted files
+/// 6. Fewest allowed quality tiers (more specific profile preferred over catch-all)
+/// 7. Library default preference (`preferred_default_id`)
+/// 8. Lowest profile ID (deterministic tie-breaker)
+///
+/// Returns `preferred_default_id` if no files are provided or no Simple profile accepts any file.
+pub fn select_best_matching_simple_profile(
+    media_type: &str,
+    files: &[ProfileMatchFile<'_>],
+    profiles: &[QualityProfile],
+    ruleset: &CompiledRuleset,
+    bad_groups: &[String],
+    preferred_default_id: Option<crate::QualityProfileId>,
+) -> Option<crate::QualityProfileId> {
+    use std::cmp::Reverse;
+
+    if files.is_empty() {
+        return preferred_default_id;
+    }
+
+    let resolved_tiers: Vec<String> = files
+        .iter()
+        .map(|f| {
+            f.quality_tier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| resolve_quality_name(&parse_release_name(f.release_name)))
+        })
+        .collect();
+
+    let mut best: Option<(
+        (usize, usize, usize, Reverse<usize>, i64, Reverse<usize>, bool, Reverse<i64>),
+        crate::QualityProfileId,
+    )> = None;
+
+    for profile in profiles {
+        if !profile.media_type.eq_ignore_ascii_case(media_type) || profile.simple_config.is_none() {
+            continue;
+        }
+
+        let cutoff_rank = effective_quality_rank(&profile.qualities, &profile.cutoff_quality);
+        let cutoff_cf = profile.effective_cutoff_format_score();
+
+        let mut accepted_count: usize = 0;
+        let mut cutoff_met_count: usize = 0;
+        let mut exact_cutoff_count: usize = 0;
+        let mut total_cutoff_distance: usize = 0;
+        let mut total_cf_score: i64 = 0;
+
+        for (file, tier) in files.iter().zip(resolved_tiers.iter()) {
+            let is_allowed = profile
+                .qualities
+                .iter()
+                .find(|q| q.name.eq_ignore_ascii_case(tier))
+                .is_some_and(|q| q.allowed);
+            if !is_allowed {
+                continue;
+            }
+            let Some(file_rank) = effective_quality_rank(&profile.qualities, tier) else {
+                continue;
+            };
+
+            let ctx = ScoreContext {
+                size_bytes: file.size_bytes,
+                runtime_mins: file.runtime_mins,
+                community_bad_groups: bad_groups,
+                original_language: file.original_language,
+                ..Default::default()
+            };
+            let eval = score_release_with_context(file.release_name, profile, ruleset, &ctx);
+            if eval.custom_format_score < profile.min_format_score {
+                continue;
+            }
+
+            accepted_count += 1;
+            total_cf_score += i64::from(eval.custom_format_score);
+
+            let meets_cutoff = if !profile.upgrade_allowed {
+                true
+            } else if let Some(cr) = cutoff_rank {
+                file_rank <= cr && eval.custom_format_score >= cutoff_cf
+            } else {
+                false
+            };
+            if meets_cutoff {
+                cutoff_met_count += 1;
+            }
+
+            if let Some(cr) = cutoff_rank {
+                if file_rank == cr {
+                    exact_cutoff_count += 1;
+                }
+                total_cutoff_distance = total_cutoff_distance
+                    .saturating_add((file_rank as isize - cr as isize).unsigned_abs());
+            } else {
+                total_cutoff_distance = total_cutoff_distance.saturating_add(usize::from(u16::MAX));
+            }
+        }
+
+        if accepted_count == 0 {
+            continue;
+        }
+
+        let allowed_tier_count = profile.qualities.iter().filter(|q| q.allowed).count();
+        let is_preferred = preferred_default_id == Some(profile.id);
+        let key = (
+            accepted_count,
+            cutoff_met_count,
+            exact_cutoff_count,
+            Reverse(total_cutoff_distance),
+            total_cf_score,
+            Reverse(allowed_tier_count),
+            is_preferred,
+            Reverse(profile.id.as_i64()),
+        );
+
+        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+            best = Some((key, profile.id));
+        }
+    }
+
+    best.map(|(_, id)| id).or(preferred_default_id)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -996,6 +1141,116 @@ mod tests {
         let decision = is_upgrade(&initial, &repack, &profile);
         assert!(decision.should_upgrade, "expected REPACK upgrade: {}", decision.reason);
         assert!(!is_upgrade(&repack, &initial, &profile).should_upgrade);
+    }
+
+    #[test]
+    fn select_best_matching_simple_profile_picks_exact_simple_profile_and_ignores_advanced() {
+        use crate::quality::apply_simple_stage_groups;
+
+        let make_profile = |id: i64, name: &str, allowed: &[&str], cutoff: &str, is_simple: bool| {
+            let mut tiers = default_all_tiers(false);
+            for t in &mut tiers {
+                if allowed.contains(&t.name.as_str()) {
+                    t.allowed = true;
+                }
+            }
+            if is_simple {
+                apply_simple_stage_groups("movie", &mut tiers);
+            }
+            QualityProfile {
+                id: QualityProfileId::new(id),
+                name: name.to_string(),
+                media_type: "movie".to_string(),
+                upgrade_allowed: true,
+                cutoff_quality: cutoff.to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_increment: 1,
+                qualities: tiers,
+                format_scores: BTreeMap::new(),
+                source: if is_simple { "simple" } else { "custom" }.to_string(),
+                external_id: None,
+                simple_config: is_simple.then(|| SimpleProfileConfig {
+                    enabled: true,
+                    ..Default::default()
+                }),
+            }
+        };
+
+        let p_1080_web = make_profile(
+            1,
+            "1080p WEB",
+            &["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p"],
+            "WEBDL-1080p",
+            true,
+        );
+        let p_4k_remux = make_profile(
+            2,
+            "4K Remux",
+            &["Remux-2160p", "Bluray-2160p", "WEBDL-2160p", "WEBDL-1080p"],
+            "Remux-2160p",
+            true,
+        );
+        let p_advanced = make_profile(
+            3,
+            "Advanced 4K Remux",
+            &["Remux-2160p"],
+            "Remux-2160p",
+            false,
+        );
+        let profiles = vec![p_1080_web, p_4k_remux, p_advanced];
+        let ruleset = CompiledRuleset::default();
+
+        // 1080p WEBRip matches 1080p WEB (exact stage group cutoff) over 4K Remux
+        let matched_1080 = select_best_matching_simple_profile(
+            "movie",
+            &[ProfileMatchFile {
+                release_name: "Dune.2021.1080p.WEBRip.DDP5.1.x264-GRP.mkv",
+                quality_tier: Some("WEBRip-1080p"),
+                size_bytes: Some(8_000_000_000),
+                runtime_mins: Some(155),
+                original_language: Some("en"),
+            }],
+            &profiles,
+            &ruleset,
+            &[],
+            None,
+        );
+        assert_eq!(matched_1080, Some(QualityProfileId::new(1)));
+
+        // 2160p Remux matches Simple 4K Remux (id 2), ignoring Advanced profile (id 3)
+        let matched_4k = select_best_matching_simple_profile(
+            "movie",
+            &[ProfileMatchFile {
+                release_name: "Dune.2021.2160p.UHD.BluRay.REMUX-FraMeSToR.mkv",
+                quality_tier: Some("Remux-2160p"),
+                size_bytes: Some(65_000_000_000),
+                runtime_mins: Some(155),
+                original_language: Some("en"),
+            }],
+            &profiles,
+            &ruleset,
+            &[],
+            None,
+        );
+        assert_eq!(matched_4k, Some(QualityProfileId::new(2)));
+
+        // Unmatched quality falls back to preferred default
+        let fallback = select_best_matching_simple_profile(
+            "movie",
+            &[ProfileMatchFile {
+                release_name: "Old.Movie.1999.SDTV.x264-GRP.mkv",
+                quality_tier: Some("SDTV"),
+                size_bytes: Some(700_000_000),
+                runtime_mins: Some(90),
+                original_language: Some("en"),
+            }],
+            &profiles,
+            &ruleset,
+            &[],
+            Some(QualityProfileId::new(1)),
+        );
+        assert_eq!(fallback, Some(QualityProfileId::new(1)));
     }
 
     #[test]

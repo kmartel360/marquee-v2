@@ -17,7 +17,7 @@ import type { MinimumAvailability, MonitorPreset } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { useJobsStore } from '@/stores/jobs';
 
-type ScanProfileMode = 'none' | 'library_default' | 'explicit';
+type ScanProfileMode = 'none' | 'library_default' | 'explicit' | 'best_match';
 
 const props = withDefaults(
   defineProps<{
@@ -337,6 +337,7 @@ async function submit(): Promise<void> {
             <span class="micro-label">Existing Files on Scan</span>
             <select v-model="form.scan_quality_profile_mode" class="field text-base sm:text-sm">
               <option value="none">Keep existing (do not assign a profile)</option>
+              <option value="best_match">Auto-select best matching Simple profile</option>
               <option value="library_default">Apply library default quality profile</option>
               <option value="explicit">Apply a specific quality profile</option>
             </select>
@@ -361,6 +362,20 @@ async function submit(): Promise<void> {
           <span>
             Existing media discovered on disk is cataloged safely without assigning a quality profile or triggering upgrades.
           </span>
+        </div>
+        <div
+          v-else-if="form.scan_quality_profile_mode === 'best_match'"
+          class="space-y-1 rounded-ui border border-info/40 bg-info-soft px-3 py-2 text-xs text-fg"
+        >
+          <div class="flex items-start gap-2">
+            <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
+            <span>
+              Each discovered title or version is automatically matched to the Simple quality profile that best fits its scanned files (ideal for mixed-quality or multi-version libraries). Falls back to the library default if no Simple profile matches.
+            </span>
+          </div>
+          <p v-if="form.monitor_on_scan" class="pl-5.5 font-medium text-warn">
+            Monitor on Scan is enabled — files below their matched profile's cutoff may be upgraded automatically.
+          </p>
         </div>
         <div
           v-else

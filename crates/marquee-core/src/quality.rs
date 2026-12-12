@@ -498,6 +498,21 @@ impl QualityService {
         Ok(profile_view_to_domain(&view))
     }
 
+    pub async fn list_simple_domain_profiles_for_media_type(
+        &self,
+        media_type: marquee_domain::MediaType,
+    ) -> Result<Vec<QualityProfile>, CoreError> {
+        let conn = self.db.read().conn();
+        let rows = quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::MediaType.eq(media_type.as_str()))
+            .filter(quality_profiles::Column::Mode.eq(ProfileMode::Simple.as_str()))
+            .order_by_asc(quality_profiles::Column::Id)
+            .all(conn)
+            .await?;
+        let views = hydrate_profiles(conn, rows).await?;
+        Ok(views.iter().map(profile_view_to_domain).collect())
+    }
+
     pub async fn create_profile(
         &self,
         input: SaveQualityProfileInput,

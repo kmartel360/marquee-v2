@@ -1778,3 +1778,160 @@ async fn routing_rule_blocks_standalone_root_folder_delete_and_counts_tag_usage(
     rt.libraries.delete_root_folder(rf_id).await.unwrap();
 }
 
+#[tokio::test]
+async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_version_targets() {
+    let (dir, rt) = test_runtime().await;
+
+    let make_tiers = |allowed: &[&str]| {
+        marquee_domain::quality::default_all_tiers(false)
+            .into_iter()
+            .map(|mut t| {
+                if allowed.contains(&t.name.as_str()) {
+                    t.allowed = true;
+                }
+                t
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let prof_1080_web = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Simple 1080p WEB".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: make_tiers(&["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p"]),
+            format_scores: BTreeMap::new(),
+            simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    let prof_4k_remux = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Simple 4K Remux".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "Remux-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: make_tiers(&["Remux-2160p", "Bluray-2160p", "WEBDL-2160p", "WEBDL-1080p"]),
+            format_scores: BTreeMap::new(),
+            simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Advanced profile that also accepts Remux-2160p — must be ignored by BestMatch
+    let _prof_advanced = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Advanced 4K Remux".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Remux-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: make_tiers(&["Remux-2160p"]),
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let root = dir.path().join("movies-best-match");
+    let v1080_dir = root.join("Dune (2021) [1080p]");
+    let v4k_dir = root.join("Dune (2021) [2160p]");
+    std::fs::create_dir_all(&v1080_dir).unwrap();
+    std::fs::create_dir_all(&v4k_dir).unwrap();
+    std::fs::write(
+        v1080_dir.join("Dune.2021.1080p.WEBRip.DDP5.1.H.264-GRP.mkv"),
+        vec![0u8; 4096],
+    )
+    .unwrap();
+    std::fs::write(
+        v4k_dir.join("Dune.2021.2160p.UHD.BluRay.REMUX.TrueHD.Atmos-FraMeSToR.mkv"),
+        vec![0u8; 4096],
+    )
+    .unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Best Match Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::BestMatch,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let report = rt
+        .scanner
+        .scan_library(
+            lib.id,
+            ScanOptions {
+                force_reprobe: false,
+                prune_missing: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.items_discovered, 2);
+
+    let targets = rt
+        .targets
+        .list_targets(
+            marquee_core::TargetListFilter {
+                library_id: Some(lib.id),
+                ..Default::default()
+            },
+            marquee_core::PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(targets.items.len(), 2);
+
+    let t1080 = targets
+        .items
+        .iter()
+        .find(|t| t.folder_path.contains("1080p"))
+        .expect("1080p target");
+    let t4k = targets
+        .items
+        .iter()
+        .find(|t| t.folder_path.contains("2160p"))
+        .expect("4K target");
+
+    assert_eq!(t1080.quality_profile_id, Some(prof_1080_web.id));
+    assert!(t1080.cutoff_met);
+    assert_eq!(t4k.quality_profile_id, Some(prof_4k_remux.id));
+    assert!(t4k.cutoff_met);
+}
+
+

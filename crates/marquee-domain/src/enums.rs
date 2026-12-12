@@ -98,6 +98,7 @@ define_str_enum!(ScanProfileMode, "scan_quality_profile_mode" {
     None => "none",
     LibraryDefault => "library_default",
     Explicit => "explicit",
+    BestMatch => "best_match",
 });
 
 define_str_enum!(SourceKind, "source_kind" {

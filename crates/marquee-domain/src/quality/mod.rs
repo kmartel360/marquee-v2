@@ -14,9 +14,10 @@ use crate::{CustomFormatId, QualityProfileId};
 pub use compiled::CompiledRuleset;
 pub use release_profiles::ReleaseProfileRule;
 pub use scorer::{
-    MatchedFormat, ReleaseEvaluation, ScoreContext, UpgradeDecision, is_upgrade,
+    MatchedFormat, ProfileMatchFile, ReleaseEvaluation, ScoreContext, UpgradeDecision, is_upgrade,
     matches_custom_format, matches_custom_format_with_context, normalize_language_code_or_name,
     score_release, score_release_with_bad_groups, score_release_with_context,
+    select_best_matching_simple_profile,
 };
 pub use simple::{
     AnimeSimplePreset, BadGroupsFeed, FALLBACK_BAD_GROUPS, SimpleProfileConfig,

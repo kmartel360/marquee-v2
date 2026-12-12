@@ -46,7 +46,7 @@ use crate::media_fs::{
 };
 use crate::quality::QualityService;
 use crate::settings::SettingsService;
-use crate::targets::{CreateVersionTargetInput, TargetService};
+use crate::targets::{CreateVersionTargetInput, TargetService, UpdateVersionTargetInput};
 
 pub const JOB_LIBRARY_SCAN: &str = "library_scan";
 pub const JOB_LIBRARY_RESCAN: &str = "library_rescan";
@@ -1031,11 +1031,22 @@ impl ScannerService {
             MinimumAvailability::from_str(&library.default_minimum_availability)
                 .unwrap_or(MinimumAvailability::Released);
         let resolved_scan_profile_id = match scan_profile_mode {
-            ScanProfileMode::None => None,
+            ScanProfileMode::None | ScanProfileMode::BestMatch => None,
             ScanProfileMode::LibraryDefault => {
                 library.default_quality_profile_id.map(QualityProfileId::new)
             }
             ScanProfileMode::Explicit => library.scan_quality_profile_id.map(QualityProfileId::new),
+        };
+        let best_match_ctx = if scan_profile_mode == ScanProfileMode::BestMatch {
+            let simple_profiles = self
+                .quality
+                .list_simple_domain_profiles_for_media_type(media_type)
+                .await?;
+            let ruleset = self.quality.compiled_ruleset().await?;
+            let bad_groups = self.quality.active_bad_groups().await;
+            Some((simple_profiles, ruleset, bad_groups))
+        } else {
+            None
         };
 
         let cfg = load_media_management_config(&self.config_store).await?;
@@ -1488,6 +1499,86 @@ impl ScannerService {
                                     "Unmapped video file in target {}: {}",
                                     target_report.target_id, unmapped
                                 ));
+                            }
+
+                            if let Some((ref simple_profiles, ref ruleset, ref bad_groups)) =
+                                best_match_ctx
+                            {
+                                let (scanned_files, item_meta) = {
+                                    let conn = self.db.read().conn();
+                                    let files = media_files::Entity::find()
+                                        .filter(
+                                            media_files::Column::VersionTargetId
+                                                .eq(created_target.summary.id.as_i64()),
+                                        )
+                                        .all(conn)
+                                        .await
+                                        .unwrap_or_default();
+                                    let item = media_items::Entity::find_by_id(media_item_id.as_i64())
+                                        .one(conn)
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                    (files, item)
+                                };
+                                let runtime_mins =
+                                    item_meta.as_ref().and_then(|m| m.runtime_mins);
+                                let original_language = item_meta
+                                    .as_ref()
+                                    .and_then(|m| m.original_language.as_deref());
+                                let match_files: Vec<marquee_domain::quality::ProfileMatchFile<'_>> =
+                                    scanned_files
+                                        .iter()
+                                        .map(|f| {
+                                            let name = f
+                                                .original_filename
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or(&f.relative_path);
+                                            marquee_domain::quality::ProfileMatchFile {
+                                                release_name: name,
+                                                quality_tier: f.quality_tier.as_deref(),
+                                                size_bytes: u64::try_from(f.size_bytes)
+                                                    .ok()
+                                                    .filter(|&s| s > 0),
+                                                runtime_mins,
+                                                original_language,
+                                            }
+                                        })
+                                        .collect();
+
+                                if let Some(matched_pid) =
+                                    marquee_domain::quality::select_best_matching_simple_profile(
+                                        media_type.as_str(),
+                                        &match_files,
+                                        simple_profiles,
+                                        ruleset,
+                                        bad_groups,
+                                        library.default_quality_profile_id.map(QualityProfileId::new),
+                                    )
+                                    && let Err(err) = self
+                                        .targets
+                                        .update_target(
+                                            created_target.summary.id,
+                                            UpdateVersionTargetInput {
+                                                quality_profile_id: Some(Some(matched_pid)),
+                                                ..Default::default()
+                                            },
+                                        )
+                                        .await
+                                {
+                                    tracing::warn!(
+                                        library_id = library.id,
+                                        target_id = %created_target.summary.id,
+                                        profile_id = %matched_pid,
+                                        error = %err,
+                                        "failed assigning best-match simple quality profile"
+                                    );
+                                    report.warnings.push(format!(
+                                        "Failed assigning best-match profile to target {}: {err}",
+                                        created_target.summary.id
+                                    ));
+                                }
                             }
                         }
                         Err(err) => {

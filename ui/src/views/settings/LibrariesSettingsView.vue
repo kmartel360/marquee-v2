@@ -151,6 +151,7 @@ function profileName(profileId: number | string | null | undefined): string {
 
 function scanProfileLabel(lib: LibraryResponse): string {
   if (lib.scan_quality_profile_mode === 'none') return 'Scan: Keep Existing';
+  if (lib.scan_quality_profile_mode === 'best_match') return 'Scan: Best Match (Simple)';
   if (lib.scan_quality_profile_mode === 'explicit' && lib.scan_quality_profile_id != null) {
     return `Scan: ${profileName(lib.scan_quality_profile_id)}`;
   }

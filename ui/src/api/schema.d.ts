@@ -5403,7 +5403,7 @@ export interface components {
             rules?: components["schemas"]["VirtualLibraryRulesDto"];
         };
         /** @enum {string} */
-        ScanProfileMode: "none" | "library_default" | "explicit";
+        ScanProfileMode: "none" | "library_default" | "explicit" | "best_match";
         ScrubberBucketResponse: {
             /** Format: int64 */
             count: number;

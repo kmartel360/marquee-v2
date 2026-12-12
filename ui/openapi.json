@@ -21329,7 +21329,8 @@
         "enum": [
           "none",
           "library_default",
-          "explicit"
+          "explicit",
+          "best_match"
         ]
       },
       "ScrubberBucketResponse": {

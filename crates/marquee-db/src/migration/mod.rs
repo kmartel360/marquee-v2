@@ -2,6 +2,7 @@ pub use sea_orm_migration::prelude::*;
 
 mod m20260101_000001_v2_initial;
 mod m20261215_000002_library_routing;
+mod m20261216_000003_scan_profile_best_match;
 
 pub struct Migrator;
 
@@ -11,6 +12,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20260101_000001_v2_initial::Migration),
             Box::new(m20261215_000002_library_routing::Migration),
+            Box::new(m20261216_000003_scan_profile_best_match::Migration),
         ]
     }
 }
