@@ -13,9 +13,11 @@ use sea_orm::{
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use marquee_db::{DbPools, entities::outbox_events};
 use marquee_domain::{OutboxEventId, OutboxState};
+use marquee_integrations::http::redact_secrets_in_text;
 
 use crate::error::CoreError;
 use crate::runtime::AppRuntime;
@@ -378,18 +380,27 @@ impl OutboxDispatcher {
                 }
             }
 
-            let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
-            let res = match AssertUnwindSafe(handler.dispatch(&row.topic, &payload))
-                .catch_unwind()
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(anyhow::anyhow!("outbox handler panicked")),
-            };
             let row_id = row.id;
             let expected_attempts = row.attempts;
             let expected_lease = current_lease_until;
             let next_attempts = row.attempts + 1;
+            let span = tracing::info_span!(
+                "outbox_dispatch",
+                outbox_id = row_id,
+                topic = %row.topic,
+                attempt = next_attempts,
+            );
+
+            let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+            let res = match AssertUnwindSafe(
+                handler.dispatch(&row.topic, &payload).instrument(span.clone()),
+            )
+            .catch_unwind()
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("outbox handler panicked")),
+            };
 
             match res {
                 Ok(()) => {
@@ -441,10 +452,26 @@ impl OutboxDispatcher {
                 }
                 Err(err) => {
                     let is_dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
-                    let err_str = err.to_string();
+                    let err_str = redact_secrets_in_text(&err.to_string());
                     let exp = (next_attempts - 1).clamp(0, 6) as u32;
                     let backoff_secs = 5i64 * (1i64 << exp);
                     let next_attempt_at = (Utc::now() + Duration::seconds(backoff_secs)).fixed_offset();
+
+                    span.in_scope(|| {
+                        if is_dead {
+                            tracing::error!(
+                                error = %err_str,
+                                max_attempts = MAX_OUTBOX_ATTEMPTS,
+                                "outbox event dead-lettered after exhausting retries"
+                            );
+                        } else {
+                            tracing::warn!(
+                                error = %err_str,
+                                backoff_secs,
+                                "outbox event dispatch failed; scheduling retry"
+                            );
+                        }
+                    });
 
                     let update_res = self
                         .db

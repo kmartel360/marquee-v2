@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use marquee_db::{
     DbPools, PageRequest, Paginated,
@@ -778,13 +779,22 @@ impl JobEngine {
             last_progress_emit: Arc::new(Mutex::new(None)),
         };
 
-        let exec_handle = tokio::spawn(async move {
-            if let Some(handler) = custom_handler {
-                handler.handle(ctx).await
-            } else {
-                run_builtin_job(ctx).await
+        let job_span = tracing::info_span!(
+            "job_run",
+            job_id = %job_id,
+            kind = %kind,
+            attempt = job_attempt,
+        );
+        let exec_handle = tokio::spawn(
+            async move {
+                if let Some(handler) = custom_handler {
+                    handler.handle(ctx).await
+                } else {
+                    run_builtin_job(ctx).await
+                }
             }
-        });
+            .instrument(job_span),
+        );
 
         let outcome = match exec_handle.await {
             Ok(res) => res,

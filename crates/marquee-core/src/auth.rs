@@ -1332,5 +1332,23 @@ pub(crate) async fn record_audit_tx(
     }
     .insert(tx)
     .await?;
+
+    if event_type.ends_with("_failed") {
+        tracing::warn!(
+            event_type,
+            user_id = user_id.unwrap_or("-"),
+            provider = provider.unwrap_or("-"),
+            ip = ip_address.unwrap_or("-"),
+            "security audit event"
+        );
+    } else {
+        tracing::info!(
+            event_type,
+            user_id = user_id.unwrap_or("-"),
+            provider = provider.unwrap_or("-"),
+            ip = ip_address.unwrap_or("-"),
+            "security audit event"
+        );
+    }
     Ok(())
 }

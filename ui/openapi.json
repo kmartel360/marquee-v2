@@ -4822,6 +4822,58 @@
         ]
       }
     },
+    "/api/v1/logs/files/{filename}/download": {
+      "get": {
+        "tags": [
+          "Logs"
+        ],
+        "operationId": "download_log_file",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "description": "Log filename",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download secret-redacted log file",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/logs/tail": {
       "get": {
         "tags": [

@@ -82,7 +82,7 @@ async fn run_server() -> Result<()> {
     ));
 
     // Apply persisted log_level from General Settings unless RUST_LOG explicitly overrides it.
-    if std::env::var_os("RUST_LOG").is_none()
+    if !marquee_server::logging::is_rust_log_overridden()
         && let Ok(general) = runtime.settings.get_general().await
     {
         marquee_server::logging::apply_log_level(&general.log_level);

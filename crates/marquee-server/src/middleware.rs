@@ -195,6 +195,11 @@ pub async fn auth_rate_limit_middleware(
     let client_ip = req_ctx.as_ref().and_then(|ctx| ctx.client_ip);
 
     if !limiter.check(client_ip).await {
+        tracing::warn!(
+            client_ip = ?client_ip,
+            path = %req.uri().path(),
+            "authentication rate limit exceeded"
+        );
         if let Some(state) = state {
             let method = req.method().as_str().to_string();
             let path = req.uri().path().to_string();
@@ -345,6 +350,7 @@ async fn reject_csrf(
             }),
         )
         .await;
+    tracing::warn!(path, reason, detail = %message, "CSRF guard rejected request");
     ApiError::Forbidden(message).into_response()
 }
 
@@ -550,8 +556,20 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                 .ok()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ApiError::Unauthorized("Invalid API key".to_string()))?;
-            let principal = state.runtime.auth.authenticate_api_key(raw).await?;
+                .ok_or_else(|| {
+                    tracing::warn!(auth_source = "x-api-key", "rejected empty or invalid API key header");
+                    ApiError::Unauthorized("Invalid API key".to_string())
+                })?;
+            let principal = state
+                .runtime
+                .auth
+                .authenticate_api_key(raw)
+                .await
+                .inspect_err(|_| {
+                    tracing::warn!(auth_source = "x-api-key", "API key authentication failed");
+                })?;
+            tracing::Span::current()
+                .record("user_id", tracing::field::display(&principal.user_id));
             record_actor_slot(parts, &principal);
             return Ok(Self(principal));
         }
@@ -565,9 +583,19 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         {
             let token = trimmed[7..].trim();
             if token.is_empty() {
+                tracing::warn!(auth_source = "bearer", "rejected empty Bearer token");
                 return Err(ApiError::Unauthorized("Invalid Bearer token".to_string()));
             }
-            let principal = state.runtime.auth.authenticate_api_key(token).await?;
+            let principal = state
+                .runtime
+                .auth
+                .authenticate_api_key(token)
+                .await
+                .inspect_err(|_| {
+                    tracing::warn!(auth_source = "bearer", "Bearer token authentication failed");
+                })?;
+            tracing::Span::current()
+                .record("user_id", tracing::field::display(&principal.user_id));
             record_actor_slot(parts, &principal);
             return Ok(Self(principal));
         }
@@ -580,7 +608,12 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
             .runtime
             .auth
             .authenticate_session(cookie.value())
-            .await?;
+            .await
+            .inspect_err(|_| {
+                tracing::debug!(auth_source = "cookie", "session cookie authentication failed");
+            })?;
+        tracing::Span::current()
+            .record("user_id", tracing::field::display(&principal.user_id));
         record_actor_slot(parts, &principal);
         Ok(Self(principal))
     }

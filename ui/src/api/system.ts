@@ -101,6 +101,11 @@ export function tailLogs(query?: LogTailQuery, signal?: AbortSignal): Promise<Lo
   return api.get('/api/v1/logs/tail', { query, signal });
 }
 
+/** Direct download URL for a full secret-redacted log file (respects PUBLIC_URL subpath). */
+export function logFileDownloadUrl(filename: string): string {
+  return apiUrl(`/api/v1/logs/files/${encodeURIComponent(filename)}/download`);
+}
+
 // ── Jobs & schedules ─────────────────────────────────────────────────────
 
 export function listJobs(query?: JobListQuery, signal?: AbortSignal): Promise<JobPage> {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
@@ -14,7 +14,8 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
-use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer, trace::TraceLayer};
+use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer};
+use tracing::Instrument;
 use utoipa::{
     Modify, OpenApi, ToSchema,
     openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme},
@@ -389,24 +390,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(middleware::from_fn(request_id_middleware))
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(|req: &Request<axum::body::Body>| {
-                    let req_id = req
-                        .headers()
-                        .get(&REQUEST_ID_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("-");
-                    // Log only the path (strip query parameters such as ?apikey=...).
-                    tracing::info_span!(
-                        "http_request",
-                        method = %req.method(),
-                        path = %req.uri().path(),
-                        request_id = %req_id,
-                    )
-                })
-                .on_response(log_http_response),
-        )
+        .layer(middleware::from_fn(http_access_log_middleware))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             proxy_arc.clone(),
@@ -420,18 +404,59 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
     base_scoped.with_state(state).layer(outer_layers)
 }
 
-fn log_http_response<B>(
-    response: &axum::http::Response<B>,
-    latency: Duration,
-    _span: &tracing::Span,
-) {
-    let status = response.status();
-    let latency_ms = latency.as_millis() as u64;
-    if status.is_server_error() {
-        tracing::error!(status = status.as_u16(), latency_ms, "http response");
-    } else if status.is_client_error() {
-        tracing::warn!(status = status.as_u16(), latency_ms, "http response");
-    } else {
-        tracing::info!(status = status.as_u16(), latency_ms, "http response");
+fn is_low_signal_http_path(path: &str) -> bool {
+    if path == "/healthz"
+        || path.ends_with("/healthz")
+        || path == "/api/v1/health"
+        || path.ends_with("/api/v1/health")
+    {
+        return true;
     }
+    // Demote SPA/static asset 2xx/3xx responses to debug; keep API traffic at info.
+    let is_api = path.starts_with("/api/")
+        || path == "/api"
+        || path.contains("/api/v1/")
+        || path.contains("/api/v3/")
+        || path.starts_with("/radarr/api")
+        || path.starts_with("/sonarr/api")
+        || path.starts_with("/arr/");
+    !is_api
+}
+
+async fn http_access_log_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    let req_id = req
+        .headers()
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+    let path = req.uri().path().to_string();
+    // Log only the path (strip query parameters such as ?apikey=...).
+    let span = tracing::info_span!(
+        "http_request",
+        method = %req.method(),
+        path = %path,
+        request_id = %req_id,
+        client_ip = tracing::field::Empty,
+        user_id = tracing::field::Empty,
+    );
+
+    let started = Instant::now();
+    let res = next.run(req).instrument(span.clone()).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = res.status();
+
+    span.in_scope(|| {
+        if status.is_server_error() {
+            tracing::error!(status = status.as_u16(), latency_ms, "http response");
+        } else if status.is_client_error() {
+            tracing::warn!(status = status.as_u16(), latency_ms, "http response");
+        } else if is_low_signal_http_path(&path) {
+            tracing::debug!(status = status.as_u16(), latency_ms, "http response");
+        } else {
+            tracing::info!(status = status.as_u16(), latency_ms, "http response");
+        }
+    });
+
+    res
 }
