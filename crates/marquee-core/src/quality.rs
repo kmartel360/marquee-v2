@@ -1823,7 +1823,7 @@ pub fn profile_view_to_domain(view: &QualityProfileView) -> QualityProfile {
         source: view.source.clone(),
         external_id: view.external_id.clone(),
         simple_config: if view.mode == ProfileMode::Simple {
-            view.simple_config.clone()
+            Some(view.simple_config.clone().unwrap_or_default())
         } else {
             None
         },

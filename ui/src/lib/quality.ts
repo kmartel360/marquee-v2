@@ -79,6 +79,14 @@ export function qualityDisplayLabel(canonical: string): string {
   }
 }
 
+export function qualityProfileOptionLabel(profile: {
+  name: string;
+  mode?: string | null;
+}): string {
+  const modeLabel = profile.mode === 'simple' ? 'Simple' : 'Advanced';
+  return `${profile.name} (${modeLabel})`;
+}
+
 export function formatSizeFromMbMin(mbPerMin: number | null | undefined, mins: number): string {
   if (mbPerMin === null || mbPerMin === undefined) return 'Unlimited';
   const totalMb = mbPerMin * mins;

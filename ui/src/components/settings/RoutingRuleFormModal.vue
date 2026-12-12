@@ -14,6 +14,7 @@ import {
 } from '@/api/routing';
 import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const RESOLUTION_OPTIONS = ['2160p', '1080p', '720p', '480p'] as const;
 const HDR_FORMAT_OPTIONS = ['DV', 'HDR10+', 'HDR10', 'HLG'] as const;
@@ -420,7 +421,7 @@ async function submit(): Promise<void> {
                 "
                 @click="toggleListItem(form.quality_profile_ids, String(prof.id))"
               >
-                {{ prof.name }}
+                {{ qualityProfileOptionLabel(prof) }}
               </button>
             </div>
           </div>

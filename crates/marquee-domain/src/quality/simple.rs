@@ -44,10 +44,28 @@ pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<
     }
 }
 
-/// Apply canonical Simple Lifecycle Mode stage groups to a list of quality tiers.
+/// Apply canonical Simple Lifecycle Mode stage groups to a list of quality tiers and
+/// ensure sibling tiers within any enabled Simple stage are all marked `allowed`.
 pub fn apply_simple_stage_groups(media_type: &str, qualities: &mut [QualityTierConfig]) {
-    for tier in qualities {
+    for tier in qualities.iter_mut() {
         tier.group = simple_stage_group_for_tier(media_type, &tier.name).map(str::to_string);
+    }
+
+    let allowed_groups: Vec<String> = qualities
+        .iter()
+        .filter(|t| t.allowed)
+        .filter_map(|t| t.group.as_deref())
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    if !allowed_groups.is_empty() {
+        for tier in qualities.iter_mut() {
+            if let Some(ref g) = tier.group
+                && allowed_groups.iter().any(|ag| ag == &g.to_ascii_lowercase())
+            {
+                tier.allowed = true;
+            }
+        }
     }
 }
 

@@ -1237,8 +1237,9 @@ async fn simple_profile_stage_groups_seeded_and_backfilled_with_rollup_recompute
     assert_eq!(webdl_group, Some("WEB 1080p"));
     assert_eq!(webrip_group, Some("WEB 1080p"));
 
-    // 2. Simulate a pre-upgrade DB: clear group_name on Watch ASAP, clear backfill sentinel,
-    //    attach a movie target with a 1080p WEBRip file and cutoff_met = false.
+    // 2. Simulate a pre-upgrade DB: clear group_name on Watch ASAP, disallow WEBRip-1080p
+    //    while keeping WEBDL-1080p allowed, clear backfill sentinel, and attach a movie target
+    //    with a 1080p WEBRip file carrying a stale negative custom_format_score and cutoff_met = false.
     let now = Utc::now().fixed_offset();
     let target_id = pools
         .write_tx(|tx| {
@@ -1252,7 +1253,16 @@ async fn simple_profile_stage_groups_seeded_and_backfilled_with_rollup_recompute
                     .filter(quality_profile_items::Column::QualityProfileId.eq(prof_id))
                     .exec(tx)
                     .await?;
-                settings::Entity::delete_by_id("quality.simple_stage_groups_backfilled")
+                quality_profile_items::Entity::update_many()
+                    .col_expr(
+                        quality_profile_items::Column::Allowed,
+                        sea_orm::sea_query::Expr::value(false),
+                    )
+                    .filter(quality_profile_items::Column::QualityProfileId.eq(prof_id))
+                    .filter(quality_profile_items::Column::QualityName.eq("WEBRip-1080p"))
+                    .exec(tx)
+                    .await?;
+                settings::Entity::delete_by_id("quality.simple_stage_groups_v2_backfilled")
                     .exec(tx)
                     .await?;
 
@@ -1316,7 +1326,7 @@ async fn simple_profile_stage_groups_seeded_and_backfilled_with_rollup_recompute
                     resolution: Set(Some("1080p".to_string())),
                     quality_source: Set(Some("WEBRip".to_string())),
                     quality_tier: Set(Some("WEBRip-1080p".to_string())),
-                    custom_format_score: Set(Some(100)),
+                    custom_format_score: Set(Some(-10_000)),
                     discovered_at: Set(now),
                     ..Default::default()
                 }

@@ -209,9 +209,12 @@ pub async fn load_domain_quality_profile_in_tx(
     }
 
     let simple_config = if row.mode.eq_ignore_ascii_case("simple") {
-        row.simple_config_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<SimpleProfileConfig>(s).ok())
+        Some(
+            row.simple_config_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<SimpleProfileConfig>(s).ok())
+                .unwrap_or_default(),
+        )
     } else {
         None
     };

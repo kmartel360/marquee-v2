@@ -22,6 +22,7 @@ import RoutingRuleFormModal from '@/components/settings/RoutingRuleFormModal.vue
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import { listGenres, type GenreResponse, type MediaType } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 import {
   applyRoutingReconcile,
   deleteRoutingRule,
@@ -735,7 +736,7 @@ onMounted(() => {
             <select v-model="simForm.quality_profile_id" class="field text-base sm:text-sm">
               <option value="">None</option>
               <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                {{ p.name }}
+                {{ qualityProfileOptionLabel(p) }}
               </option>
             </select>
           </label>

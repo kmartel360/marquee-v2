@@ -15,6 +15,7 @@ import type { MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
 import type { MinimumAvailability, MonitorPreset } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 import { useJobsStore } from '@/stores/jobs';
 
 type ScanProfileMode = 'none' | 'library_default' | 'explicit' | 'best_match';
@@ -299,7 +300,7 @@ async function submit(): Promise<void> {
           <select v-model="form.default_quality_profile_id" class="field text-base sm:text-sm">
             <option value="">None (choose when adding)</option>
             <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
-              {{ p.name }} ({{ p.mode === 'simple' ? 'Simple' : 'Advanced' }})
+              {{ qualityProfileOptionLabel(p) }}
             </option>
           </select>
         </label>
@@ -348,7 +349,7 @@ async function submit(): Promise<void> {
             <select v-model="form.scan_quality_profile_id" class="field text-base sm:text-sm">
               <option value="">Select profile…</option>
               <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
-                {{ p.name }}
+                {{ qualityProfileOptionLabel(p) }}
               </option>
             </select>
           </label>

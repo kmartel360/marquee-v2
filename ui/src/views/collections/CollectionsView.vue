@@ -32,6 +32,7 @@ import { createTarget, type MinimumAvailability } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { sanitizeFolderName } from '@/lib/format';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -565,7 +566,7 @@ onMounted(() => {
               <select v-model="settingsForm.quality_profile_id" class="field text-base sm:text-sm">
                 <option value="">Library Default</option>
                 <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                  {{ p.name }}
+                  {{ qualityProfileOptionLabel(p) }}
                 </option>
               </select>
             </label>

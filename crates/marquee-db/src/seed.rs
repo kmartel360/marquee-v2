@@ -18,7 +18,7 @@ use crate::entities::{
     roles, settings, version_targets,
 };
 use crate::pools::DbPools;
-use crate::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
+use crate::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 
 const ALL_PERMISSIONS: &[&str] = &[
     "library.view",
@@ -151,7 +151,7 @@ pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
 
 const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
-const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_backfilled";
+const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_v2_backfilled";
 
 async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
     if settings::Entity::find_by_id(KEY_BUILTIN_QUALITY_SEEDED)
@@ -555,8 +555,9 @@ async fn insert_seeded_profile_tx(
 }
 
 /// One-time idempotent backfill that assigns canonical Simple stage groups (e.g., `"WEB 1080p"`,
-/// `"WEB 2160p"`, `"720p HD"` / `"WEB 720p"`, `"SD / HDTV"`, `"Bluray 1080p"`, `"Bluray 2160p"`)
-/// to any existing `mode = 'simple'` quality profiles and recomputes rollups for their targets.
+/// `"WEB 2160p"`, `"720p HD"` / `"WEB 720p"`, `"SD / HDTV"`, `"Bluray 1080p"`, `"Bluray 2160p"`),
+/// propagates `allowed = true` across sibling tiers within each enabled Simple stage, and
+/// rescores + recomputes rollups for targets attached to any `mode = 'simple'` quality profile.
 async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) -> Result<()> {
     if settings::Entity::find_by_id(KEY_SIMPLE_STAGE_GROUPS_BACKFILLED)
         .one(tx)
@@ -577,32 +578,44 @@ async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) -> Result<(
             .filter(quality_profile_items::Column::QualityProfileId.eq(prof.id))
             .all(tx)
             .await?;
-        let mut changed = false;
+
+        let allowed_groups: Vec<String> = items
+            .iter()
+            .filter(|item| item.allowed)
+            .filter_map(|item| simple_stage_group_for_tier(&prof.media_type, &item.quality_name))
+            .map(str::to_ascii_lowercase)
+            .collect();
+
         for item in items {
-            let expected =
+            let expected_group =
                 simple_stage_group_for_tier(&prof.media_type, &item.quality_name).map(str::to_string);
-            if item.group_name != expected {
+            let expected_allowed = item.allowed
+                || expected_group
+                    .as_deref()
+                    .is_some_and(|g| allowed_groups.iter().any(|ag| ag == &g.to_ascii_lowercase()));
+
+            if item.group_name != expected_group || item.allowed != expected_allowed {
                 let mut active: quality_profile_items::ActiveModel = item.into();
-                active.group_name = Set(expected);
+                active.group_name = Set(expected_group);
+                active.allowed = Set(expected_allowed);
                 active.update(tx).await?;
-                changed = true;
             }
         }
 
-        if changed
-            && let Some(domain_prof) =
-                load_domain_quality_profile_in_tx(tx, QualityProfileId::new(prof.id)).await?
+        if let Some(domain_prof) =
+            load_domain_quality_profile_in_tx(tx, QualityProfileId::new(prof.id)).await?
         {
             let targets = version_targets::Entity::find()
                 .filter(version_targets::Column::QualityProfileId.eq(prof.id))
                 .all(tx)
                 .await?;
             for target in targets {
-                recompute_target_rollups(
+                recompute_target_rollups_with_options(
                     tx,
                     VersionTargetId::new(target.id),
                     Some(&domain_prof),
                     Some(&empty_ruleset),
+                    true,
                 )
                 .await?;
             }

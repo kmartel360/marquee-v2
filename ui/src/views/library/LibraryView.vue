@@ -37,6 +37,7 @@ import { listTags, type TagResponse } from '@/api/tags';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatNumber } from '@/lib/format';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -653,7 +654,7 @@ onMounted(async () => {
             >
               <option value="">All Profiles</option>
               <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                {{ p.name }}
+                {{ qualityProfileOptionLabel(p) }}
               </option>
             </select>
           </div>

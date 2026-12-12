@@ -1211,6 +1211,23 @@ mod tests {
 
     #[test]
     fn simple_stage_groups_prevent_webrip_cutoff_churn_while_preferring_webdl() {
+        // Even if only WEBDL-1080p was initially allowed, apply_simple_stage_groups must
+        // allow sibling WEBRip-1080p in the same "WEB 1080p" stage.
+        let mut partial = default_all_tiers(false);
+        for t in &mut partial {
+            if t.name == "WEBDL-1080p" {
+                t.allowed = true;
+            }
+        }
+        apply_simple_stage_groups("movie", &mut partial);
+        assert!(
+            partial
+                .iter()
+                .find(|t| t.name == "WEBRip-1080p")
+                .is_some_and(|t| t.allowed),
+            "sibling WEBRip-1080p must be allowed when WEBDL-1080p is allowed in Simple mode"
+        );
+
         let mut qualities = default_all_tiers(true);
         apply_simple_stage_groups("movie", &mut qualities);
 

@@ -398,6 +398,16 @@ function toDraft(p: QualityProfileResponse): DraftState {
     for (const q of existingQualities) {
       q.group = stageGroupForTier(stages, q.name);
     }
+    const allowedGroups = new Set(
+      existingQualities
+        .filter((q) => q.allowed && q.group)
+        .map((q) => q.group!.toLowerCase()),
+    );
+    for (const q of existingQualities) {
+      if (q.group && allowedGroups.has(q.group.toLowerCase())) {
+        q.allowed = true;
+      }
+    }
   }
   const simpleCfg = p.simple_config
     ? {

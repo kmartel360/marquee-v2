@@ -20,6 +20,7 @@ import {
 } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { sanitizeFolderName } from '@/lib/format';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const props = withDefaults(
   defineProps<{
@@ -703,7 +704,7 @@ watch(chosenLibraryId, () => {
                     >
                       <option value="">Library Default</option>
                       <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                        {{ p.name }}
+                        {{ qualityProfileOptionLabel(p) }}
                       </option>
                     </select>
                   </div>
@@ -752,7 +753,7 @@ watch(chosenLibraryId, () => {
               >
                 <option value="">Library Default</option>
                 <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                  {{ p.name }}
+                  {{ qualityProfileOptionLabel(p) }}
                 </option>
               </select>
             </div>

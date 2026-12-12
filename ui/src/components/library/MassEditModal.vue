@@ -7,6 +7,7 @@ import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality'
 import { listTags, type TagResponse } from '@/api/tags';
 import { bulkEditTargets, deleteTarget, type MinimumAvailability } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const props = defineProps<{
   open: boolean;
@@ -171,7 +172,7 @@ watch(
           >
             <option value="">No Change</option>
             <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-              {{ p.name }}
+              {{ qualityProfileOptionLabel(p) }}
             </option>
           </select>
         </div>

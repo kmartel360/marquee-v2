@@ -36,6 +36,7 @@ import { cancelJob } from '@/api/system';
 import { createTag, deleteTag, listTags, type TagResponse } from '@/api/tags';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 import { isScanJobKind, useJobsStore, type TrackedJob } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
@@ -824,7 +825,7 @@ onMounted(() => {
               :class="vlibForm.quality_profile_ids.includes(Number(p.id)) ? 'border-accent bg-accent text-accent-fg font-semibold' : 'border-border bg-bg text-muted hover:text-fg'"
               @click="toggleNum(vlibForm.quality_profile_ids, Number(p.id))"
             >
-              {{ p.name }}
+              {{ qualityProfileOptionLabel(p) }}
             </button>
           </div>
         </div>

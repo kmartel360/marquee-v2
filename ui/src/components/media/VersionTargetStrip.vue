@@ -20,6 +20,7 @@ import { type LifecycleTone } from '@/components/primitives/types';
 import type { LibraryResponse } from '@/api/libraries';
 import type { MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
+import { qualityProfileOptionLabel } from '@/lib/quality';
 import {
   evaluateRouting,
   type EvaluateRoutingResponse,
@@ -595,7 +596,7 @@ async function toggleActiveMonitor(): Promise<void> {
             <select v-model="form.quality_profile_id" class="field text-base sm:text-sm">
               <option value="">None</option>
               <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                {{ p.name }}
+                {{ qualityProfileOptionLabel(p) }}
               </option>
             </select>
           </label>
