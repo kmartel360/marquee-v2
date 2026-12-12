@@ -1,0 +1,676 @@
+<script setup lang="ts">
+import { Check, HardDrive, Loader2, RefreshCw, ShieldAlert, X } from 'lucide-vue-next';
+import { computed, onMounted, ref } from 'vue';
+import {
+  applyQualitySizePreset,
+  getBadGroupsFeed,
+  listAnimePresets,
+  refreshBadGroupsFeed,
+  updateBadGroupsFeed,
+  type AnimeSimplePreset,
+  type BadGroupsFeed,
+  type QualityDefinitionResponse,
+} from '@/api/quality';
+import { ApiClientError } from '@/lib/api';
+import { formatRelative } from '@/lib/format';
+import { formatSizeFromMbMin } from '@/lib/quality';
+import {
+  MOVIE_STAGES,
+  SIZE_STRATEGY_PRESETS,
+  TV_STAGES,
+  defaultSimpleConfig,
+  detectActiveSizeStrategy,
+  stageIndexForTier,
+  type DraftState,
+  type LifecycleStage,
+  type SizeStrategyKey,
+} from './presets';
+
+const props = defineProps<{
+  draft: DraftState;
+  definitions: QualityDefinitionResponse[];
+}>();
+
+const emit = defineEmits<{
+  dirty: [];
+  resimulate: [];
+  openSizeLimits: [];
+  definitionsUpdated: [definitions: QualityDefinitionResponse[]];
+  notify: [message: string];
+  error: [message: string];
+}>();
+
+const applyingSizePreset = ref<string | null>(null);
+const badGroupsFeed = ref<BadGroupsFeed>({
+  source: 'trash',
+  custom_url: null,
+  groups: [],
+  last_synced_at: null,
+  last_error: null,
+});
+const badGroupsSource = ref('trash');
+const badGroupsCustomUrl = ref('');
+const refreshingBadGroups = ref(false);
+const animePresets = ref<AnimeSimplePreset[]>([]);
+const avoidGroupInput = ref('');
+const preferGroupInput = ref('');
+
+const activeSizeStrategy = computed(() => detectActiveSizeStrategy(props.definitions));
+
+const isTvProfile = computed(
+  () => props.draft.media_type === 'series' || props.draft.media_type === 'anime',
+);
+
+const activeStages = computed(() => (isTvProfile.value ? TV_STAGES : MOVIE_STAGES));
+
+const lifecycleRuntimeBasis = computed(() => {
+  const mt = props.draft.media_type ?? 'movie';
+  if (mt === 'anime') return { mins: 24, label: '24m anime episode' };
+  if (mt === 'series') return { mins: 45, label: '45m episode' };
+  return { mins: 120, label: '2h movie' };
+});
+
+function stageSizeRange(stage: LifecycleStage): string | null {
+  const def = props.definitions.find(
+    (d) => d.quality_name.toLowerCase() === stage.canonical.toLowerCase(),
+  );
+  if (!def) return null;
+  const { mins } = lifecycleRuntimeBasis.value;
+  const minStr = formatSizeFromMbMin(def.min_mb_per_min, mins);
+  if (def.max_mb_per_min === null || def.max_mb_per_min === undefined) {
+    return `${minStr}+`;
+  }
+  const maxStr = formatSizeFromMbMin(def.max_mb_per_min, mins);
+  return `${minStr} – ${maxStr}`;
+}
+
+async function handleApplySizeStrategy(presetKey: SizeStrategyKey): Promise<void> {
+  if (applyingSizePreset.value) return;
+  applyingSizePreset.value = presetKey;
+  try {
+    const updated = await applyQualitySizePreset({ preset: presetKey });
+    emit('definitionsUpdated', updated);
+    const label = SIZE_STRATEGY_PRESETS.find((p) => p.key === presetKey)?.name ?? presetKey;
+    emit('notify', `Applied "${label}" global size strategy.`);
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to apply size strategy.');
+  } finally {
+    applyingSizePreset.value = null;
+  }
+}
+
+function isStageAllowed(stage: LifecycleStage): boolean {
+  const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
+  return props.draft.qualities.some((q) => q.allowed && tierSet.has(q.name.toLowerCase()));
+}
+
+const allowedStages = computed(() => activeStages.value.filter((s) => isStageAllowed(s)));
+
+const currentTargetStageId = computed(() => {
+  const idx = stageIndexForTier(activeStages.value, props.draft.cutoff_quality);
+  const candidate = activeStages.value[idx];
+  if (candidate && isStageAllowed(candidate)) return candidate.id;
+  const fallback = allowedStages.value[allowedStages.value.length - 1];
+  return fallback?.id ?? candidate?.id ?? activeStages.value[0].id;
+});
+
+function applyLifecycleRange(startStageId: string, targetStageId: string): void {
+  const stages = activeStages.value;
+  let sIdx = stages.findIndex((s) => s.id === startStageId);
+  let tIdx = stages.findIndex((s) => s.id === targetStageId);
+  if (sIdx < 0) sIdx = 0;
+  if (tIdx < 0) tIdx = stages.length - 1;
+  if (sIdx > tIdx) tIdx = sIdx;
+
+  const allowedSet = new Set<string>();
+  for (let i = sIdx; i <= tIdx; i++) {
+    for (const tier of stages[i].tiers) allowedSet.add(tier.toLowerCase());
+  }
+  props.draft.qualities = props.draft.qualities.map((q) => ({
+    ...q,
+    allowed: allowedSet.has(q.name.toLowerCase()),
+  }));
+  props.draft.cutoff_quality = stages[tIdx].canonical;
+  emit('dirty');
+}
+
+function stageState(stageId: string): 'blocked' | 'allowed' | 'target' | 'single' {
+  const stage = activeStages.value.find((s) => s.id === stageId);
+  if (!stage || !isStageAllowed(stage)) return 'blocked';
+  if (allowedStages.value.length === 1) return 'single';
+  if (stageId === currentTargetStageId.value) return 'target';
+  return 'allowed';
+}
+
+function onStagePillClick(stageId: string): void {
+  const stages = activeStages.value;
+  const idx = stages.findIndex((s) => s.id === stageId);
+  if (idx < 0) return;
+  const stage = stages[idx];
+  const currentlyAllowed = isStageAllowed(stage);
+  const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
+
+  if (currentlyAllowed) {
+    // Keep at least one quality stage allowed
+    if (allowedStages.value.length <= 1) return;
+    const wasTarget = stageId === currentTargetStageId.value;
+    props.draft.qualities = props.draft.qualities.map((q) =>
+      tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: false } : q,
+    );
+    if (wasTarget) {
+      const remaining = stages.filter((s) => s.id !== stageId && isStageAllowed(s));
+      const nextTarget = remaining[remaining.length - 1];
+      if (nextTarget) props.draft.cutoff_quality = nextTarget.canonical;
+    }
+  } else {
+    const prevTargetIdx = stages.findIndex((s) => s.id === currentTargetStageId.value);
+    const hadAnyAllowed = allowedStages.value.length > 0;
+    props.draft.qualities = props.draft.qualities.map((q) =>
+      tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: true } : q,
+    );
+    if (!hadAnyAllowed || idx > prevTargetIdx) {
+      props.draft.cutoff_quality = stage.canonical;
+    }
+  }
+  emit('dirty');
+}
+
+function setTargetStage(stageId: string): void {
+  const stage = activeStages.value.find((s) => s.id === stageId);
+  if (!stage) return;
+  const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
+  props.draft.qualities = props.draft.qualities.map((q) =>
+    tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: true } : q,
+  );
+  props.draft.cutoff_quality = stage.canonical;
+  emit('dirty');
+}
+
+function applyAnimePreset(preset: AnimeSimplePreset): void {
+  props.draft.simple_config = {
+    ...defaultSimpleConfig(true),
+    ...preset.config,
+    avoid_groups: [...(preset.config.avoid_groups ?? [])],
+    prefer_groups: [...(preset.config.prefer_groups ?? [])],
+  };
+  props.draft.upgrade_allowed = true;
+  const targetStageId = preset.recommended_cutoff === 'Bluray-1080p' ? '1080p_bluray' : '1080p_web';
+  applyLifecycleRange('1080p_web', targetStageId);
+}
+
+function addGroupChip(listKey: 'avoid_groups' | 'prefer_groups'): void {
+  const raw = listKey === 'avoid_groups' ? avoidGroupInput.value : preferGroupInput.value;
+  const entries = raw
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!entries.length) return;
+  const list = props.draft.simple_config[listKey];
+  for (const name of entries) {
+    if (!list.some((g) => g.toLowerCase() === name.toLowerCase())) {
+      list.push(name);
+    }
+  }
+  if (listKey === 'avoid_groups') avoidGroupInput.value = '';
+  else preferGroupInput.value = '';
+  emit('dirty');
+}
+
+function removeGroupChip(listKey: 'avoid_groups' | 'prefer_groups', name: string): void {
+  props.draft.simple_config[listKey] = props.draft.simple_config[listKey].filter((g) => g !== name);
+  emit('dirty');
+}
+
+async function loadBadGroups(): Promise<void> {
+  try {
+    const feed = await getBadGroupsFeed();
+    badGroupsFeed.value = feed;
+    badGroupsSource.value = feed.source || 'trash';
+    badGroupsCustomUrl.value = feed.custom_url ?? '';
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function saveAndRefreshBadGroups(): Promise<void> {
+  refreshingBadGroups.value = true;
+  try {
+    const feed = await updateBadGroupsFeed({
+      source: badGroupsSource.value,
+      custom_url: badGroupsSource.value === 'custom' ? badGroupsCustomUrl.value.trim() || null : null,
+      refresh: true,
+    });
+    badGroupsFeed.value = feed;
+    if (feed.last_error) emit('error', `Blocklist sync warning: ${feed.last_error}`);
+    else emit('notify', `Synced ${feed.groups.length} community bad release groups.`);
+    emit('resimulate');
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to update bad-groups feed.');
+  } finally {
+    refreshingBadGroups.value = false;
+  }
+}
+
+async function onBadGroupsSourceChange(): Promise<void> {
+  if (badGroupsSource.value === 'custom' && !badGroupsCustomUrl.value.trim()) return;
+  await saveAndRefreshBadGroups();
+}
+
+async function refreshBadGroupsNow(): Promise<void> {
+  refreshingBadGroups.value = true;
+  try {
+    const feed = await refreshBadGroupsFeed();
+    badGroupsFeed.value = feed;
+    if (feed.last_error) emit('error', `Blocklist sync warning: ${feed.last_error}`);
+    else emit('notify', `Refreshed ${feed.groups.length} community bad release groups.`);
+    emit('resimulate');
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to refresh bad-groups feed.');
+  } finally {
+    refreshingBadGroups.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadBadGroups();
+  void listAnimePresets()
+    .then((list) => {
+      animePresets.value = list;
+    })
+    .catch(() => {});
+});
+</script>
+
+<template>
+  <!-- Step 1: Global Size Strategy -->
+  <div class="plate">
+    <div class="plate-header flex-wrap gap-2">
+      <div class="flex items-center gap-2">
+        <span class="chip">STEP 1</span>
+        <HardDrive class="h-3.5 w-3.5 text-muted" />
+        <span class="micro-label">GLOBAL SIZE STRATEGY</span>
+        <span v-if="activeSizeStrategy === 'custom'" class="chip text-warn">CUSTOM</span>
+      </div>
+      <button
+        type="button"
+        class="text-[11px] font-mono text-muted hover:text-fg underline-offset-2 hover:underline cursor-pointer"
+        @click="emit('openSizeLimits')"
+      >
+        Fine-tune in Size Limits →
+      </button>
+    </div>
+    <div class="plate-body space-y-3">
+      <p class="text-xs text-muted">
+        Choose your default file size floors and ceilings across all quality tiers. Approximate file sizes update immediately in Step 2 below.
+      </p>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <button
+          v-for="preset in SIZE_STRATEGY_PRESETS"
+          :key="preset.key"
+          type="button"
+          :disabled="applyingSizePreset !== null"
+          class="rounded-ui border p-2.5 text-left transition-colors cursor-pointer disabled:opacity-60"
+          :class="
+            activeSizeStrategy === preset.key
+              ? 'border-accent border-l-2 border-l-[var(--accent)] bg-accent/10'
+              : 'border-border bg-bg hover:border-accent/50'
+          "
+          @click="handleApplySizeStrategy(preset.key)"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-fg flex items-center gap-1.5">
+              <Loader2
+                v-if="applyingSizePreset === preset.key"
+                class="h-3 w-3 animate-spin text-accent"
+              />
+              <Check
+                v-else-if="activeSizeStrategy === preset.key"
+                class="h-3 w-3 text-accent"
+              />
+              <span>{{ preset.name }}</span>
+            </span>
+            <span
+              class="font-mono text-[10px] px-1.5 py-0.5 rounded-chip border"
+              :class="
+                activeSizeStrategy === preset.key
+                  ? 'border-accent/50 bg-accent/15 text-fg'
+                  : 'border-border bg-chip text-muted'
+              "
+            >
+              {{ preset.badge }}
+            </span>
+          </div>
+          <p class="mt-1 text-[11px] text-muted leading-snug">{{ preset.tagline }}</p>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 2: Lifecycle Timeline -->
+  <div class="plate">
+    <div class="plate-header flex-wrap gap-2">
+      <div class="flex items-center gap-2">
+        <span class="chip">STEP 2</span>
+        <span class="micro-label">
+          {{ isTvProfile ? 'TV / ANIME QUALITY LIFECYCLE' : 'MOVIE QUALITY LIFECYCLE' }}
+        </span>
+      </div>
+      <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+        <input
+          v-model="draft.upgrade_allowed"
+          type="checkbox"
+          class="accent-[var(--accent)]"
+          @change="emit('dirty')"
+        />
+        <span>Auto-upgrade over time</span>
+      </label>
+    </div>
+
+    <div class="plate-body space-y-3.5">
+      <!-- Curated Anime Presets when media_type === anime -->
+      <div v-if="draft.media_type === 'anime' && animePresets.length" class="space-y-1.5">
+        <span class="micro-label block">CURATED ANIME PRESETS</span>
+        <div class="grid gap-2 sm:grid-cols-3">
+          <button
+            v-for="ap in animePresets"
+            :key="ap.id"
+            type="button"
+            class="rounded-ui border p-2.5 text-left transition-colors cursor-pointer"
+            :class="
+              draft.simple_config.anime_preset === ap.id
+                ? 'border-accent bg-accent/10 ring-1 ring-accent/40'
+                : 'border-border bg-bg hover:border-border-strong'
+            "
+            @click="applyAnimePreset(ap)"
+          >
+            <div class="text-xs font-semibold text-fg">{{ ap.name }}</div>
+            <div class="text-[10px] text-muted mt-0.5 leading-snug">{{ ap.description }}</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+        <span>Click any quality below to allow or skip it individually, then choose your upgrade cutoff.</span>
+        <span class="font-mono text-[10px] tabular-nums">
+          Est. size per {{ lifecycleRuntimeBasis.label }}
+        </span>
+      </div>
+
+      <!-- Individual Quality Stage Toggles -->
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        <button
+          v-for="stage in activeStages"
+          :key="stage.id"
+          type="button"
+          class="rounded-ui border p-2 text-left transition-colors cursor-pointer"
+          :class="
+            stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
+              ? 'border-ok/60 bg-ok-soft'
+              : stageState(stage.id) === 'allowed'
+                ? 'border-accent bg-accent/10'
+                : 'border-dashed border-border bg-bg opacity-55 hover:opacity-90'
+          "
+          :title="stage.hint"
+          @click="onStagePillClick(stage.id)"
+        >
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-xs font-semibold text-fg truncate">{{ stage.shortLabel }}</span>
+            <span
+              class="font-mono text-[9px] font-semibold shrink-0"
+              :class="
+                stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
+                  ? 'text-ok'
+                  : stageState(stage.id) === 'allowed'
+                    ? 'text-accent'
+                    : 'text-muted'
+              "
+            >
+              {{
+                stageState(stage.id) === 'single'
+                  ? 'ONLY'
+                  : stageState(stage.id) === 'target'
+                    ? 'TARGET'
+                    : stageState(stage.id) === 'allowed'
+                      ? 'ALLOWED'
+                      : 'SKIP'
+              }}
+            </span>
+          </div>
+          <div class="mt-0.5 text-[10px] text-muted truncate">{{ stage.hint }}</div>
+          <div
+            v-if="stageSizeRange(stage)"
+            class="mt-1 font-mono text-[10px] tabular-nums text-fg/80 truncate"
+          >
+            ≈ {{ stageSizeRange(stage) }}
+          </div>
+        </button>
+      </div>
+
+      <!-- Target Cutoff Dropdown -->
+      <div class="pt-1 max-w-sm">
+        <label class="block space-y-1">
+          <span class="micro-label">Upgrade Until (Target Cutoff)</span>
+          <select
+            :value="currentTargetStageId"
+            class="field text-base sm:text-xs"
+            :disabled="allowedStages.length <= 1"
+            @change="setTargetStage(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="s in allowedStages" :key="s.id" :value="s.id">{{ s.label }}</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 3: Video Format, Language & Compatibility -->
+  <div class="plate">
+    <div class="plate-header">
+      <div class="flex items-center gap-2">
+        <span class="chip">STEP 3</span>
+        <span class="micro-label">VIDEO FORMAT, AUDIO &amp; COMPATIBILITY</span>
+      </div>
+    </div>
+    <div class="plate-body space-y-3.5">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block space-y-1">
+          <span class="micro-label">Video Encoding</span>
+          <select v-model="draft.simple_config.codec" class="field text-base sm:text-xs" @change="emit('dirty')">
+            <option value="any">Any (H.264 / H.265)</option>
+            <option value="h264">Prefer H.264 (Best compatibility)</option>
+            <option value="h265">Prefer H.265 / HEVC (Smaller files)</option>
+            <option value="h264_only">H.264 Only (Block HEVC &amp; AV1)</option>
+          </select>
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">Audio Language</span>
+          <select v-model="draft.simple_config.language" class="field text-base sm:text-xs" @change="emit('dirty')">
+            <option value="english_prefer">Prefer English</option>
+            <option value="english_only">English Only</option>
+            <option value="original">Original Language</option>
+            <option value="any">Any Language</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-2.5 cursor-pointer">
+          <input v-model="draft.simple_config.prefer_hdr" type="checkbox" class="mt-0.5 accent-[var(--accent)]" @change="emit('dirty')" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-fg">Prefer HDR</div>
+            <div class="text-[11px] text-muted">Boost Dolby Vision + HDR10 hybrid &amp; HDR10+ releases.</div>
+          </div>
+        </label>
+
+        <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-2.5 cursor-pointer">
+          <input v-model="draft.simple_config.avoid_incompatible" type="checkbox" class="mt-0.5 accent-[var(--accent)]" @change="emit('dirty')" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-fg">Avoid Incompatible Video</div>
+            <div class="text-[11px] text-muted">Block AV1 &amp; Dolby Vision without HDR10 fallback (prevents green/purple tint).</div>
+          </div>
+        </label>
+
+        <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-2.5 cursor-pointer">
+          <input v-model="draft.simple_config.prefer_surround" type="checkbox" class="mt-0.5 accent-[var(--accent)]" @change="emit('dirty')" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-fg">Prefer Surround / Atmos</div>
+            <div class="text-[11px] text-muted">Boost TrueHD Atmos, DTS-HD MA, and DD+ Atmos audio tracks.</div>
+          </div>
+        </label>
+
+        <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-2.5 cursor-pointer">
+          <input v-model="draft.simple_config.block_junk" type="checkbox" class="mt-0.5 accent-[var(--accent)]" @change="emit('dirty')" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-fg">Block Junk Releases</div>
+            <div class="text-[11px] text-muted">Reject 3D SBS/HOU, hardcoded subs, BR-DISK folders, and samples.</div>
+          </div>
+        </label>
+
+        <label
+          v-if="draft.media_type === 'anime'"
+          class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-2.5 cursor-pointer sm:col-span-2"
+        >
+          <input v-model="draft.simple_config.prefer_seadex" type="checkbox" class="mt-0.5 accent-[var(--accent)]" @change="emit('dirty')" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-fg">Boost SeaDex Best Releases</div>
+            <div class="text-[11px] text-muted">Award +3000 for SeaDex Best and +1500 for Alt releases when AniList ID is linked.</div>
+          </div>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 4: Release Groups & Auto-Updating Community Blocklist -->
+  <div class="plate">
+    <div class="plate-header">
+      <div class="flex items-center gap-2">
+        <span class="chip">STEP 4</span>
+        <span class="micro-label">RELEASE GROUPS &amp; COMMUNITY BLOCKLIST</span>
+      </div>
+    </div>
+    <div class="plate-body space-y-3.5">
+      <div class="rounded-ui border border-border bg-obi/40 p-3 space-y-2.5">
+        <label class="flex items-start gap-2.5 cursor-pointer">
+          <input
+            v-model="draft.simple_config.block_known_bad_groups"
+            type="checkbox"
+            class="mt-0.5 accent-[var(--accent)]"
+            @change="emit('dirty')"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-semibold text-fg">Auto-block known low-quality groups</span>
+              <span class="chip text-[10px]">
+                <ShieldAlert class="h-3 w-3" />
+                {{ badGroupsFeed.groups.length }} active
+              </span>
+            </div>
+            <p class="text-[11px] text-muted mt-0.5">
+              Automatically blocks re-encoders &amp; known bad groups (YTS, MeGusta, EVO…) using a synced community list.
+            </p>
+          </div>
+        </label>
+
+        <div class="flex flex-col sm:flex-row gap-2">
+          <select
+            v-model="badGroupsSource"
+            class="field flex-1 text-base sm:text-xs"
+            :disabled="refreshingBadGroups"
+            @change="onBadGroupsSourceChange"
+          >
+            <option value="trash">TRaSH Guides (LQ + Bad Dual Groups)</option>
+            <option value="dictionarry">Dictionarry / Profilarr Banned Groups</option>
+            <option value="both">Both (TRaSH + Dictionarry Combined)</option>
+            <option value="custom">Custom Raw URL</option>
+          </select>
+          <button
+            type="button"
+            class="btn btn-sm shrink-0"
+            :disabled="refreshingBadGroups"
+            @click="refreshBadGroupsNow"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshingBadGroups }" />
+            <span>Refresh Now</span>
+          </button>
+        </div>
+
+        <div v-if="badGroupsSource === 'custom'" class="flex flex-col sm:flex-row gap-2">
+          <input
+            v-model="badGroupsCustomUrl"
+            type="url"
+            placeholder="https://raw.githubusercontent.com/.../groups.txt"
+            class="field flex-1 font-mono text-base sm:text-xs"
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-primary shrink-0"
+            :disabled="refreshingBadGroups || !badGroupsCustomUrl.trim()"
+            @click="saveAndRefreshBadGroups"
+          >
+            Save &amp; Sync
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+          <span>
+            {{
+              badGroupsFeed.last_synced_at
+                ? `Last synced ${formatRelative(badGroupsFeed.last_synced_at)}`
+                : 'Using built-in seed until first sync'
+            }}
+          </span>
+          <span v-if="badGroupsFeed.last_error" class="text-err">
+            {{ badGroupsFeed.last_error }}
+          </span>
+        </div>
+      </div>
+
+      <!-- Avoid & Prefer Release Group Chips -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="space-y-2 rounded-ui border border-border bg-bg p-3">
+          <span class="micro-label block">Extra Avoid Groups</span>
+          <div class="flex gap-1.5">
+            <input
+              v-model="avoidGroupInput"
+              type="text"
+              placeholder="e.g. YTS, MeGusta"
+              class="field flex-1 font-mono text-base sm:text-xs"
+              @keyup.enter.prevent="addGroupChip('avoid_groups')"
+            />
+            <button type="button" class="btn btn-sm" @click="addGroupChip('avoid_groups')">Add</button>
+          </div>
+          <div v-if="draft.simple_config.avoid_groups.length" class="flex flex-wrap gap-1.5">
+            <span v-for="g in draft.simple_config.avoid_groups" :key="g" class="chip text-err">
+              {{ g }}
+              <button type="button" class="ml-1 cursor-pointer" @click="removeGroupChip('avoid_groups', g)">
+                <X class="h-3 w-3" />
+              </button>
+            </span>
+          </div>
+        </div>
+
+        <div class="space-y-2 rounded-ui border border-border bg-bg p-3">
+          <span class="micro-label block">Favorite / Prefer Groups</span>
+          <div class="flex gap-1.5">
+            <input
+              v-model="preferGroupInput"
+              type="text"
+              placeholder="e.g. FLUX, NTb, FraMeSToR"
+              class="field flex-1 font-mono text-base sm:text-xs"
+              @keyup.enter.prevent="addGroupChip('prefer_groups')"
+            />
+            <button type="button" class="btn btn-sm" @click="addGroupChip('prefer_groups')">Add</button>
+          </div>
+          <div v-if="draft.simple_config.prefer_groups.length" class="flex flex-wrap gap-1.5">
+            <span v-for="g in draft.simple_config.prefer_groups" :key="g" class="chip text-ok">
+              {{ g }}
+              <button type="button" class="ml-1 cursor-pointer" @click="removeGroupChip('prefer_groups', g)">
+                <X class="h-3 w-3" />
+              </button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
