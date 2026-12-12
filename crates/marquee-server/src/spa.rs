@@ -119,9 +119,10 @@ pub async fn spa_fallback(proxy_handle: ProxyConfigHandle, method: Method, uri: 
     }
     let head_only = method == Method::HEAD;
     let rel = path.trim_start_matches('/');
+    let mounted_base_path = proxy.mounted_base_path.as_str();
 
     if rel.is_empty() || rel == "index.html" {
-        return index_response(&proxy.base_path, head_only);
+        return index_response(mounted_base_path, head_only);
     }
 
     if !rel.contains("..")
@@ -140,7 +141,7 @@ pub async fn spa_fallback(proxy_handle: ProxyConfigHandle, method: Method, uri: 
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    index_response(&proxy.base_path, head_only)
+    index_response(mounted_base_path, head_only)
 }
 
 #[cfg(test)]

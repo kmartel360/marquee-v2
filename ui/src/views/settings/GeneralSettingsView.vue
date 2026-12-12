@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import {
   Activity,
   AlertTriangle,
@@ -8,15 +9,15 @@ import {
   Copy,
   Globe,
   Info,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
-  Server,
-  ShieldCheck,
+  SlidersHorizontal,
 } from 'lucide-vue-next';
-import PageTabs from '@/components/primitives/PageTabs.vue';
+import PageTabs, { type PageTabItem } from '@/components/primitives/PageTabs.vue';
 import {
   getGeneralSettings,
   getProxyDiagnostics,
@@ -24,8 +25,12 @@ import {
   type GeneralSettingsDto,
   type ProxyDiagnosticsResponse,
 } from '@/api/settings';
-import { ApiClientError } from '@/lib/api';
+import { ApiClientError, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
+
+const { t } = useI18n();
+
+type NetworkTabId = 'proxy' | 'diagnostics';
 
 interface ProxyPreset {
   id: string;
@@ -35,81 +40,86 @@ interface ProxyPreset {
   snippet?: string;
 }
 
-const PROXY_PRESETS: ProxyPreset[] = [
+const PROXY_PRESET_STORAGE_KEY = 'marquee.proxy_preset';
+
+const proxyPresets = computed<ProxyPreset[]>(() => [
   {
     id: 'direct',
-    label: 'Direct (LAN / Localhost, No Proxy)',
+    label: t('settingsNetwork.presets.directLabel'),
     cidrs: '',
-    tip: 'Marquee is accessed directly without a reverse proxy. Forwarded headers are ignored.',
+    tip: t('settingsNetwork.presets.directTip'),
   },
   {
     id: 'pangolin',
-    label: 'Pangolin / Newt Tunnel',
-    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
-    tip: 'Pangolin / Newt tunnels terminate TLS and forward X-Forwarded-Proto and Remote-* headers over your Docker/LAN bridge. If your Newt peer IP is outside these ranges, click "+ Trust IP" above.',
+    label: t('settingsNetwork.presets.pangolinLabel'),
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
+    tip: t('settingsNetwork.presets.pangolinTip'),
   },
   {
     id: 'npm',
-    label: 'Nginx Proxy Manager / Nginx',
-    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
-    tip: 'Trusts Docker bridge and private LAN proxy subnets. Ensure Websockets Support is enabled in NPM.',
+    label: t('settingsNetwork.presets.npmLabel'),
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
+    tip: t('settingsNetwork.presets.npmTip'),
     snippet:
-      'proxy_set_header Host $host;\nproxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+      'proxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
   },
   {
     id: 'caddy',
-    label: 'Caddy',
-    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12',
-    tip: 'Caddy sets standard X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host headers automatically.',
+    label: t('settingsNetwork.presets.caddyLabel'),
+    cidrs: '127.0.0.1/32,172.16.0.0/12',
+    tip: t('settingsNetwork.presets.caddyTip'),
     snippet: 'marquee.example.com {\n    reverse_proxy marquee:9898\n}',
   },
   {
     id: 'traefik',
-    label: 'Traefik',
-    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8',
-    tip: 'Trusts standard Docker / Kubernetes Traefik ingress networks.',
-    snippet:
-      'labels:\n  - "traefik.http.routers.marquee.rule=Host(`marquee.example.com`)"\n  - "traefik.http.services.marquee.loadbalancer.server.port=9898"',
+    label: t('settingsNetwork.presets.traefikLabel'),
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8',
+    tip: t('settingsNetwork.presets.traefikTip'),
   },
   {
     id: 'cloudflare',
-    label: 'Cloudflare Tunnel (cloudflared)',
-    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
-    tip: 'Set TRUST_CF_CONNECTING_IP=true in the container environment if you want Marquee to prefer CF-Connecting-IP.',
+    label: t('settingsNetwork.presets.cloudflareLabel'),
+    cidrs: '127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16',
+    tip: t('settingsNetwork.presets.cloudflareTip'),
   },
   {
     id: 'tailscale',
-    label: 'Tailscale Serve',
-    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12,100.64.0.0/10',
-    tip: 'Trusts loopback, Docker sidecar, and Tailscale CGNAT (100.64.0.0/10) proxies.',
-    snippet: 'tailscale serve --bg 9898',
+    label: t('settingsNetwork.presets.tailscaleLabel'),
+    cidrs: '127.0.0.1/32,::1/128,172.16.0.0/12',
+    tip: t('settingsNetwork.presets.tailscaleTip'),
   },
   {
     id: 'custom',
-    label: 'Custom Proxy CIDRs',
+    label: t('settingsNetwork.presets.customLabel'),
     cidrs: '',
-    tip: 'Enter specific trusted proxy IPs or CIDR ranges (comma-separated) below.',
+    tip: t('settingsNetwork.presets.customTip'),
   },
-];
+]);
 
-const activeTab = ref<'proxy' | 'diagnostics'>('proxy');
+const tabs = computed<PageTabItem<NetworkTabId>[]>(() => [
+  { id: 'proxy', label: t('settingsNetwork.tabProxy'), icon: Globe },
+  { id: 'diagnostics', label: t('settingsNetwork.tabDiagnostics'), icon: Activity },
+]);
+
+const activeTab = ref<NetworkTabId>('proxy');
 const loading = ref(true);
-const savingGeneral = ref(false);
-const loadingDiag = ref(false);
+const refreshing = ref(false);
+const savingProxy = ref(false);
+const savingInstance = ref(false);
 const error = ref('');
 const feedback = ref('');
 const copiedKey = ref<string | null>(null);
 
-const selectedPreset = ref('direct');
-const trustedProxiesText = ref('');
+const savedGeneral = ref<GeneralSettingsDto | null>(null);
 const diagnostics = ref<ProxyDiagnosticsResponse | null>(null);
-const savedSnapshot = ref<GeneralSettingsDto | null>(null);
 
-const general = reactive<GeneralSettingsDto>({
+const selectedPreset = ref('direct');
+const publicUrlInput = ref('');
+const trustedProxiesInput = ref('');
+const frameAncestorsInput = ref("'self'");
+
+const instanceForm = reactive({
   instance_name: 'Marquee',
-  public_url: '',
-  trusted_proxies: [],
-  frame_ancestors: "'self'",
   timezone: 'UTC',
   language: 'en',
   log_level: 'info',
@@ -117,95 +127,143 @@ const general = reactive<GeneralSettingsDto>({
 });
 
 const activePreset = computed(
-  () => PROXY_PRESETS.find((p) => p.id === selectedPreset.value) ?? PROXY_PRESETS[PROXY_PRESETS.length - 1]!,
+  () =>
+    proxyPresets.value.find((p) => p.id === selectedPreset.value) ??
+    proxyPresets.value[proxyPresets.value.length - 1]!,
 );
 
-const parsedTrustedProxies = computed(() =>
-  trustedProxiesText.value
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean),
-);
-
-const hasUnsavedChanges = computed(() => {
-  const snap = savedSnapshot.value;
-  if (!snap) return false;
+const isProxyDirty = computed(() => {
+  const s = savedGeneral.value;
+  if (!s) return false;
   return (
-    general.instance_name.trim() !== snap.instance_name ||
-    general.public_url.trim().replace(/\/+$/, '') !== (snap.public_url ?? '').trim().replace(/\/+$/, '') ||
-    parsedTrustedProxies.value.join(',') !== (snap.trusted_proxies ?? []).join(',') ||
-    (general.frame_ancestors.trim() || "'self'") !== (snap.frame_ancestors || "'self'") ||
-    general.timezone.trim() !== snap.timezone ||
-    general.language.trim() !== snap.language ||
-    general.log_level !== snap.log_level
+    publicUrlInput.value.trim().replace(/\/+$/, '') !== (s.public_url ?? '').trim().replace(/\/+$/, '') ||
+    trustedProxiesInput.value.trim() !== (s.trusted_proxies ?? []).join(',') ||
+    (frameAncestorsInput.value.trim() || "'self'") !== (s.frame_ancestors || "'self'")
   );
 });
 
-const needsSubpathRestart = computed(() => {
-  if (!diagnostics.value) return false;
-  return diagnostics.value.active_base_path !== diagnostics.value.mounted_base_path;
+const isInstanceDirty = computed(() => {
+  const s = savedGeneral.value;
+  if (!s) return false;
+  return (
+    instanceForm.instance_name.trim() !== s.instance_name ||
+    instanceForm.timezone.trim() !== s.timezone ||
+    instanceForm.language.trim() !== s.language ||
+    instanceForm.log_level !== s.log_level
+  );
+});
+
+const restartRequiredForSubpath = computed(() => {
+  const d = diagnostics.value;
+  if (!d) return false;
+  return (d.active_base_path ?? '') !== (d.mounted_base_path ?? '');
 });
 
 const effectiveOrigin = computed(() => {
-  const configured = general.public_url.trim().replace(/\/+$/, '');
+  const configured = (
+    savedGeneral.value?.public_url ||
+    diagnostics.value?.active_public_url ||
+    diagnostics.value?.effective_origin ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
   if (configured) return configured;
-  if (diagnostics.value?.effective_origin) {
-    return `${diagnostics.value.effective_origin}${diagnostics.value.active_base_path || ''}`;
-  }
   return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9898';
 });
 
-const tabs = computed(() => [
-  { id: 'proxy', label: 'Proxy & URLs', icon: Globe },
-  { id: 'diagnostics', label: 'Proxy & Auth Diagnostics', icon: Activity },
-]);
+const headerRows = computed(() => {
+  const h = diagnostics.value?.observed_headers;
+  if (!h) return [];
+  return [
+    { name: 'Host', value: h.host },
+    { name: 'X-Forwarded-For', value: h.x_forwarded_for },
+    { name: 'X-Forwarded-Proto', value: h.x_forwarded_proto },
+    { name: 'X-Forwarded-Host', value: h.x_forwarded_host },
+    { name: 'CF-Connecting-IP', value: h.cf_connecting_ip },
+  ];
+});
 
-function detectPreset(cidrsText: string): string {
-  const normalized = cidrsText.trim();
-  if (!normalized) return 'direct';
-  const matched = PROXY_PRESETS.find((p) => p.cidrs && p.cidrs === normalized);
-  return matched ? matched.id : 'custom';
+const detectedForwardAuthList = computed(() => {
+  const map = diagnostics.value?.detected_forward_auth_headers ?? {};
+  return Object.entries(map);
+});
+
+function syncProxyForm(g: GeneralSettingsDto): void {
+  publicUrlInput.value = g.public_url ?? '';
+  trustedProxiesInput.value = (g.trusted_proxies ?? []).join(',');
+  frameAncestorsInput.value = g.frame_ancestors || "'self'";
+
+  if (!g.public_url && (g.trusted_proxies ?? []).length === 0) {
+    selectedPreset.value = 'direct';
+    return;
+  }
+
+  let storedPresetId: string | null = null;
+  try {
+    storedPresetId = localStorage.getItem(PROXY_PRESET_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+
+  const savedPreset = storedPresetId
+    ? proxyPresets.value.find((p) => p.id === storedPresetId && p.cidrs === trustedProxiesInput.value)
+    : undefined;
+  const matched =
+    savedPreset ?? proxyPresets.value.find((p) => p.cidrs && p.cidrs === trustedProxiesInput.value);
+  selectedPreset.value = matched ? matched.id : 'custom';
+}
+
+function syncInstanceForm(g: GeneralSettingsDto): void {
+  instanceForm.instance_name = g.instance_name;
+  instanceForm.timezone = g.timezone;
+  instanceForm.language = g.language;
+  instanceForm.log_level = g.log_level;
+  instanceForm.analytics_enabled = g.analytics_enabled;
 }
 
 function onPresetChange(): void {
   const preset = activePreset.value;
+  try {
+    localStorage.setItem(PROXY_PRESET_STORAGE_KEY, preset.id);
+  } catch {
+    // ignore storage errors
+  }
   if (preset.id === 'direct') {
-    trustedProxiesText.value = '';
+    publicUrlInput.value = '';
+    trustedProxiesInput.value = '';
   } else if (preset.id !== 'custom') {
-    trustedProxiesText.value = preset.cidrs;
-  }
-}
-
-function onTrustedProxiesInput(): void {
-  selectedPreset.value = detectPreset(trustedProxiesText.value);
-}
-
-function trustObservedPeerIp(): void {
-  const ip = diagnostics.value?.observed_peer_ip;
-  if (!ip) return;
-  const cidr = ip.includes(':') ? `${ip}/128` : `${ip}/32`;
-  const list = [...parsedTrustedProxies.value];
-  if (!list.includes(ip) && !list.includes(cidr)) {
-    list.push(cidr);
-    trustedProxiesText.value = list.join(',');
-    selectedPreset.value = detectPreset(trustedProxiesText.value);
-  }
-  if (activeTab.value === 'diagnostics') {
-    activeTab.value = 'proxy';
+    trustedProxiesInput.value = preset.cidrs;
   }
 }
 
 function useCurrentBrowserUrl(): void {
   if (typeof window === 'undefined') return;
-  general.public_url = window.location.origin;
+  const base = resolveBasePath();
+  publicUrlInput.value = `${window.location.origin}${base}`.replace(/\/+$/, '');
 }
 
-function discardChanges(): void {
-  if (!savedSnapshot.value) return;
-  Object.assign(general, savedSnapshot.value);
-  trustedProxiesText.value = (savedSnapshot.value.trusted_proxies ?? []).join(',');
-  selectedPreset.value = detectPreset(trustedProxiesText.value);
-  feedback.value = '';
+function addCurrentPeerIp(switchToProxyTab = false): void {
+  const ip = diagnostics.value?.observed_peer_ip;
+  if (!ip) return;
+  const cidr = ip.includes(':') ? `${ip}/128` : `${ip}/32`;
+  const existing = trustedProxiesInput.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!existing.includes(cidr) && !existing.includes(ip)) {
+    existing.push(cidr);
+    trustedProxiesInput.value = existing.join(',');
+    selectedPreset.value = 'custom';
+  }
+  if (switchToProxyTab) {
+    activeTab.value = 'proxy';
+  }
+}
+
+function discardProxyChanges(): void {
+  if (!savedGeneral.value) return;
+  syncProxyForm(savedGeneral.value);
   error.value = '';
 }
 
@@ -220,59 +278,98 @@ async function copyText(key: string, text: string): Promise<void> {
 }
 
 async function loadDiagnostics(): Promise<void> {
-  loadingDiag.value = true;
+  refreshing.value = true;
+  error.value = '';
   try {
     diagnostics.value = await getProxyDiagnostics();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load proxy diagnostics.';
+    error.value = err instanceof ApiClientError ? err.message : t('settingsNetwork.diagLoadFailed');
   } finally {
-    loadingDiag.value = false;
+    refreshing.value = false;
   }
 }
 
-async function load(): Promise<void> {
-  loading.value = true;
+async function load(isRefresh = false): Promise<void> {
+  if (isRefresh) {
+    refreshing.value = true;
+  } else {
+    loading.value = true;
+  }
   error.value = '';
   try {
     const [g, d] = await Promise.all([
       getGeneralSettings(),
       getProxyDiagnostics().catch(() => null),
     ]);
-    Object.assign(general, g);
-    savedSnapshot.value = { ...g, trusted_proxies: [...(g.trusted_proxies ?? [])] };
-    trustedProxiesText.value = (g.trusted_proxies ?? []).join(',');
-    selectedPreset.value = detectPreset(trustedProxiesText.value);
+    savedGeneral.value = g;
     diagnostics.value = d;
+    if (!isRefresh || !isProxyDirty.value) {
+      syncProxyForm(g);
+    }
+    if (!isRefresh || !isInstanceDirty.value) {
+      syncInstanceForm(g);
+    }
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load network & URL settings.';
+    error.value = err instanceof ApiClientError ? err.message : t('settingsNetwork.loadFailed');
   } finally {
     loading.value = false;
+    refreshing.value = false;
   }
 }
 
-async function saveGeneral(): Promise<void> {
-  savingGeneral.value = true;
+async function saveProxy(): Promise<void> {
+  if (!savedGeneral.value) return;
+  savingProxy.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    const trusted_proxies = trustedProxiesInput.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const saved = await putGeneralSettings({
+      ...savedGeneral.value,
+      public_url: publicUrlInput.value.trim(),
+      trusted_proxies,
+      frame_ancestors: frameAncestorsInput.value.trim() || "'self'",
+    });
+    savedGeneral.value = saved;
+    syncProxyForm(saved);
+    // Refresh diagnostics immediately so Peer IP trust, HTTPS, and active runtime state reflect live changes.
+    const freshDiag = await getProxyDiagnostics().catch(() => diagnostics.value);
+    diagnostics.value = freshDiag;
+    feedback.value =
+      freshDiag && freshDiag.active_base_path !== freshDiag.mounted_base_path
+        ? t('settingsNetwork.savedRestartRequired')
+        : t('settingsNetwork.savedImmediate');
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : t('settingsNetwork.saveFailed');
+  } finally {
+    savingProxy.value = false;
+  }
+}
+
+async function saveInstance(): Promise<void> {
+  if (!savedGeneral.value) return;
+  savingInstance.value = true;
   error.value = '';
   feedback.value = '';
   try {
     const saved = await putGeneralSettings({
-      ...general,
-      instance_name: general.instance_name.trim() || 'Marquee',
-      public_url: general.public_url.trim().replace(/\/+$/, ''),
-      trusted_proxies: parsedTrustedProxies.value,
-      frame_ancestors: general.frame_ancestors.trim() || "'self'",
+      ...savedGeneral.value,
+      instance_name: instanceForm.instance_name.trim(),
+      timezone: instanceForm.timezone.trim(),
+      language: instanceForm.language.trim(),
+      log_level: instanceForm.log_level,
+      analytics_enabled: instanceForm.analytics_enabled,
     });
-    Object.assign(general, saved);
-    savedSnapshot.value = { ...saved, trusted_proxies: [...(saved.trusted_proxies ?? [])] };
-    trustedProxiesText.value = (saved.trusted_proxies ?? []).join(',');
-    selectedPreset.value = detectPreset(trustedProxiesText.value);
-    // Re-probe immediately so peer trust & origin badges reflect the live reload.
-    await loadDiagnostics();
-    feedback.value = 'Network, reverse-proxy, and instance settings saved and applied live.';
+    savedGeneral.value = saved;
+    syncInstanceForm(saved);
+    feedback.value = t('settingsNetwork.instanceSaved');
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save settings.';
+    error.value = err instanceof ApiClientError ? err.message : t('settingsNetwork.saveFailed');
   } finally {
-    savingGeneral.value = false;
+    savingInstance.value = false;
   }
 }
 
@@ -280,466 +377,529 @@ watch(activeTab, (tab) => {
   if (tab === 'diagnostics') void loadDiagnostics();
 });
 
-onMounted(() => void load());
+onMounted(() => void load(false));
 </script>
 
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <p class="text-sm text-muted">
-        Configure your public URL, reverse-proxy trust rules, CSP framing policy, and inspect live proxy headers.
-      </p>
-      <span
-        v-if="hasUnsavedChanges"
-        class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-ui border border-warn/40 bg-warn-soft text-warn font-mono text-[11px]"
-      >
-        Unsaved changes
-      </span>
-    </div>
+    <p class="text-sm text-muted">
+      {{ t('settingsNetwork.subtitle') }}
+    </p>
 
-    <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Network and URLs sections" />
-
-    <div
-      v-if="feedback"
-      class="flex items-center gap-2 border border-ok/40 bg-ok-soft text-ok px-3.5 py-2.5 rounded-ui text-xs font-mono"
-      role="status"
-    >
-      <CheckCircle2 class="h-4 w-4 shrink-0" />
-      <span>{{ feedback }}</span>
-    </div>
-    <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
-
-    <div
-      v-if="needsSubpathRestart && diagnostics"
-      class="flex items-start gap-2.5 border border-warn/40 bg-warn-soft text-fg px-3.5 py-3 rounded-ui text-xs"
-      role="status"
-    >
-      <AlertTriangle class="h-4 w-4 text-warn shrink-0 mt-0.5" />
-      <div class="space-y-0.5">
-        <p class="font-semibold text-warn">Restart Required for Subpath Change</p>
-        <p class="text-muted">
-          The active Public URL subpath changed from
-          <code class="font-mono text-fg">{{ diagnostics.mounted_base_path || '/' }}</code> to
-          <code class="font-mono text-fg">{{ diagnostics.active_base_path || '/' }}</code>.
-          Origin checks and headers are already live, but restarting Marquee is required to re-mount routes under the new subpath.
-        </p>
-      </div>
-    </div>
-
-    <div v-if="loading" class="py-12 flex items-center justify-center gap-2 text-muted font-mono text-xs">
+    <div v-if="loading && !savedGeneral" class="py-12 flex items-center justify-center gap-2 text-muted font-mono text-xs">
       <Loader2 class="h-5 w-5 animate-spin text-accent" />
-      <span>Loading network &amp; URL settings…</span>
+      <span>{{ t('settingsNetwork.loading') }}</span>
     </div>
 
-    <!-- Tab 1: Proxy & URLs + Instance Identity -->
-    <form v-else-if="activeTab === 'proxy'" class="space-y-4" @submit.prevent="saveGeneral">
-      <!-- Card 1: Reverse Proxy & Public URL -->
-      <section class="border border-border bg-card rounded-ui overflow-hidden">
-        <header class="border-b border-border bg-obi px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <Globe class="h-3.5 w-3.5 text-accent shrink-0" />
-            <span class="micro-label">REVERSE PROXY &amp; PUBLIC URL</span>
-          </div>
+    <div
+      v-else-if="!savedGeneral && error"
+      class="alert alert-err flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
+      role="alert"
+    >
+      <span>{{ error }}</span>
+      <button type="button" class="btn btn-sm h-10 sm:h-8 shrink-0" @click="load(false)">
+        <RefreshCw class="h-3.5 w-3.5" />
+        <span>{{ t('settingsNetwork.retry') }}</span>
+      </button>
+    </div>
 
-          <div v-if="diagnostics?.observed_peer_ip" class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-            <span class="text-muted">Peer IP: <strong class="text-fg">{{ diagnostics.observed_peer_ip }}</strong></span>
-            <span
-              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-ui border"
-              :class="
-                diagnostics.matched_trusted_proxy
-                  ? 'border-ok/40 bg-ok-soft text-ok'
-                  : 'border-border bg-bg text-muted'
-              "
-            >
-              <ShieldCheck v-if="diagnostics.matched_trusted_proxy" class="h-3 w-3" />
-              {{ diagnostics.matched_trusted_proxy ? 'Trusted' : 'Direct / Untrusted' }}
-            </span>
-            <button
-              v-if="!diagnostics.matched_trusted_proxy"
-              type="button"
-              class="btn btn-sm"
-              @click="trustObservedPeerIp"
-            >
-              <Plus class="h-3 w-3" />
-              <span>Trust IP</span>
-            </button>
-          </div>
-        </header>
+    <template v-else-if="savedGeneral">
+      <PageTabs v-model="activeTab" :tabs="tabs" :aria-label="t('settingsNetwork.tabsAria')" />
 
-        <div class="p-4 space-y-4">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label class="block space-y-1">
-              <span class="micro-label">Access / Reverse Proxy Preset</span>
-              <select v-model="selectedPreset" class="field text-base sm:text-sm" @change="onPresetChange">
-                <option v-for="p in PROXY_PRESETS" :key="p.id" :value="p.id">{{ p.label }}</option>
-              </select>
-            </label>
-
-            <div class="space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <span class="micro-label">Public URL</span>
-                <button
-                  type="button"
-                  class="text-[11px] font-mono text-accent hover:underline"
-                  @click="useCurrentBrowserUrl"
-                >
-                  Use Current URL
-                </button>
-              </div>
-              <input
-                v-model="general.public_url"
-                type="url"
-                class="field font-mono text-base sm:text-sm"
-                placeholder="https://marquee.example.com"
-              />
-            </div>
-          </div>
-
-          <div class="flex items-start gap-2 border border-border bg-bg rounded-ui px-3 py-2 text-xs text-muted">
-            <Info class="h-3.5 w-3.5 text-accent shrink-0 mt-0.5" />
-            <span>{{ activePreset.tip }}</span>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label class="block space-y-1">
-              <span class="micro-label">Trusted Proxies (comma-separated CIDRs / IPs)</span>
-              <input
-                v-model="trustedProxiesText"
-                type="text"
-                class="field font-mono text-base sm:text-sm"
-                placeholder="127.0.0.1/32,172.16.0.0/12"
-                @input="onTrustedProxiesInput"
-              />
-              <span class="block text-[11px] text-muted">
-                X-Forwarded-* and Forward-Auth headers are honored only from peers matching these ranges. Applied immediately on save.
-              </span>
-            </label>
-
-            <label class="block space-y-1">
-              <span class="micro-label">CSP frame-ancestors</span>
-              <input
-                v-model="general.frame_ancestors"
-                type="text"
-                class="field font-mono text-base sm:text-sm"
-                placeholder="'self'"
-              />
-              <span class="block text-[11px] text-muted">
-                Use <code class="font-mono text-fg">'self'</code> or add dashboard origins (e.g.
-                <code class="font-mono text-fg">'self' https://dash.example.com</code>) to allow iframe embedding.
-              </span>
-            </label>
-          </div>
-
-          <div v-if="activePreset.snippet" class="border border-border bg-bg rounded-ui p-3 space-y-1.5">
-            <div class="flex items-center justify-between gap-2">
-              <span class="micro-label text-[10px]">{{ activePreset.label.toUpperCase() }} SNIPPET</span>
-              <button type="button" class="btn btn-sm" @click="copyText('snippet', activePreset.snippet!)">
-                <Check v-if="copiedKey === 'snippet'" class="h-3.5 w-3.5 text-ok" />
-                <Copy v-else class="h-3.5 w-3.5" />
-                <span>{{ copiedKey === 'snippet' ? 'Copied' : 'Copy' }}</span>
-              </button>
-            </div>
-            <pre class="font-mono text-xs text-fg overflow-x-auto">{{ activePreset.snippet }}</pre>
-          </div>
-
-          <!-- Derived Callback Endpoints -->
-          <div class="border border-border bg-bg rounded-ui p-3 space-y-2 font-mono text-xs">
-            <div class="micro-label text-[10px]">DERIVED CALLBACK &amp; INTEGRATION ENDPOINTS</div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-muted shrink-0">OIDC Redirect URI</span>
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span class="text-fg truncate">{{ effectiveOrigin }}/auth/oidc/callback</span>
-                <button
-                  type="button"
-                  class="btn btn-sm shrink-0"
-                  aria-label="Copy OIDC Redirect URI"
-                  @click="copyText('oidc', `${effectiveOrigin}/auth/oidc/callback`)"
-                >
-                  <Check v-if="copiedKey === 'oidc'" class="h-3 w-3 text-ok" />
-                  <Copy v-else class="h-3 w-3" />
-                </button>
-              </div>
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-muted shrink-0">Login / Forward-Auth URL</span>
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span class="text-fg truncate">{{ effectiveOrigin }}/login</span>
-                <button
-                  type="button"
-                  class="btn btn-sm shrink-0"
-                  aria-label="Copy Login URL"
-                  @click="copyText('login', `${effectiveOrigin}/login`)"
-                >
-                  <Check v-if="copiedKey === 'login'" class="h-3 w-3 text-ok" />
-                  <Copy v-else class="h-3 w-3" />
-                </button>
-              </div>
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-muted shrink-0">*arr v3 Shim Base</span>
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span class="text-fg truncate">{{ effectiveOrigin }}/api/v3</span>
-                <button
-                  type="button"
-                  class="btn btn-sm shrink-0"
-                  aria-label="Copy *arr v3 Shim Base"
-                  @click="copyText('arr', `${effectiveOrigin}/api/v3`)"
-                >
-                  <Check v-if="copiedKey === 'arr'" class="h-3 w-3 text-ok" />
-                  <Copy v-else class="h-3 w-3" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Card 2: Instance Identity & Defaults -->
-      <section class="border border-border bg-card rounded-ui overflow-hidden">
-        <header class="border-b border-border bg-obi px-4 py-2.5 flex items-center gap-2">
-          <Server class="h-3.5 w-3.5 text-muted shrink-0" />
-          <span class="micro-label">INSTANCE IDENTITY &amp; DEFAULTS</span>
-        </header>
-
-        <div class="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <label class="block space-y-1">
-            <span class="micro-label">Instance Name</span>
-            <input v-model="general.instance_name" type="text" class="field text-base sm:text-sm" required />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Timezone</span>
-            <input v-model="general.timezone" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Default Language</span>
-            <input v-model="general.language" type="text" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Log Level</span>
-            <select v-model="general.log_level" class="field text-base sm:text-sm">
-              <option value="error">error</option>
-              <option value="warn">warn</option>
-              <option value="info">info</option>
-              <option value="debug">debug</option>
-              <option value="trace">trace</option>
-            </select>
-          </label>
-        </div>
-
-        <footer class="border-t border-border bg-obi px-4 py-2.5 flex flex-wrap items-center justify-end gap-2">
-          <button
-            v-if="hasUnsavedChanges"
-            type="button"
-            class="btn btn-sm"
-            :disabled="savingGeneral"
-            @click="discardChanges"
-          >
-            <RotateCcw class="h-3.5 w-3.5" />
-            <span>Discard</span>
-          </button>
-          <button type="submit" class="btn btn-primary" :disabled="savingGeneral">
-            <Loader2 v-if="savingGeneral" class="h-3.5 w-3.5 animate-spin" />
-            <Save v-else class="h-3.5 w-3.5" />
-            <span>Save Network &amp; URL Settings</span>
-          </button>
-        </footer>
-      </section>
-    </form>
-
-    <!-- Tab 2: Proxy & Auth Diagnostics -->
-    <section v-else class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="text-xs text-muted">
-          Live inspection of the TCP peer IP, proxy forwarding headers, and resolved origin as seen by Marquee on this request.
-        </p>
-        <button type="button" class="btn btn-sm" :disabled="loadingDiag" @click="loadDiagnostics">
-          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingDiag }" />
-          <span>Refresh Live Probe</span>
-        </button>
+      <div
+        v-if="feedback"
+        class="flex items-center gap-2 border border-ok/40 bg-ok-soft text-ok px-3.5 py-2.5 rounded-ui text-xs font-mono"
+        role="status"
+      >
+        <CheckCircle2 class="h-4 w-4 shrink-0" />
+        <span>{{ feedback }}</span>
       </div>
 
-      <div v-if="diagnostics" class="space-y-4">
-        <div
-          v-if="diagnostics.suggestions.length"
-          class="border border-warn/40 bg-warn-soft rounded-ui p-3.5 space-y-1.5"
-        >
-          <div class="flex items-center gap-2 text-xs font-semibold text-warn">
-            <AlertTriangle class="h-4 w-4 shrink-0" />
-            <span>Proxy Configuration Suggestions</span>
-          </div>
-          <ul class="list-disc pl-5 space-y-1 text-xs text-fg">
-            <li v-for="(s, idx) in diagnostics.suggestions" :key="idx">{{ s }}</li>
-          </ul>
-        </div>
+      <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
 
-        <!-- 3-Column Summary Cards -->
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div class="border border-border bg-card rounded-ui p-3.5 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-              <span class="micro-label">TCP PEER IP</span>
+      <!-- Persistent Subpath Restart Banner -->
+      <div
+        v-if="restartRequiredForSubpath && diagnostics"
+        class="flex items-start gap-3 border border-warn/40 border-l-2 border-l-warn bg-warn-soft rounded-ui px-4 py-3 text-xs"
+        role="status"
+      >
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-warn" />
+        <div class="space-y-1 min-w-0">
+          <p class="font-semibold text-warn">{{ t('settingsNetwork.restartBannerTitle') }}</p>
+          <p class="text-fg">
+            {{
+              t('settingsNetwork.restartBannerBody', {
+                mounted: diagnostics.mounted_base_path || '/',
+                active: diagnostics.active_base_path || '/',
+              })
+            }}
+          </p>
+        </div>
+      </div>
+
+      <!-- TAB 1: Proxy & URLs -->
+      <div v-if="activeTab === 'proxy'" class="space-y-4">
+        <form class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="saveProxy">
+          <header
+            class="border-b border-border bg-obi px-4 py-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="micro-label">{{ t('settingsNetwork.proxyCardTitle') }}</span>
+                <span
+                  v-if="isProxyDirty"
+                  class="inline-flex items-center px-1.5 py-0.5 rounded-chip border border-warn/40 bg-warn-soft text-warn font-mono text-[10px] uppercase tracking-wider"
+                >
+                  {{ t('settingsNetwork.unsavedChanges') }}
+                </span>
+              </div>
+              <p class="text-xs text-muted">{{ t('settingsNetwork.proxyCardDesc') }}</p>
+            </div>
+
+            <!-- Live Peer IP Status Strip -->
+            <div
+              v-if="diagnostics"
+              class="flex flex-wrap items-center gap-2 border border-border bg-bg/80 rounded-ui px-2.5 py-1.5 text-xs shrink-0"
+            >
+              <span class="micro-label text-[10px]">{{ t('settingsNetwork.peerIpLabel') }}</span>
+              <code class="font-mono tabular-nums text-fg break-all">
+                {{ diagnostics.observed_peer_ip || '—' }}
+              </code>
               <span
-                class="font-mono text-[10px] px-1.5 py-0.5 rounded-ui border"
+                class="inline-flex items-center px-1.5 py-0.5 rounded-chip border font-mono text-[10px]"
                 :class="
                   diagnostics.matched_trusted_proxy
                     ? 'border-ok/40 bg-ok-soft text-ok'
-                    : 'border-border bg-bg text-muted'
+                    : 'border-border bg-chip text-muted'
                 "
               >
-                {{ diagnostics.matched_trusted_proxy ? 'Trusted' : 'Untrusted' }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-mono text-sm font-semibold text-fg break-all">
-                {{ diagnostics.observed_peer_ip || 'unknown' }}
+                {{
+                  diagnostics.matched_trusted_proxy
+                    ? t('settingsNetwork.trustedBadge')
+                    : t('settingsNetwork.untrustedBadge')
+                }}
               </span>
               <button
-                v-if="diagnostics.observed_peer_ip && !diagnostics.matched_trusted_proxy"
+                v-if="!diagnostics.matched_trusted_proxy && diagnostics.observed_peer_ip"
                 type="button"
-                class="btn btn-sm shrink-0"
-                @click="trustObservedPeerIp"
+                class="btn btn-sm h-9 sm:h-7"
+                @click="addCurrentPeerIp(false)"
               >
                 <Plus class="h-3 w-3" />
-                <span>Trust IP</span>
+                <span>{{ t('settingsNetwork.trustIp') }}</span>
               </button>
             </div>
-          </div>
-
-          <div class="border border-border bg-card rounded-ui p-3.5 space-y-2">
-            <div class="micro-label">RESOLVED CLIENT IP</div>
-            <div class="font-mono text-sm font-semibold text-fg break-all">
-              {{ diagnostics.effective_client_ip || 'unknown' }}
-            </div>
-            <div class="text-[11px] text-muted">
-              Used for auth rate limiting and audit logs.
-            </div>
-          </div>
-
-          <div class="border border-border bg-card rounded-ui p-3.5 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-              <span class="micro-label">EFFECTIVE ORIGIN</span>
-              <span
-                class="font-mono text-[10px] px-1.5 py-0.5 rounded-ui border"
-                :class="
-                  diagnostics.is_https
-                    ? 'border-ok/40 bg-ok-soft text-ok'
-                    : 'border-warn/40 bg-warn-soft text-warn'
-                "
-              >
-                {{ diagnostics.is_https ? 'HTTPS (Secure Cookies)' : 'HTTP' }}
-              </span>
-            </div>
-            <div class="font-mono text-sm font-semibold text-fg break-all">
-              {{ diagnostics.effective_origin || 'unknown' }}
-            </div>
-          </div>
-        </div>
-
-        <!-- Observed Headers + Forward-Auth Headers -->
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div class="border border-border bg-card rounded-ui overflow-hidden">
-            <header class="border-b border-border bg-obi px-4 py-2">
-              <span class="micro-label">OBSERVED PROXY HEADERS</span>
-            </header>
-            <div class="divide-y divide-border font-mono text-xs">
-              <div class="px-4 py-2 flex justify-between gap-3">
-                <span class="text-muted shrink-0">Host</span>
-                <span class="text-fg break-all text-right">{{ diagnostics.observed_headers.host || '—' }}</span>
-              </div>
-              <div class="px-4 py-2 flex justify-between gap-3">
-                <span class="text-muted shrink-0">X-Forwarded-For</span>
-                <span class="text-fg break-all text-right">{{ diagnostics.observed_headers.x_forwarded_for || '—' }}</span>
-              </div>
-              <div class="px-4 py-2 flex justify-between gap-3">
-                <span class="text-muted shrink-0">X-Forwarded-Proto</span>
-                <span class="text-fg break-all text-right">{{ diagnostics.observed_headers.x_forwarded_proto || '—' }}</span>
-              </div>
-              <div class="px-4 py-2 flex justify-between gap-3">
-                <span class="text-muted shrink-0">X-Forwarded-Host</span>
-                <span class="text-fg break-all text-right">{{ diagnostics.observed_headers.x_forwarded_host || '—' }}</span>
-              </div>
-              <div class="px-4 py-2 flex justify-between gap-3">
-                <span class="text-muted shrink-0">CF-Connecting-IP</span>
-                <span class="text-fg break-all text-right">{{ diagnostics.observed_headers.cf_connecting_ip || '—' }}</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="border border-border bg-card rounded-ui overflow-hidden flex flex-col">
-            <header class="border-b border-border bg-obi px-4 py-2">
-              <span class="micro-label">DETECTED FORWARD-AUTH HEADERS</span>
-            </header>
-            <div
-              v-if="Object.keys(diagnostics.detected_forward_auth_headers).length > 0"
-              class="divide-y divide-border font-mono text-xs"
-            >
-              <div
-                v-for="(val, key) in diagnostics.detected_forward_auth_headers"
-                :key="key"
-                class="px-4 py-2 flex justify-between gap-3"
-              >
-                <span class="text-muted shrink-0">{{ key }}</span>
-                <span class="text-fg break-all text-right">{{ val }}</span>
-              </div>
-            </div>
-            <div v-else class="p-4 text-xs text-muted my-auto">
-              No Forward-Auth headers detected on this request.
-            </div>
-          </div>
-        </div>
-
-        <!-- Active Runtime & Callback URLs -->
-        <div class="border border-border bg-card rounded-ui overflow-hidden">
-          <header class="border-b border-border bg-obi px-4 py-2">
-            <span class="micro-label">ACTIVE RUNTIME &amp; CALLBACK URLS</span>
           </header>
-          <div class="divide-y divide-border font-mono text-xs">
-            <div class="px-4 py-2 flex flex-wrap justify-between gap-2">
-              <span class="text-muted">Active Trusted Proxies</span>
-              <span class="text-fg break-all">
-                {{ diagnostics.active_trusted_proxies.length ? diagnostics.active_trusted_proxies.join(', ') : 'None (direct only)' }}
-              </span>
-            </div>
-            <div class="px-4 py-2 flex flex-wrap justify-between gap-2">
-              <span class="text-muted">Subpath (Active / Mounted)</span>
-              <span class="text-fg">
-                {{ diagnostics.active_base_path || '/' }} / {{ diagnostics.mounted_base_path || '/' }}
-              </span>
-            </div>
-            <div class="px-4 py-2 flex flex-wrap justify-between gap-2">
-              <span class="text-muted">CSP frame-ancestors</span>
-              <span class="text-fg break-all">{{ diagnostics.active_frame_ancestors }}</span>
-            </div>
-            <div class="px-4 py-2 flex items-center justify-between gap-2">
-              <span class="text-muted shrink-0">OIDC Redirect URI</span>
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span class="text-fg truncate">{{ diagnostics.oidc_callback_url }}</span>
-                <button
-                  type="button"
-                  class="btn btn-sm shrink-0"
-                  @click="copyText('diag-oidc', diagnostics.oidc_callback_url)"
+
+          <div class="p-4 sm:p-5 space-y-5">
+            <!-- Preset Selector & Guidance -->
+            <div class="space-y-2.5">
+              <label class="block space-y-1">
+                <span class="micro-label">{{ t('settingsNetwork.presetLabel') }}</span>
+                <select
+                  v-model="selectedPreset"
+                  class="field text-base sm:text-sm"
+                  @change="onPresetChange"
                 >
-                  <Check v-if="copiedKey === 'diag-oidc'" class="h-3 w-3 text-ok" />
-                  <Copy v-else class="h-3 w-3" />
-                </button>
+                  <option v-for="p in proxyPresets" :key="p.id" :value="p.id">
+                    {{ p.label }}
+                  </option>
+                </select>
+              </label>
+
+              <div class="flex items-start gap-2.5 border border-border bg-bg rounded-ui p-3 text-xs text-muted">
+                <Info class="mt-0.5 h-4 w-4 shrink-0 text-fg" />
+                <div class="min-w-0 flex-1 space-y-2.5">
+                  <p class="leading-relaxed">{{ activePreset.tip }}</p>
+                  <div v-if="activePreset.snippet" class="space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="micro-label text-[10px]">
+                        {{ t('settingsNetwork.recommendedConfig') }}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn-sm h-8 sm:h-7"
+                        @click="copyText('snippet', activePreset.snippet!)"
+                      >
+                        <Check v-if="copiedKey === 'snippet'" class="h-3.5 w-3.5 text-ok" />
+                        <Copy v-else class="h-3.5 w-3.5" />
+                        <span>
+                          {{ copiedKey === 'snippet' ? t('settingsNetwork.copied') : t('settingsNetwork.copy') }}
+                        </span>
+                      </button>
+                    </div>
+                    <pre
+                      class="overflow-x-auto border border-border bg-card rounded-ui p-2.5 font-mono text-[11px] text-fg"
+                    >{{ activePreset.snippet }}</pre>
+                  </div>
+                </div>
               </div>
             </div>
-            <div class="px-4 py-2 flex items-center justify-between gap-2">
-              <span class="text-muted shrink-0">Plex / Login Callback URL</span>
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span class="text-fg truncate">{{ diagnostics.plex_callback_url }}</span>
+
+            <!-- Public URL -->
+            <div class="space-y-1.5">
+              <span class="micro-label">{{ t('settingsNetwork.publicUrlLabel') }}</span>
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <input
+                  v-model="publicUrlInput"
+                  type="url"
+                  class="field min-w-0 flex-1 font-mono text-base sm:text-sm"
+                  placeholder="https://marquee.example.com"
+                />
                 <button
                   type="button"
-                  class="btn btn-sm shrink-0"
-                  @click="copyText('diag-plex', diagnostics.plex_callback_url)"
+                  class="btn h-10 sm:h-9 shrink-0"
+                  @click="useCurrentBrowserUrl"
                 >
-                  <Check v-if="copiedKey === 'diag-plex'" class="h-3 w-3 text-ok" />
-                  <Copy v-else class="h-3 w-3" />
+                  <Link2 class="h-3.5 w-3.5" />
+                  <span>{{ t('settingsNetwork.useCurrentUrl') }}</span>
                 </button>
+              </div>
+              <p class="text-xs text-muted leading-relaxed">
+                {{ t('settingsNetwork.publicUrlHint') }}
+              </p>
+            </div>
+
+            <!-- Trusted Proxies & CSP frame-ancestors -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label class="block space-y-1.5">
+                <span class="micro-label">{{ t('settingsNetwork.trustedProxiesLabel') }}</span>
+                <input
+                  v-model="trustedProxiesInput"
+                  type="text"
+                  class="field font-mono text-base sm:text-sm"
+                  placeholder="127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+                />
+                <p class="text-xs text-muted leading-relaxed">
+                  {{ t('settingsNetwork.trustedProxiesHint') }}
+                </p>
+              </label>
+
+              <label class="block space-y-1.5">
+                <span class="micro-label">{{ t('settingsNetwork.frameAncestorsLabel') }}</span>
+                <input
+                  v-model="frameAncestorsInput"
+                  type="text"
+                  class="field font-mono text-base sm:text-sm"
+                  placeholder="'self'"
+                />
+                <p class="text-xs text-muted leading-relaxed">
+                  {{ t('settingsNetwork.frameAncestorsHint') }}
+                </p>
+              </label>
+            </div>
+          </div>
+
+          <footer
+            class="border-t border-border bg-obi px-4 py-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <span class="text-xs text-muted">{{ t('settingsNetwork.liveApplyNote') }}</span>
+            <div class="flex flex-wrap items-center gap-2 sm:justify-end">
+              <button
+                v-if="isProxyDirty"
+                type="button"
+                class="btn h-10 sm:h-8"
+                :disabled="savingProxy"
+                @click="discardProxyChanges"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+                <span>{{ t('settingsNetwork.discard') }}</span>
+              </button>
+              <button type="submit" class="btn btn-primary h-10 sm:h-8" :disabled="savingProxy">
+                <Loader2 v-if="savingProxy" class="h-3.5 w-3.5 animate-spin" />
+                <Save v-else class="h-3.5 w-3.5" />
+                <span>{{ savingProxy ? t('settingsNetwork.saving') : t('settingsNetwork.saveProxy') }}</span>
+              </button>
+            </div>
+          </footer>
+        </form>
+
+        <!-- Secondary Card: Instance Identity & Runtime -->
+        <form class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="saveInstance">
+          <header class="border-b border-border bg-obi px-4 py-2.5 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <SlidersHorizontal class="h-3.5 w-3.5 text-muted" />
+              <span class="micro-label">{{ t('settingsNetwork.instanceCardTitle') }}</span>
+            </div>
+            <span class="text-xs text-muted hidden sm:inline">{{ t('settingsNetwork.instanceCardDesc') }}</span>
+          </header>
+
+          <div class="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <label class="block space-y-1">
+              <span class="micro-label">{{ t('settingsNetwork.instanceName') }}</span>
+              <input
+                v-model="instanceForm.instance_name"
+                type="text"
+                class="field text-base sm:text-sm"
+                required
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">{{ t('settingsNetwork.timezone') }}</span>
+              <input
+                v-model="instanceForm.timezone"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">{{ t('settingsNetwork.language') }}</span>
+              <input
+                v-model="instanceForm.language"
+                type="text"
+                class="field font-mono text-base sm:text-sm"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">{{ t('settingsNetwork.logLevel') }}</span>
+              <select v-model="instanceForm.log_level" class="field text-base sm:text-sm">
+                <option value="error">error</option>
+                <option value="warn">warn</option>
+                <option value="info">info</option>
+                <option value="debug">debug</option>
+                <option value="trace">trace</option>
+              </select>
+            </label>
+          </div>
+
+          <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
+            <button
+              type="submit"
+              class="btn h-10 sm:h-8"
+              :class="{ 'btn-primary': isInstanceDirty }"
+              :disabled="savingInstance"
+            >
+              <Loader2 v-if="savingInstance" class="h-3.5 w-3.5 animate-spin" />
+              <Save v-else class="h-3.5 w-3.5" />
+              <span>{{ t('settingsNetwork.saveInstance') }}</span>
+            </button>
+          </footer>
+        </form>
+      </div>
+
+      <!-- TAB 2: Proxy & Auth Diagnostics -->
+      <section v-else class="space-y-4">
+        <div class="border border-border bg-card rounded-ui overflow-hidden">
+          <header
+            class="border-b border-border bg-obi px-4 py-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 space-y-0.5">
+              <span class="micro-label">{{ t('settingsNetwork.diagTitle') }}</span>
+              <p class="text-xs text-muted">{{ t('settingsNetwork.diagDesc') }}</p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm h-10 sm:h-8 shrink-0"
+              :disabled="refreshing"
+              @click="loadDiagnostics"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing }" />
+              <span>{{ t('settingsNetwork.refresh') }}</span>
+            </button>
+          </header>
+
+          <div v-if="diagnostics" class="p-4 sm:p-5 space-y-5">
+            <!-- Actionable Suggestions -->
+            <div
+              v-if="diagnostics.suggestions.length"
+              class="border border-warn/40 border-l-2 border-l-warn bg-warn-soft rounded-ui p-3.5 space-y-2"
+            >
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2 text-xs font-semibold text-warn">
+                  <AlertTriangle class="h-4 w-4 shrink-0" />
+                  <span>{{ t('settingsNetwork.suggestionsTitle') }}</span>
+                </div>
+                <button
+                  v-if="!diagnostics.matched_trusted_proxy && diagnostics.observed_peer_ip"
+                  type="button"
+                  class="btn btn-sm h-9 sm:h-7"
+                  @click="addCurrentPeerIp(true)"
+                >
+                  <Plus class="h-3 w-3" />
+                  <span>{{ t('settingsNetwork.trustPeerAndReview', { ip: diagnostics.observed_peer_ip }) }}</span>
+                </button>
+              </div>
+              <ul class="list-disc pl-5 space-y-1 text-xs text-fg">
+                <li v-for="(s, idx) in diagnostics.suggestions" :key="idx">{{ s }}</li>
+              </ul>
+            </div>
+
+            <!-- 3-Column Live Telemetry -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="border border-border bg-bg rounded-ui p-3 space-y-1.5">
+                <div class="micro-label text-[10px]">{{ t('settingsNetwork.tcpPeerIp') }}</div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <code class="font-mono tabular-nums text-sm text-fg break-all">
+                    {{ diagnostics.observed_peer_ip || '—' }}
+                  </code>
+                  <span
+                    class="inline-flex items-center px-1.5 py-0.5 rounded-chip border font-mono text-[10px]"
+                    :class="
+                      diagnostics.matched_trusted_proxy
+                        ? 'border-ok/40 bg-ok-soft text-ok'
+                        : 'border-border bg-chip text-muted'
+                    "
+                  >
+                    {{
+                      diagnostics.matched_trusted_proxy
+                        ? t('settingsNetwork.trustedBadge')
+                        : t('settingsNetwork.untrustedBadge')
+                    }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="border border-border bg-bg rounded-ui p-3 space-y-1.5">
+                <div class="micro-label text-[10px]">{{ t('settingsNetwork.resolvedClientIp') }}</div>
+                <code class="block font-mono tabular-nums text-sm text-fg break-all">
+                  {{ diagnostics.effective_client_ip || '—' }}
+                </code>
+              </div>
+
+              <div class="border border-border bg-bg rounded-ui p-3 space-y-1.5">
+                <div class="micro-label text-[10px]">{{ t('settingsNetwork.effectiveOriginTls') }}</div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <code class="font-mono text-sm text-fg break-all">
+                    {{ diagnostics.effective_origin || '—' }}
+                  </code>
+                  <span
+                    class="inline-flex items-center px-1.5 py-0.5 rounded-chip border font-mono text-[10px]"
+                    :class="
+                      diagnostics.is_https
+                        ? 'border-ok/40 bg-ok-soft text-ok'
+                        : 'border-warn/40 bg-warn-soft text-warn'
+                    "
+                  >
+                    {{
+                      diagnostics.is_https
+                        ? t('settingsNetwork.httpsSecureCookies')
+                        : t('settingsNetwork.httpBadge')
+                    }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Active Runtime Proxy State -->
+            <div class="space-y-2">
+              <div class="micro-label text-[10px]">{{ t('settingsNetwork.activeRuntimeTitle') }}</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div class="border border-border bg-bg rounded-ui px-3 py-2 space-y-0.5">
+                  <div class="text-[11px] text-muted">{{ t('settingsNetwork.activePublicUrl') }}</div>
+                  <code class="block font-mono text-xs text-fg break-all">
+                    {{ diagnostics.active_public_url || t('settingsNetwork.notSet') }}
+                  </code>
+                </div>
+                <div class="border border-border bg-bg rounded-ui px-3 py-2 space-y-0.5">
+                  <div class="text-[11px] text-muted">{{ t('settingsNetwork.activeBasePath') }}</div>
+                  <code class="block font-mono text-xs text-fg break-all">
+                    {{ diagnostics.mounted_base_path || '/' }}
+                    <span v-if="restartRequiredForSubpath" class="text-warn">
+                      → {{ diagnostics.active_base_path || '/' }}
+                    </span>
+                  </code>
+                </div>
+                <div class="border border-border bg-bg rounded-ui px-3 py-2 space-y-0.5">
+                  <div class="text-[11px] text-muted">{{ t('settingsNetwork.activeTrustedCount') }}</div>
+                  <code class="block font-mono tabular-nums text-xs text-fg">
+                    {{ t('settingsNetwork.rangesCount', { count: diagnostics.active_trusted_proxies.length }) }}
+                  </code>
+                </div>
+                <div class="border border-border bg-bg rounded-ui px-3 py-2 space-y-0.5">
+                  <div class="text-[11px] text-muted">{{ t('settingsNetwork.activeFrameAncestors') }}</div>
+                  <code class="block font-mono text-xs text-fg break-all">
+                    {{ diagnostics.active_frame_ancestors }}
+                  </code>
+                </div>
+              </div>
+            </div>
+
+            <!-- Observed Request Headers -->
+            <div class="border border-border rounded-ui overflow-hidden">
+              <header class="border-b border-border bg-obi px-3.5 py-2">
+                <span class="micro-label text-[10px]">{{ t('settingsNetwork.observedHeadersTitle') }}</span>
+              </header>
+              <div class="divide-y divide-border font-mono text-xs bg-bg">
+                <div
+                  v-for="row in headerRows"
+                  :key="row.name"
+                  class="px-3.5 py-2 flex flex-col gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <span class="text-muted shrink-0">{{ row.name }}</span>
+                  <span class="text-fg break-all sm:text-right">{{ row.value || '—' }}</span>
+                </div>
+                <div
+                  class="px-3.5 py-2 flex flex-col gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <span class="text-muted shrink-0">{{ t('settingsNetwork.forwardAuthHeaders') }}</span>
+                  <span class="text-fg break-all sm:text-right">
+                    {{
+                      detectedForwardAuthList.length > 0
+                        ? detectedForwardAuthList.map(([k, v]) => `${k}: ${v}`).join(', ')
+                        : t('settingsNetwork.none')
+                    }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Derived Callback & Integration URLs -->
+            <div class="border border-border rounded-ui overflow-hidden">
+              <header class="border-b border-border bg-obi px-3.5 py-2">
+                <span class="micro-label text-[10px]">{{ t('settingsNetwork.callbacksTitle') }}</span>
+              </header>
+              <div class="divide-y divide-border font-mono text-xs bg-bg">
+                <div class="px-3.5 py-2 flex items-center justify-between gap-2">
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[11px] font-sans text-muted">{{ t('settingsNetwork.oidcCallback') }}</div>
+                    <code class="text-fg break-all">{{ diagnostics.oidc_callback_url }}</code>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm h-10 w-10 sm:h-8 sm:w-8 p-0 justify-center shrink-0"
+                    :aria-label="t('settingsNetwork.oidcCallback')"
+                    @click="copyText('oidc', diagnostics.oidc_callback_url)"
+                  >
+                    <Check v-if="copiedKey === 'oidc'" class="h-3.5 w-3.5 text-ok" />
+                    <Copy v-else class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div class="px-3.5 py-2 flex items-center justify-between gap-2">
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[11px] font-sans text-muted">{{ t('settingsNetwork.plexCallback') }}</div>
+                    <code class="text-fg break-all">{{ diagnostics.plex_callback_url }}</code>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm h-10 w-10 sm:h-8 sm:w-8 p-0 justify-center shrink-0"
+                    :aria-label="t('settingsNetwork.plexCallback')"
+                    @click="copyText('plex', diagnostics.plex_callback_url)"
+                  >
+                    <Check v-if="copiedKey === 'plex'" class="h-3.5 w-3.5 text-ok" />
+                    <Copy v-else class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div class="px-3.5 py-2 flex items-center justify-between gap-2">
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[11px] font-sans text-muted">{{ t('settingsNetwork.arrShimBase') }}</div>
+                    <code class="text-fg break-all">{{ effectiveOrigin }}/api/v3</code>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm h-10 w-10 sm:h-8 sm:w-8 p-0 justify-center shrink-0"
+                    :aria-label="t('settingsNetwork.arrShimBase')"
+                    @click="copyText('arr', `${effectiveOrigin}/api/v3`)"
+                  >
+                    <Check v-if="copiedKey === 'arr'" class="h-3.5 w-3.5 text-ok" />
+                    <Copy v-else class="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </template>
   </div>
 </template>
+

@@ -82,7 +82,7 @@ async fn run_server() -> Result<()> {
     ));
 
     // Load persisted General Settings once at startup to apply log_level and reverse-proxy config.
-    let persisted_general = runtime.settings.get_general().await.ok();
+    let persisted_general = runtime.settings.get_general_saved().await.ok().flatten();
     if !marquee_server::logging::is_rust_log_overridden()
         && let Some(ref general) = persisted_general
     {

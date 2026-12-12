@@ -124,6 +124,86 @@ fn normalize_base_path(raw: &str) -> String {
     }
 }
 
+/// Validates and parses an optional public URL into `(public_origin, base_path, public_is_https)`.
+pub fn parse_public_url_strict(raw: &str) -> Result<(Option<String>, String, bool), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, String::new(), false));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid public_url '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("public_url must use http:// or https://".to_string());
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Err("public_url must have a valid host".to_string());
+    }
+    let public_is_https = parsed.scheme() == "https";
+    let base_path = normalize_base_path(parsed.path());
+    Ok((Some(origin), base_path, public_is_https))
+}
+
+/// Validates and parses a list of IP addresses or CIDR ranges for `trusted_proxies`.
+pub fn parse_trusted_proxies_strict(entries: &[String]) -> Result<Vec<IpNet>, String> {
+    let mut nets = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(net) = t.parse::<IpNet>() {
+            nets.push(canonicalize_ip_net(net));
+        } else if let Ok(ip) = t.parse::<IpAddr>() {
+            nets.push(IpNet::from(ip.to_canonical()));
+        } else {
+            return Err(format!(
+                "Invalid trusted proxy entry '{t}': expected an IP address or CIDR range"
+            ));
+        }
+    }
+    Ok(nets)
+}
+
+/// Validates a CSP `frame-ancestors` directive value against header/directive injection
+/// and unsafe wildcard/scheme values.
+pub fn validate_frame_ancestors(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let value = if trimmed.is_empty() {
+        "'self'"
+    } else {
+        trimmed
+    };
+    if value.len() > 512 {
+        return Err("frame_ancestors must be at most 512 characters".to_string());
+    }
+    if value
+        .chars()
+        .any(|c| !c.is_ascii() || c.is_ascii_control() || matches!(c, ';' | ',' | '"' | '\\'))
+    {
+        return Err("frame_ancestors contains invalid CSP characters".to_string());
+    }
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err("frame_ancestors must not be empty".to_string());
+    }
+    if tokens.len() > 1 && tokens.iter().any(|t| t.eq_ignore_ascii_case("'none'")) {
+        return Err("frame_ancestors cannot combine 'none' with other sources".to_string());
+    }
+    for token in &tokens {
+        let lower = token.to_ascii_lowercase();
+        if lower == "*" {
+            return Err(
+                "Wildcard '*' is not permitted in frame_ancestors (disables clickjacking protection)"
+                    .to_string(),
+            );
+        }
+        if lower.starts_with("javascript:") || lower.starts_with("data:") {
+            return Err(format!("Unsafe scheme in frame_ancestors: {token}"));
+        }
+    }
+    Ok(value.to_string())
+}
+
 fn parse_trusted_proxies<I, S>(entries: I) -> Vec<IpNet>
 where
     I: IntoIterator<Item = S>,
@@ -202,28 +282,33 @@ impl ProxyConfig {
 
         let (trusted_proxies, public_origin, base_path, public_is_https, frame_ancestors) =
             if let Some(g) = general {
-                let trusted = if !g.trusted_proxies.is_empty() {
-                    parse_trusted_proxies(&g.trusted_proxies)
-                } else {
-                    env_trusted_proxies
-                };
-
-                let (origin, bp, is_https) = if !g.public_url.trim().is_empty() {
-                    parse_public_url(&g.public_url)
-                } else {
-                    (env_public_origin, env_base_path, env_public_is_https)
-                };
-
-                let fa = if !g.frame_ancestors.trim().is_empty()
-                    && (g.frame_ancestors.trim() != "'self'"
-                        || env_frame_ancestors == "'self'")
-                {
-                    sanitize_frame_ancestors(&g.frame_ancestors)
-                } else {
-                    env_frame_ancestors
-                };
-
-                (trusted, origin, bp, is_https, fa)
+                match (
+                    parse_trusted_proxies_strict(&g.trusted_proxies),
+                    parse_public_url_strict(&g.public_url),
+                    validate_frame_ancestors(&g.frame_ancestors),
+                ) {
+                    (Ok(trusted), Ok((origin, bp, is_https)), Ok(fa)) => {
+                        (trusted, origin, bp, is_https, fa)
+                    }
+                    (t_res, u_res, f_res) => {
+                        let err = t_res
+                            .err()
+                            .or_else(|| u_res.err())
+                            .or_else(|| f_res.err())
+                            .unwrap_or_else(|| "invalid persisted proxy settings".to_string());
+                        tracing::warn!(
+                            error = %err,
+                            "Ignoring invalid persisted reverse-proxy settings on startup; keeping env defaults"
+                        );
+                        (
+                            env_trusted_proxies,
+                            env_public_origin,
+                            env_base_path,
+                            env_public_is_https,
+                            env_frame_ancestors,
+                        )
+                    }
+                }
             } else {
                 (
                     env_trusted_proxies,
@@ -291,11 +376,17 @@ impl ProxyConfig {
             .any(|net| net.contains(&canonical))
     }
 
+    pub fn public_url_string(&self) -> Option<String> {
+        self.public_origin
+            .as_deref()
+            .map(|origin| format!("{}{}", origin.trim_end_matches('/'), self.base_path))
+    }
+
     pub fn cookie_path(&self) -> &str {
-        if self.base_path.is_empty() {
+        if self.mounted_base_path.is_empty() {
             "/"
         } else {
-            &self.base_path
+            &self.mounted_base_path
         }
     }
 }
@@ -652,7 +743,20 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(traefik_cfg.base_path, "/marquee");
-        assert_eq!(traefik_cfg.cookie_path(), "/marquee");
+        assert_eq!(traefik_cfg.mounted_base_path, "");
+        assert_eq!(traefik_cfg.cookie_path(), "/");
+        let traefik_startup_cfg = ProxyConfig::from_env_and_general(Some(&GeneralSettings {
+            public_url: "https://apps.example.com/marquee".to_string(),
+            trusted_proxies: vec![
+                "127.0.0.1/32".into(),
+                "::1/128".into(),
+                "172.16.0.0/12".into(),
+                "10.0.0.0/8".into(),
+            ],
+            ..Default::default()
+        }));
+        assert_eq!(traefik_startup_cfg.mounted_base_path, "/marquee");
+        assert_eq!(traefik_startup_cfg.cookie_path(), "/marquee");
         let mut traefik_headers = HeaderMap::new();
         traefik_headers.insert("host", "apps.example.com".parse().unwrap());
         traefik_headers.insert("x-forwarded-proto", "https".parse().unwrap());

@@ -4894,6 +4894,7 @@ export interface components {
         ProxyDiagnosticsResponse: {
             active_base_path: string;
             active_frame_ancestors: string;
+            active_public_url?: string | null;
             active_trusted_proxies: string[];
             detected_forward_auth_headers: {
                 [key: string]: string;

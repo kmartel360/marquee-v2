@@ -86,29 +86,26 @@ vi.mock('@/api/settings', () => ({
   putGeneralSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getProxyDiagnostics: vi.fn().mockResolvedValue({
     observed_peer_ip: '172.18.0.5',
-    is_trusted_peer: false,
     effective_client_ip: '172.18.0.5',
-    effective_scheme: 'https',
-    effective_host: 'marquee.kmartel.com',
-    effective_origin: 'https://marquee.kmartel.com',
+    effective_origin: 'http://marquee.lab',
+    is_https: false,
+    matched_trusted_proxy: false,
+    active_public_url: 'https://marquee.lab',
+    active_trusted_proxies: [],
     active_base_path: '',
     mounted_base_path: '',
-    active_public_origin: 'https://marquee.kmartel.com',
-    active_trusted_proxies: [],
+    active_frame_ancestors: "'self'",
     observed_headers: {
-      host: '127.0.0.1:9898',
-      origin: 'https://marquee.kmartel.com',
-      x_forwarded_for: '203.0.113.10',
+      host: 'marquee.lab',
+      x_forwarded_for: '203.0.113.42',
       x_forwarded_proto: 'https',
-      x_forwarded_host: 'marquee.kmartel.com',
+      x_forwarded_host: 'marquee.lab',
+      cf_connecting_ip: null,
     },
-    detected_forward_auth_headers: {
-      'Remote-User': null,
-      'Remote-Email': null,
-      'Remote-Groups': null,
-    },
-    warnings: ['Peer IP 172.18.0.5 is not in Trusted Proxies.'],
-    suggestions: ['Add 172.18.0.5/32 to Trusted Proxies.'],
+    detected_forward_auth_headers: {},
+    oidc_callback_url: 'https://marquee.lab/auth/oidc/callback',
+    plex_callback_url: 'https://marquee.lab/login',
+    suggestions: ['X-Forwarded-* headers were received, but the TCP peer IP is not in Trusted Proxies.'],
   }),
   getAutomationSettings: vi.fn().mockResolvedValue({
     rss_sync_interval_minutes: 15,
@@ -323,19 +320,70 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('(Configured)');
   });
 
-  it('renders GeneralSettingsView with both Network & URLs tabs and Trust IP action', async () => {
+  it('renders GeneralSettingsView Proxy & URLs tab, trusts peer IP, saves, and switches to Diagnostics tab', async () => {
+    const settingsApi = await import('@/api/settings');
     const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
+
     expect(wrapper.text()).toContain('Proxy & URLs');
     expect(wrapper.text()).toContain('Proxy & Auth Diagnostics');
     expect(wrapper.text()).toContain('172.18.0.5');
-    expect(wrapper.text()).toContain('Trust IP');
+    expect(wrapper.text()).toContain('Direct / Untrusted');
 
-    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Diagnostics'));
-    expect(diagTab).toBeDefined();
+    const trustBtn = wrapper.findAll('button').find((b) => b.text().includes('Trust IP'));
+    expect(trustBtn).toBeTruthy();
+    await trustBtn!.trigger('click');
+    expect(wrapper.text()).toContain('Unsaved changes');
+
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+    expect(settingsApi.putGeneralSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        public_url: 'https://marquee.lab',
+        trusted_proxies: ['172.18.0.5/32'],
+      }),
+    );
+
+    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Proxy & Auth Diagnostics'));
+    expect(diagTab).toBeTruthy();
     await diagTab!.trigger('click');
     await flushPromises();
-    expect(wrapper.text()).toContain('OBSERVED PROXY HEADERS');
+
+    expect(wrapper.text()).toContain('Live Proxy & Auth Diagnostics');
+    expect(wrapper.text()).toContain('203.0.113.42');
+    expect(wrapper.text()).toContain('https://marquee.lab/auth/oidc/callback');
+  });
+
+  it('shows subpath restart banner in GeneralSettingsView when active_base_path differs from mounted_base_path', async () => {
+    const settingsApi = await import('@/api/settings');
+    vi.mocked(settingsApi.getProxyDiagnostics).mockResolvedValueOnce({
+      observed_peer_ip: '172.18.0.5',
+      effective_client_ip: '203.0.113.42',
+      effective_origin: 'https://marquee.lab',
+      is_https: true,
+      matched_trusted_proxy: true,
+      active_public_url: 'https://marquee.lab/marquee',
+      active_trusted_proxies: ['172.16.0.0/12'],
+      active_base_path: '/marquee',
+      mounted_base_path: '',
+      active_frame_ancestors: "'self'",
+      observed_headers: {
+        host: 'marquee.lab',
+        x_forwarded_for: '203.0.113.42',
+        x_forwarded_proto: 'https',
+        x_forwarded_host: 'marquee.lab',
+        cf_connecting_ip: null,
+      },
+      detected_forward_auth_headers: {},
+      oidc_callback_url: 'https://marquee.lab/marquee/auth/oidc/callback',
+      plex_callback_url: 'https://marquee.lab/marquee/login',
+      suggestions: [],
+    });
+
+    const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Restart required to apply subpath change');
+    expect(wrapper.text()).toContain('/marquee');
   });
 
   it('renders AuthSettingsView and persists jellyfin.server_url + forward-auth warning', async () => {

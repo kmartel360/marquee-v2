@@ -569,13 +569,16 @@ impl SettingsService {
         Self { config, http }
     }
 
-    pub async fn get_general(&self) -> Result<GeneralSettings, CoreError> {
+    pub async fn get_general_saved(&self) -> Result<Option<GeneralSettings>, CoreError> {
         Ok(self
             .config
             .get_json::<GeneralSettings>(CONFIG_KEY_GENERAL)
             .await?
-            .map(|(_, v)| v)
-            .unwrap_or_default())
+            .map(|(_, v)| v))
+    }
+
+    pub async fn get_general(&self) -> Result<GeneralSettings, CoreError> {
+        Ok(self.get_general_saved().await?.unwrap_or_default())
     }
 
     pub async fn update_general(

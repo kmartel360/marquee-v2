@@ -24,7 +24,10 @@ use marquee_integrations::{TmdbTestOutcome, TvdbTestOutcome};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
-use crate::proxy::RequestContext;
+use crate::proxy::{
+    RequestContext, parse_public_url_strict, parse_trusted_proxies_strict,
+    validate_frame_ancestors,
+};
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 fn default_frame_ancestors_dto() -> String {
@@ -119,6 +122,7 @@ pub struct ProxyDiagnosticsResponse {
     pub effective_origin: Option<String>,
     pub is_https: bool,
     pub matched_trusted_proxy: bool,
+    pub active_public_url: Option<String>,
     pub active_trusted_proxies: Vec<String>,
     pub active_base_path: String,
     pub mounted_base_path: String,
@@ -607,7 +611,25 @@ async fn get_general(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
-    let cfg = state.runtime.settings.get_general().await?;
+    let cfg = match state.runtime.settings.get_general_saved().await? {
+        Some(saved) => saved,
+        None => {
+            let proxy_snap = state.proxy.snapshot();
+            let mut defaults = GeneralSettings::default();
+            if let Some(url) = proxy_snap.public_url_string() {
+                defaults.public_url = url;
+            }
+            if !proxy_snap.trusted_proxies.is_empty() {
+                defaults.trusted_proxies = proxy_snap
+                    .trusted_proxies
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            defaults.frame_ancestors = proxy_snap.frame_ancestors.clone();
+            defaults
+        }
+    };
     Ok(Json(cfg.into()))
 }
 
@@ -623,9 +645,19 @@ async fn update_general(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
-    Json(body): Json<GeneralSettingsDto>,
+    Json(mut body): Json<GeneralSettingsDto>,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
+
+    // Validate reverse-proxy fields before persisting so invalid CIDRs/URLs/CSP
+    // never get saved or leave runtime state diverged from the database.
+    parse_public_url_strict(&body.public_url).map_err(ApiError::BadRequest)?;
+    let parsed_proxies =
+        parse_trusted_proxies_strict(&body.trusted_proxies).map_err(ApiError::BadRequest)?;
+    body.trusted_proxies = parsed_proxies.iter().map(ToString::to_string).collect();
+    body.frame_ancestors =
+        validate_frame_ancestors(&body.frame_ancestors).map_err(ApiError::BadRequest)?;
+
     let updated = state.runtime.settings.update_general(body.into()).await?;
     state.proxy.reload_from_general(&updated);
     if !crate::logging::is_rust_log_overridden() {
@@ -636,6 +668,11 @@ async fn update_general(
             "persisted log_level updated, but RUST_LOG environment override remains active"
         );
     }
+    tracing::info!(
+        public_url = %updated.public_url,
+        trusted_proxies = updated.trusted_proxies.len(),
+        "runtime reverse-proxy settings updated"
+    );
     state
         .record_audit(
             Some(principal.user_id),
@@ -843,12 +880,13 @@ async fn get_proxy_diagnostics(
     }
 
     let proxy = state.proxy.snapshot();
+    let active_public_url = proxy.public_url_string();
     let base_origin = if !general.public_url.trim().is_empty() {
         general.public_url.trim().trim_end_matches('/').to_string()
-    } else if let Some(origin) = proxy.public_origin.as_deref() {
-        format!("{}{}", origin.trim_end_matches('/'), proxy.base_path)
+    } else if let Some(ref url) = active_public_url {
+        url.clone()
     } else if let Some(origin) = ctx.effective_origin() {
-        format!("{}{}", origin.trim_end_matches('/'), proxy.base_path)
+        format!("{}{}", origin.trim_end_matches('/'), proxy.mounted_base_path)
     } else {
         "http://localhost:9898".to_string()
     };
@@ -889,6 +927,7 @@ async fn get_proxy_diagnostics(
         effective_origin: ctx.effective_origin(),
         is_https: ctx.is_https,
         matched_trusted_proxy: ctx.is_trusted_proxy,
+        active_public_url,
         active_trusted_proxies: proxy
             .trusted_proxies
             .iter()

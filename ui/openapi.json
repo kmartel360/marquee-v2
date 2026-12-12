@@ -19381,6 +19381,12 @@
           "active_frame_ancestors": {
             "type": "string"
           },
+          "active_public_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "active_trusted_proxies": {
             "type": "array",
             "items": {

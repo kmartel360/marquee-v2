@@ -1297,4 +1297,210 @@ async fn proxy_live_reload_and_forward_auth_group_mapping() {
     assert_eq!(cf_json["roles"], json!(["Viewer"]));
 }
 
+#[tokio::test]
+async fn live_proxy_settings_reload_unblocks_reverse_proxy_origin_and_headers() {
+    use axum::extract::ConnectInfo;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let (_dir, runtime, app, _admin, _api_key) = boot_env().await;
+
+    let (_principal, session_token) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login_local");
+    let cookie_header = format!("marquee_v2_session={session_token}");
+    let proxy_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 18, 0, 5)), 54321);
+
+    // 1. Before saving reverse-proxy settings, a cookie-authenticated mutation from
+    //    https://marquee.kmartel.com behind an untrusted Pangolin proxy is rejected with 403.
+    let mut blocked_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header("cookie", &cookie_header)
+        .header("x-requested-with", "Marquee")
+        .header("origin", "https://marquee.kmartel.com")
+        .header("host", "marquee.kmartel.com")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "marquee.kmartel.com")
+        .header("x-forwarded-for", "203.0.113.42")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "instance_name": "Marquee",
+                "public_url": "https://marquee.kmartel.com",
+                "trusted_proxies": ["172.16.0.0/12"],
+                "frame_ancestors": "'self'",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    blocked_req
+        .extensions_mut()
+        .insert(ConnectInfo(proxy_peer));
+    let blocked_res = app.clone().oneshot(blocked_req).await.unwrap();
+    assert_eq!(blocked_res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Save Public URL + Trusted Proxies + CSP frame-ancestors from LAN (same-origin http).
+    let mut save_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header("cookie", &cookie_header)
+        .header("x-requested-with", "Marquee")
+        .header("origin", "http://192.168.1.10:9898")
+        .header("host", "192.168.1.10:9898")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "instance_name": "Marquee",
+                "public_url": "https://marquee.kmartel.com",
+                "trusted_proxies": ["127.0.0.1/32", "172.16.0.0/12"],
+                "frame_ancestors": "'self' https://home.kmartel.com",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    save_req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+        44444,
+    )));
+    let save_res = app.clone().oneshot(save_req).await.unwrap();
+    assert_eq!(save_res.status(), StatusCode::OK);
+
+    // 3. Immediately (no restart), the exact same reverse-proxied mutation succeeds,
+    //    recognizes HTTPS + trusted proxy, and emits the updated CSP frame-ancestors.
+    let mut allowed_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header("cookie", &cookie_header)
+        .header("x-requested-with", "Marquee")
+        .header("origin", "https://marquee.kmartel.com")
+        .header("host", "marquee.kmartel.com")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "marquee.kmartel.com")
+        .header("x-forwarded-for", "203.0.113.42")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "instance_name": "Marquee Live",
+                "public_url": "https://marquee.kmartel.com",
+                "trusted_proxies": ["127.0.0.1/32", "172.16.0.0/12"],
+                "frame_ancestors": "'self' https://home.kmartel.com",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    allowed_req
+        .extensions_mut()
+        .insert(ConnectInfo(proxy_peer));
+    let allowed_res = app.clone().oneshot(allowed_req).await.unwrap();
+    assert_eq!(allowed_res.status(), StatusCode::OK);
+    let csp = allowed_res
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("frame-ancestors 'self' https://home.kmartel.com"),
+        "expected updated CSP frame-ancestors, got: {csp}"
+    );
+
+    // 4. Diagnostics immediately reflect the trusted proxy, HTTPS, client IP, and live config.
+    let mut diag_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/settings/general/proxy-diagnostics")
+        .header("cookie", &cookie_header)
+        .header("host", "marquee.kmartel.com")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "marquee.kmartel.com")
+        .header("x-forwarded-for", "203.0.113.42")
+        .body(Body::empty())
+        .unwrap();
+    diag_req.extensions_mut().insert(ConnectInfo(proxy_peer));
+    let diag_res = app.clone().oneshot(diag_req).await.unwrap();
+    assert_eq!(diag_res.status(), StatusCode::OK);
+    let diag_body = axum::body::to_bytes(diag_res.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let diag_json: Value = serde_json::from_slice(&diag_body).unwrap();
+    assert_eq!(diag_json["matched_trusted_proxy"], true);
+    assert_eq!(diag_json["is_https"], true);
+    assert_eq!(diag_json["effective_client_ip"], "203.0.113.42");
+    assert_eq!(diag_json["effective_origin"], "https://marquee.kmartel.com");
+    assert_eq!(diag_json["active_public_url"], "https://marquee.kmartel.com");
+    assert_eq!(diag_json["mounted_base_path"], "");
+    assert_eq!(diag_json["active_base_path"], "");
+
+    // 5. Invalid trusted proxy CIDR and wildcard frame_ancestors are rejected with 400.
+    let mut bad_cidr_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header("cookie", &cookie_header)
+        .header("x-requested-with", "Marquee")
+        .header("origin", "https://marquee.kmartel.com")
+        .header("host", "marquee.kmartel.com")
+        .header("x-forwarded-proto", "https")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "instance_name": "Marquee Live",
+                "public_url": "https://marquee.kmartel.com",
+                "trusted_proxies": ["not-a-cidr"],
+                "frame_ancestors": "'self'",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    bad_cidr_req
+        .extensions_mut()
+        .insert(ConnectInfo(proxy_peer));
+    let bad_cidr_res = app.clone().oneshot(bad_cidr_req).await.unwrap();
+    assert_eq!(bad_cidr_res.status(), StatusCode::BAD_REQUEST);
+
+    let mut wildcard_csp_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header("cookie", &cookie_header)
+        .header("x-requested-with", "Marquee")
+        .header("origin", "https://marquee.kmartel.com")
+        .header("host", "marquee.kmartel.com")
+        .header("x-forwarded-proto", "https")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "instance_name": "Marquee Live",
+                "public_url": "https://marquee.kmartel.com",
+                "trusted_proxies": ["172.16.0.0/12"],
+                "frame_ancestors": "*",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    wildcard_csp_req
+        .extensions_mut()
+        .insert(ConnectInfo(proxy_peer));
+    let wildcard_csp_res = app.clone().oneshot(wildcard_csp_req).await.unwrap();
+    assert_eq!(wildcard_csp_res.status(), StatusCode::BAD_REQUEST);
+}
+
 

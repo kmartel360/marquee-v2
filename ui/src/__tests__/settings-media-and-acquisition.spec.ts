@@ -36,8 +36,10 @@ vi.mock('@/api/settings', () => ({
     effective_origin: 'https://marquee.example.com',
     is_https: true,
     matched_trusted_proxy: true,
+    active_public_url: 'https://marquee.example.com',
     active_trusted_proxies: [],
     active_base_path: '',
+    mounted_base_path: '',
     active_frame_ancestors: "'self'",
     observed_headers: { host: 'marquee.example.com', x_forwarded_for: null, x_forwarded_proto: null, x_forwarded_host: null, cf_connecting_ip: null },
     detected_forward_auth_headers: {},
@@ -411,6 +413,10 @@ describe('Settings — Media & Acquisition', () => {
 
   it('renders GeneralSettingsView with derived OIDC & Arr endpoints', async () => {
     const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+    const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Proxy & Auth Diagnostics'));
+    expect(diagTab).toBeTruthy();
+    await diagTab!.trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('https://marquee.example.com/auth/oidc/callback');
     expect(wrapper.text()).toContain('https://marquee.example.com/api/v3');
