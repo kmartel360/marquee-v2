@@ -1,0 +1,748 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use marquee_db::entities::{
+    activity_history, episodes, media_file_episodes, media_files, version_targets,
+};
+use marquee_db::rollups::recompute_target_rollups;
+use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
+use marquee_domain::quality::{CompiledRuleset, QualityProfile};
+use marquee_domain::{
+    ActivityEventType, ActivityHistoryId, EpisodeId, LibraryId, MediaItemId, QualityProfileId,
+    TrackedDownloadId, VersionTargetId,
+};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use serde_json::json;
+
+use crate::error::CoreError;
+use crate::events::DomainEvent;
+use crate::media_fs::{
+    ExtractedFileMetadata, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, TransferMode, TransferOutcome, extract_file_metadata,
+    hash_dedup_key, load_hygiene_policy, load_media_management_config, resolve_target_base_dir,
+};
+use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+
+use super::naming::{
+    build_naming_context, clean_opt_len, model_to_media_file_view, render_relative_path,
+};
+use super::relocation::ImportRelocationPlan;
+use super::transfer::{
+    PrepareTransferInput, RetireFilesInput, prepare_and_transfer_import, retire_import_files,
+    rollback_disk_transfer,
+};
+use super::{
+    ImportFileRequest, ImportFileResult, ImportMode, ImportService, TargetImportContext,
+};
+
+struct ImportCommitInput {
+    target_id: i64,
+    media_item_id: i64,
+    old_library_id: i64,
+    library_id: i64,
+    item_title: String,
+    final_rel_path: String,
+    size_bytes: i64,
+    ep_ids_raw: Vec<i64>,
+    primary_episode_id: Option<i64>,
+    superseded_ids: Vec<i64>,
+    replaced_rel_paths: Vec<String>,
+    extra_rel_paths: Vec<String>,
+    meta: ExtractedFileMetadata,
+    edition_clean: Option<String>,
+    orig_name_clean: Option<String>,
+    req_source_title: String,
+    protocol_str: Option<String>,
+    indexer_name: Option<String>,
+    client_name: Option<String>,
+    tracked_download_id: Option<i64>,
+    updated_standalone_folder_path: Option<String>,
+    reloc_tx_info: Option<(i64, i64, String, String, i64, Option<i64>)>,
+    old_refresh_path_str: Option<String>,
+    dest_parent_str: String,
+    refresh_dedup_key: String,
+    is_upgrade: bool,
+    outcome: TransferOutcome,
+    profile: Option<QualityProfile>,
+    ruleset: Arc<CompiledRuleset>,
+}
+
+impl ImportService {
+    pub async fn import_file(
+        &self,
+        req: ImportFileRequest,
+    ) -> Result<ImportFileResult, CoreError> {
+        let cfg = load_media_management_config(&self.config_store).await?;
+        if cfg.read_only_mode {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; filesystem imports are blocked".to_string(),
+            ));
+        }
+        let hygiene = load_hygiene_policy(&self.config_store).await?;
+
+        let size_bytes = validate_source_file(&req.source_path).await?;
+        let ctx = self.load_target_context(req.version_target_id).await?;
+        let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
+        let src_file_name = self
+            .enforce_hygiene(&ctx, &req, &compiled_hygiene)
+            .await?;
+
+        let (ep_ids_raw, matched_episodes) = resolve_matched_episodes(&ctx, &req.episode_ids)?;
+
+        let profile = match ctx.target.quality_profile_id {
+            Some(pid) => Some(
+                self.quality
+                    .get_domain_profile(QualityProfileId::new(pid))
+                    .await?,
+            ),
+            None => None,
+        };
+        let ruleset = self.quality.compiled_ruleset().await?;
+
+        let probed = if cfg.use_ffprobe {
+            self.prober.probe_file(&req.source_path).await
+        } else {
+            None
+        };
+
+        let orig_name = req
+            .source_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&src_file_name);
+        let meta = extract_file_metadata(
+            &src_file_name,
+            Some(orig_name),
+            size_bytes,
+            ctx.media_item.runtime_mins,
+            ctx.media_item.original_language.as_deref(),
+            probed.as_ref(),
+            profile.as_ref(),
+            Some(ruleset.as_ref()),
+        );
+
+        let naming_ctx = build_naming_context(&ctx, &matched_episodes, &meta, Some(orig_name));
+        let ext = req
+            .source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mkv");
+        let proposed_rel = render_relative_path(&cfg, &ctx, &matched_episodes, &naming_ctx, ext);
+
+        let old_root_path = PathBuf::from(&ctx.root_folder.path);
+        let old_folder_path = ctx.target.folder_path.clone();
+
+        let relocation: Option<ImportRelocationPlan> = self
+            .plan_import_relocation(&ctx, &meta, &old_root_path, &old_folder_path)
+            .await?;
+
+        let root_path = relocation
+            .as_ref()
+            .map(|r| r.new_root_path.clone())
+            .unwrap_or_else(|| old_root_path.clone());
+        let dest_folder_rel = relocation
+            .as_ref()
+            .map(|r| r.new_folder_path.clone())
+            .unwrap_or_else(|| old_folder_path.clone());
+
+        let superseded_entries =
+            collect_superseded_entries(&ctx, &ep_ids_raw, req.replace_existing);
+        let transfer_mode = resolve_transfer_mode(req.mode, cfg.use_hardlinks);
+
+        let prepared = prepare_and_transfer_import(PrepareTransferInput {
+            root_path: root_path.clone(),
+            old_root_path: old_root_path.clone(),
+            old_folder_rel: old_folder_path.clone(),
+            target_folder_rel: dest_folder_rel,
+            proposed_rel,
+            source_path: req.source_path.clone(),
+            size_bytes,
+            transfer_mode,
+            superseded_entries,
+            cfg: cfg.clone(),
+            compiled_hygiene,
+        })
+        .await?;
+
+        let is_upgrade = prepared.disk_transfer.outcome != TransferOutcome::AlreadyInPlace
+            && !prepared.other_superseded_ids.is_empty();
+        let dest_parent_str = prepared
+            .dest_abs
+            .parent()
+            .unwrap_or(prepared.dest_abs.as_path())
+            .to_string_lossy()
+            .to_string();
+        let refresh_dedup_key = hash_dedup_key("refresh", &dest_parent_str);
+        let old_refresh_path_str = relocation.as_ref().map(|_| {
+            resolve_target_base_dir(&old_root_path, &old_folder_path)
+                .map(|(d, _)| d.to_string_lossy().to_string())
+                .unwrap_or_else(|_| {
+                    old_root_path
+                        .join(&old_folder_path)
+                        .to_string_lossy()
+                        .to_string()
+                })
+        });
+        let reloc_tx_info = relocation.as_ref().map(|r| {
+            (
+                r.new_library_id,
+                r.new_root_folder_id,
+                r.new_folder_path.clone(),
+                r.new_label.clone(),
+                r.rule_id.as_i64(),
+                r.replace_sibling_id,
+            )
+        });
+        let reloc_replace_files = relocation
+            .as_ref()
+            .map(|r| r.replace_sibling_files.clone())
+            .unwrap_or_default();
+
+        let commit_input = ImportCommitInput {
+            target_id: ctx.target.id,
+            media_item_id: ctx.media_item.id,
+            old_library_id: ctx.target.library_id,
+            library_id: reloc_tx_info
+                .as_ref()
+                .map(|(lid, ..)| *lid)
+                .unwrap_or(ctx.target.library_id),
+            item_title: ctx.media_item.title.clone(),
+            final_rel_path: prepared.final_rel_path.clone(),
+            size_bytes,
+            ep_ids_raw: ep_ids_raw.clone(),
+            primary_episode_id: matched_episodes.first().map(|e| e.id),
+            superseded_ids: prepared.superseded_ids,
+            replaced_rel_paths: prepared.replaced_rel_paths.clone(),
+            extra_rel_paths: prepared.disk_transfer.extra_rel_paths.clone(),
+            meta,
+            edition_clean: naming_ctx.edition,
+            orig_name_clean: clean_opt_len(Some(orig_name.to_string()), 512),
+            req_source_title: clean_opt_len(req.source_title.clone(), 512)
+                .unwrap_or_else(|| src_file_name.chars().take(512).collect()),
+            protocol_str: req.protocol.map(|p| p.as_str().to_string()),
+            indexer_name: clean_opt_len(req.indexer_name.clone(), 128),
+            client_name: clean_opt_len(req.download_client_name.clone(), 128),
+            tracked_download_id: req.tracked_download_id.map(TrackedDownloadId::as_i64),
+            updated_standalone_folder_path: prepared.updated_standalone_folder_path,
+            reloc_tx_info,
+            old_refresh_path_str,
+            dest_parent_str,
+            refresh_dedup_key,
+            is_upgrade,
+            outcome: prepared.disk_transfer.outcome,
+            profile,
+            ruleset,
+        };
+
+        let (saved_row, history_id) = match self.commit_import_tx(commit_input).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                rollback_disk_transfer(
+                    req.source_path.clone(),
+                    prepared.dest_abs,
+                    prepared.disk_transfer,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        let extra_backups: Vec<(PathBuf, PathBuf)> = prepared
+            .disk_transfer
+            .extras
+            .into_iter()
+            .filter_map(|e| e.overwritten_backup)
+            .collect();
+        let retired = retire_import_files(RetireFilesInput {
+            cfg,
+            root_path,
+            old_root_path,
+            dest_abs: prepared.dest_abs.clone(),
+            same_path_backup: prepared.disk_transfer.same_path_backup,
+            extra_backups,
+            replaced_abs_paths: prepared.replaced_abs_paths,
+            reloc_replace_files,
+        })
+        .await;
+
+        self.publish_import_events(
+            ctx.media_item.id,
+            &ctx.media_item.title,
+            req.tracked_download_id,
+            is_upgrade,
+        );
+
+        let media_file = model_to_media_file_view(
+            saved_row,
+            ep_ids_raw.into_iter().map(EpisodeId::new).collect(),
+        );
+
+        Ok(ImportFileResult {
+            media_file,
+            destination_path: prepared.dest_abs,
+            relative_path: prepared.final_rel_path,
+            transfer_outcome: prepared.disk_transfer.outcome,
+            is_upgrade,
+            replaced_files: prepared.replaced_rel_paths,
+            recycled_paths: retired,
+            extra_files_imported: prepared.disk_transfer.extra_rel_paths,
+            activity_history_id: history_id,
+        })
+    }
+
+    async fn enforce_hygiene(
+        &self,
+        ctx: &TargetImportContext,
+        req: &ImportFileRequest,
+        compiled_hygiene: &CompiledHygienePolicy,
+    ) -> Result<String, CoreError> {
+        let src_str = req.source_path.to_string_lossy().to_string();
+        let src_file_name = req
+            .source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| src_str.clone());
+
+        match compiled_hygiene.inspect(&[src_str.as_str()]) {
+            HygieneVerdict::Clean => Ok(src_file_name),
+            HygieneVerdict::Blocked {
+                reason,
+                offending_file,
+            } => {
+                self.record_import_failed(
+                    ctx,
+                    req,
+                    req.source_title.as_deref().unwrap_or(&src_file_name),
+                    &reason,
+                    &offending_file,
+                )
+                .await;
+                Err(CoreError::validation(
+                    format!("Import blocked by hygiene policy: {reason} ({offending_file})"),
+                    Some("source_path"),
+                ))
+            }
+            HygieneVerdict::PackedArchiveOnly => {
+                self.record_import_failed(
+                    ctx,
+                    req,
+                    req.source_title.as_deref().unwrap_or(&src_file_name),
+                    "packed_archive_only",
+                    &src_str,
+                )
+                .await;
+                Err(CoreError::validation(
+                    format!(
+                        "Import blocked by hygiene policy: packed archive requires extraction ({src_str})"
+                    ),
+                    Some("source_path"),
+                ))
+            }
+        }
+    }
+
+    async fn commit_import_tx(
+        &self,
+        input: ImportCommitInput,
+    ) -> Result<(media_files::Model, ActivityHistoryId), CoreError> {
+        let now = Utc::now().fixed_offset();
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let existing_same = media_files::Entity::find()
+                        .filter(media_files::Column::VersionTargetId.eq(input.target_id))
+                        .filter(media_files::Column::RelativePath.eq(&input.final_rel_path))
+                        .one(tx)
+                        .await?;
+
+                    let saved = if let Some(row) = existing_same {
+                        let mut active: media_files::ActiveModel = row.into();
+                        apply_metadata_to_media_file(
+                            &mut active,
+                            input.size_bytes,
+                            &input.meta,
+                            input.edition_clean,
+                            input.orig_name_clean,
+                        );
+                        active.update(tx).await?
+                    } else {
+                        let mut active = media_files::ActiveModel {
+                            version_target_id: Set(input.target_id),
+                            relative_path: Set(input.final_rel_path.clone()),
+                            part_number: Set(None),
+                            discovered_at: Set(now),
+                            ..Default::default()
+                        };
+                        apply_metadata_to_media_file(
+                            &mut active,
+                            input.size_bytes,
+                            &input.meta,
+                            input.edition_clean,
+                            input.orig_name_clean,
+                        );
+                        active.insert(tx).await?
+                    };
+
+                    media_file_episodes::Entity::delete_many()
+                        .filter(media_file_episodes::Column::MediaFileId.eq(saved.id))
+                        .exec(tx)
+                        .await?;
+                    for eid in &input.ep_ids_raw {
+                        media_file_episodes::ActiveModel {
+                            media_file_id: Set(saved.id),
+                            episode_id: Set(*eid),
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    let delete_ids: Vec<i64> = input
+                        .superseded_ids
+                        .into_iter()
+                        .filter(|&id| id != saved.id)
+                        .collect();
+                    if !delete_ids.is_empty() {
+                        media_files::Entity::delete_many()
+                            .filter(media_files::Column::Id.is_in(delete_ids))
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    if let Some((
+                        new_lib_id,
+                        new_rf_id,
+                        ref new_folder_path,
+                        ref new_label,
+                        rule_id,
+                        replace_sib_id,
+                    )) = input.reloc_tx_info
+                    {
+                        if let Some(rep_id) = replace_sib_id {
+                            version_targets::Entity::delete_by_id(rep_id)
+                                .exec(tx)
+                                .await?;
+                        }
+                        if let Some(target_row) =
+                            version_targets::Entity::find_by_id(input.target_id)
+                                .one(tx)
+                                .await?
+                        {
+                            let mut active: version_targets::ActiveModel = target_row.into();
+                            active.library_id = Set(new_lib_id);
+                            active.root_folder_id = Set(new_rf_id);
+                            active.folder_path = Set(input
+                                .updated_standalone_folder_path
+                                .clone()
+                                .unwrap_or_else(|| new_folder_path.clone()));
+                            active.label = Set(new_label.clone());
+                            active.routed_by_rule_id = Set(Some(rule_id));
+                            active.updated_at = Set(now);
+                            active.update(tx).await?;
+                        }
+                    } else if let Some(ref new_folder_path) = input.updated_standalone_folder_path
+                        && let Some(target_row) =
+                            version_targets::Entity::find_by_id(input.target_id)
+                                .one(tx)
+                                .await?
+                        && target_row.folder_path != *new_folder_path
+                    {
+                        let mut active: version_targets::ActiveModel = target_row.into();
+                        active.folder_path = Set(new_folder_path.clone());
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+                    }
+
+                    recompute_target_rollups(
+                        tx,
+                        VersionTargetId::new(input.target_id),
+                        input.profile.as_ref(),
+                        Some(input.ruleset.as_ref()),
+                    )
+                    .await?;
+
+                    let event_type = if input.is_upgrade {
+                        ActivityEventType::Upgraded
+                    } else {
+                        ActivityEventType::Imported
+                    };
+                    let mut details_map = json!({
+                        "relative_path": input.final_rel_path,
+                        "transfer_outcome": input.outcome,
+                        "replaced_files": input.replaced_rel_paths,
+                        "extra_files": input.extra_rel_paths,
+                        "size_bytes": input.size_bytes,
+                    });
+                    if let Some((new_lib_id, _, _, _, rule_id, replace_sib_id)) =
+                        input.reloc_tx_info
+                        && let Some(obj) = details_map.as_object_mut()
+                    {
+                        obj.insert(
+                            "relocated_from_library_id".to_string(),
+                            json!(input.old_library_id),
+                        );
+                        obj.insert("relocated_to_library_id".to_string(), json!(new_lib_id));
+                        obj.insert("routed_by_rule_id".to_string(), json!(rule_id));
+                        if let Some(rep_id) = replace_sib_id {
+                            obj.insert("replaced_target_id".to_string(), json!(rep_id));
+                        }
+                    }
+
+                    let history_row = activity_history::ActiveModel {
+                        event_type: Set(event_type.as_str().to_string()),
+                        media_item_id: Set(Some(input.media_item_id)),
+                        version_target_id: Set(Some(input.target_id)),
+                        episode_id: Set(input.primary_episode_id),
+                        tracked_download_id: Set(input.tracked_download_id),
+                        source_title: Set(input.req_source_title.clone()),
+                        quality: Set(clean_opt_len(input.meta.quality_tier.clone(), 64)),
+                        custom_format_score: Set(input.meta.custom_format_score),
+                        protocol: Set(input.protocol_str.clone()),
+                        indexer_name: Set(input.indexer_name),
+                        download_client_name: Set(input.client_name),
+                        details_json: Set(details_map.to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    if let Some(ref old_path_str) = input.old_refresh_path_str {
+                        let old_dedup = hash_dedup_key("ms_refresh:delete", old_path_str);
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                dedup_key: Some(old_dedup),
+                                payload: json!({
+                                    "event": "delete",
+                                    "library_id": LibraryId::new(input.old_library_id),
+                                    "media_item_id": MediaItemId::new(input.media_item_id),
+                                    "version_target_id": VersionTargetId::new(input.target_id),
+                                    "path": old_path_str,
+                                }),
+                            },
+                        )
+                        .await?;
+                    }
+
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                            dedup_key: Some(input.refresh_dedup_key),
+                            payload: json!({
+                                "library_id": LibraryId::new(input.library_id),
+                                "media_item_id": MediaItemId::new(input.media_item_id),
+                                "version_target_id": VersionTargetId::new(input.target_id),
+                                "path": input.dest_parent_str,
+                            }),
+                        },
+                    )
+                    .await?;
+
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                            dedup_key: None,
+                            payload: json!({
+                                "event": if input.is_upgrade { "on_upgrade" } else { "on_import" },
+                                "media_item_id": MediaItemId::new(input.media_item_id),
+                                "version_target_id": VersionTargetId::new(input.target_id),
+                                "title": input.item_title,
+                                "source_title": input.req_source_title,
+                                "quality": input.meta.quality_tier,
+                                "is_upgrade": input.is_upgrade,
+                                "relative_path": input.final_rel_path,
+                            }),
+                        },
+                    )
+                    .await?;
+
+                    if input.protocol_str.as_deref() == Some("torrent") {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
+                                dedup_key: None,
+                                payload: json!({
+                                    "path": input.dest_parent_str,
+                                    "relative_path": input.final_rel_path,
+                                    "source_title": input.req_source_title,
+                                    "tracked_download_id": input.tracked_download_id,
+                                }),
+                            },
+                        )
+                        .await?;
+                    }
+
+                    Ok::<_, CoreError>((saved, ActivityHistoryId::new(history_row.id)))
+                })
+            })
+            .await
+    }
+
+    fn publish_import_events(
+        &self,
+        media_item_id: i64,
+        item_title: &str,
+        tracked_download_id: Option<TrackedDownloadId>,
+        is_upgrade: bool,
+    ) {
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: MediaItemId::new(media_item_id),
+            reason: if is_upgrade {
+                "media.upgraded".to_string()
+            } else {
+                "media.imported".to_string()
+            },
+        });
+
+        if let Some(td_id) = tracked_download_id {
+            self.events.publish(DomainEvent::DownloadImported {
+                tracked_download_id: td_id,
+                media_item_id: Some(MediaItemId::new(media_item_id)),
+                title: item_title.to_string(),
+                is_upgrade,
+            });
+        }
+    }
+}
+
+async fn validate_source_file(source_path: &Path) -> Result<i64, CoreError> {
+    let src_meta = tokio::fs::symlink_metadata(source_path).await.map_err(|e| {
+        CoreError::validation(
+            format!(
+                "Source file '{}' is not accessible: {e}",
+                source_path.display()
+            ),
+            Some("source_path"),
+        )
+    })?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+        return Err(CoreError::validation(
+            format!(
+                "Source path '{}' must be an existing regular file",
+                source_path.display()
+            ),
+            Some("source_path"),
+        ));
+    }
+    Ok(i64::try_from(src_meta.len()).unwrap_or(i64::MAX))
+}
+
+fn resolve_matched_episodes(
+    ctx: &TargetImportContext,
+    episode_ids: &[EpisodeId],
+) -> Result<(Vec<i64>, Vec<episodes::Model>), CoreError> {
+    let ep_ids_raw: Vec<i64> = episode_ids
+        .iter()
+        .map(|e| e.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    if ctx.media_item.media_type == "movie" {
+        if !ep_ids_raw.is_empty() {
+            return Err(CoreError::validation(
+                "Movie imports cannot specify episode_ids",
+                Some("episode_ids"),
+            ));
+        }
+        return Ok((ep_ids_raw, Vec::new()));
+    }
+
+    if ep_ids_raw.is_empty() {
+        return Err(CoreError::validation(
+            "Series/anime imports must specify at least one episode_id",
+            Some("episode_ids"),
+        ));
+    }
+    let by_id: HashMap<i64, &episodes::Model> =
+        ctx.item_episodes.iter().map(|e| (e.id, e)).collect();
+    let mut matched = Vec::with_capacity(ep_ids_raw.len());
+    for eid in &ep_ids_raw {
+        let Some(ep) = by_id.get(eid) else {
+            return Err(CoreError::validation(
+                format!(
+                    "Episode {} does not belong to media item {}",
+                    eid, ctx.media_item.id
+                ),
+                Some("episode_ids"),
+            ));
+        };
+        matched.push((*ep).clone());
+    }
+    matched.sort_by_key(|e| (e.season_number, e.episode_number, e.id));
+    Ok((ep_ids_raw, matched))
+}
+
+fn collect_superseded_entries(
+    ctx: &TargetImportContext,
+    ep_ids_raw: &[i64],
+    replace_existing: bool,
+) -> Vec<(i64, String)> {
+    if !replace_existing {
+        return Vec::new();
+    }
+    if ctx.media_item.media_type == "movie" {
+        return ctx
+            .existing_files
+            .iter()
+            .map(|f| (f.id, f.relative_path.clone()))
+            .collect();
+    }
+    let req_ep_set: HashSet<i64> = ep_ids_raw.iter().copied().collect();
+    ctx.existing_files
+        .iter()
+        .filter(|f| {
+            ctx.file_ep_map
+                .get(&f.id)
+                .is_some_and(|eps| !eps.is_empty() && eps.iter().all(|id| req_ep_set.contains(id)))
+        })
+        .map(|f| (f.id, f.relative_path.clone()))
+        .collect()
+}
+
+fn resolve_transfer_mode(mode: ImportMode, use_hardlinks: bool) -> TransferMode {
+    match mode {
+        ImportMode::Auto => {
+            if use_hardlinks {
+                TransferMode::HardlinkOrCopy
+            } else {
+                TransferMode::Move
+            }
+        }
+        ImportMode::HardlinkOrCopy => TransferMode::HardlinkOrCopy,
+        ImportMode::Copy => TransferMode::Copy,
+        ImportMode::Move => TransferMode::Move,
+    }
+}
+
+fn apply_metadata_to_media_file(
+    active: &mut media_files::ActiveModel,
+    size_bytes: i64,
+    meta: &ExtractedFileMetadata,
+    edition_clean: Option<String>,
+    orig_name_clean: Option<String>,
+) {
+    active.size_bytes = Set(size_bytes);
+    active.resolution = Set(clean_opt_len(meta.resolution.clone(), 32));
+    active.video_codec = Set(clean_opt_len(meta.video_codec.clone(), 32));
+    active.hdr_format = Set(clean_opt_len(meta.hdr_format.clone(), 32));
+    active.audio_codec = Set(clean_opt_len(meta.audio_codec.clone(), 32));
+    active.audio_channels = Set(clean_opt_len(meta.audio_channels.clone(), 16));
+    active.audio_languages = Set(clean_opt_len(meta.audio_languages_csv.clone(), 255));
+    active.subtitle_languages = Set(clean_opt_len(meta.subtitle_languages_csv.clone(), 255));
+    active.release_group = Set(clean_opt_len(meta.release_group.clone(), 64));
+    active.quality_source = Set(clean_opt_len(meta.quality_source.clone(), 32));
+    active.quality_tier = Set(clean_opt_len(meta.quality_tier.clone(), 64));
+    active.custom_format_score = Set(meta.custom_format_score);
+    active.edition = Set(clean_opt_len(edition_clean, 128));
+    active.original_filename = Set(orig_name_clean);
+    active.media_info_json = Set(meta.media_info_json.clone());
+}
