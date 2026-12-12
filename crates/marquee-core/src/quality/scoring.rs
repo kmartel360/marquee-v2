@@ -1,0 +1,115 @@
+use marquee_domain::QualityProfileId;
+use marquee_domain::quality::{
+    BadGroupsFeed, CustomFormat, FALLBACK_BAD_GROUPS, QualityProfile, ReleaseEvaluation,
+    ScoreContext, SimulationResponse as DomainSimulationResponse, apply_simple_stage_groups,
+    score_release_with_context, simulate_profile_with_bad_groups,
+};
+
+use super::{BAD_GROUPS_SCHEMA_VERSION, CONFIG_KEY_BAD_GROUPS_FEED, QualityService};
+use crate::error::CoreError;
+
+impl QualityService {
+    pub async fn score_release_for_profile(
+        &self,
+        profile_id: QualityProfileId,
+        raw_title: &str,
+        ctx: &ScoreContext<'_>,
+    ) -> Result<ReleaseEvaluation, CoreError> {
+        let profile = self.get_domain_profile(profile_id).await?;
+        let ruleset = self.compiled_ruleset().await?;
+        Ok(score_release_with_context(raw_title, &profile, &ruleset, ctx))
+    }
+
+    /// Load the persisted Community Bad Release Groups feed (falling back to the built-in seed).
+    pub async fn get_bad_groups_feed(&self) -> Result<BadGroupsFeed, CoreError> {
+        let Some(ref store) = self.config_store else {
+            return Ok(BadGroupsFeed::default());
+        };
+        let feed = store
+            .get_json::<BadGroupsFeed>(CONFIG_KEY_BAD_GROUPS_FEED)
+            .await?
+            .map(|(_, f)| f)
+            .unwrap_or_default();
+        if feed.groups.is_empty() {
+            Ok(BadGroupsFeed {
+                groups: FALLBACK_BAD_GROUPS.iter().map(|s| (*s).to_string()).collect(),
+                ..feed
+            })
+        } else {
+            Ok(feed)
+        }
+    }
+
+    /// Persist the Community Bad Release Groups feed.
+    pub async fn save_bad_groups_feed(&self, feed: &BadGroupsFeed) -> Result<(), CoreError> {
+        let Some(ref store) = self.config_store else {
+            return Ok(());
+        };
+        store
+            .set_json(CONFIG_KEY_BAD_GROUPS_FEED, feed, BAD_GROUPS_SCHEMA_VERSION)
+            .await
+    }
+
+    /// Returns the active community bad release group names for live release scoring.
+    pub async fn active_bad_groups(&self) -> Vec<String> {
+        match self.get_bad_groups_feed().await {
+            Ok(feed) if !feed.groups.is_empty() => feed.groups,
+            _ => FALLBACK_BAD_GROUPS.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    /// Evaluate an unsaved draft `QualityProfile` against curated sample releases plus an optional
+    /// custom release title so the Quality UI can display live scoring feedback and plain-English
+    /// outcome summaries before saving.
+    pub async fn simulate_draft_profile(
+        &self,
+        draft: &QualityProfile,
+        custom_release_title: Option<&str>,
+        custom_size_gb: Option<f64>,
+        runtime_mins: Option<i32>,
+    ) -> Result<DomainSimulationResponse, CoreError> {
+        let cf_views = self.list_custom_formats().await?;
+        let formats: Vec<CustomFormat> = cf_views
+            .into_iter()
+            .map(|cf| CustomFormat {
+                id: cf.id,
+                name: cf.name,
+                description: cf.description,
+                category: cf.category,
+                include_when_renaming: cf.include_when_renaming,
+                conditions: cf.conditions,
+                source: cf.source,
+                external_id: cf.external_id,
+            })
+            .collect();
+        let global_limits = self.global_size_limits().await?;
+        let bad_groups = self.active_bad_groups().await;
+        let is_tv = matches!(
+            draft.media_type.to_ascii_lowercase().as_str(),
+            "series" | "tv" | "anime"
+        );
+        let runtime = runtime_mins.unwrap_or(if is_tv { 50 } else { 120 });
+
+        let mut normalized_draft = draft.clone();
+        if normalized_draft
+            .simple_config
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+        {
+            apply_simple_stage_groups(
+                &normalized_draft.media_type,
+                &mut normalized_draft.qualities,
+            );
+        }
+
+        Ok(simulate_profile_with_bad_groups(
+            &normalized_draft,
+            &formats,
+            &global_limits,
+            custom_release_title,
+            custom_size_gb,
+            runtime,
+            &bad_groups,
+        ))
+    }
+}
