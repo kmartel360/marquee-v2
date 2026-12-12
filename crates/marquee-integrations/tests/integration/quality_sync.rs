@@ -397,7 +397,7 @@ async fn bad_groups_feed_supports_trash_dictionarry_both_custom_and_ssrf_block()
 }
 
 #[tokio::test]
-async fn quality_sync_regression_hardening() {
+async fn quality_sync_manifest_traversal_redirect_and_etag_poisoning_guards() {
     let server = MockServer::start().await;
     let fast_resilience = HttpResilience::with_retry_delays(
         Duration::from_millis(5),
@@ -512,6 +512,76 @@ async fn quality_sync_regression_hardening() {
     assert_eq!(partial.custom_formats.len(), 1);
     assert_eq!(partial.custom_formats[0].conditions[0].pattern, "5..");
 
+    // 3. Manifest traversal guards: absolute URL escaping repo prefix, percent-encoded %2e%2e, invalid branch
+    Mock::given(method("GET"))
+        .and(path("/subrepo/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profiles": [format!("{}/other/profile.json", server.uri())],
+            "custom_formats": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        sync.fetch_sync_bundle(
+            "trash",
+            &format!("{}/subrepo", server.uri()),
+            "main",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/encrepo/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "profiles": ["%2e%2e/secret.json"],
+            "custom_formats": []
+        })))
+        .mount(&server)
+        .await;
+    assert!(
+        sync.fetch_sync_bundle(
+            "trash",
+            &format!("{}/encrepo", server.uri()),
+            "main",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    assert!(
+        sync.fetch_sync_bundle(
+            "trash",
+            "https://github.com/TRaSH-Guides/Guides",
+            "../evil",
+            "movies",
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+}
+
+#[tokio::test]
+async fn trash_and_profilarr_scoring_mapping_and_payload_validation() {
+    let server = MockServer::start().await;
+    let fast_resilience = HttpResilience::with_retry_delays(
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+        0,
+    );
+    let sync = QualitySyncClient::new(HttpClientFactory::new_default())
+        .with_resilience(fast_resilience)
+        .with_github_token(Some(SecretString::from("ghp_secret_token")));
+
     // 4. TRaSH trash_score_set + trash_scores fallback, quality alias merge + declared ordering
     Mock::given(method("GET"))
         .and(path("/upstream/manifest.json"))
@@ -578,134 +648,6 @@ async fn quality_sync_regression_hardening() {
     assert!(QualitySyncClient::parse_raw_payload("trash", "movies", r#"{"trash_id":"x","name":"x"}"#).is_err());
     assert!(QualitySyncClient::parse_raw_payload("profilarr", "movies", "name: x\n").is_err());
 
-    // 6. Bad groups skips negate=true, deduplicates case-insensitively, and errors when all feeds fail
-    let tg = extract_groups_from_trash_json(
-        r#"{"specifications":[
-            {"name":"YTS","implementation":"ReleaseGroupSpecification","negate":false},
-            {"name":"yts","implementation":"ReleaseGroupSpecification","negate":false},
-            {"name":"ExceptionGroup","implementation":"ReleaseGroupSpecification","negate":true}
-        ]}"#,
-    );
-    assert_eq!(tg, vec!["YTS"]);
-    let dg = extract_groups_from_dictionarry_yaml(
-        "conditions:\n  - type: release_group\n    name: MeGusta\n    negate: false\n  - type: release_group\n    name: GoodGrp\n    negate: true\n",
-    );
-    assert_eq!(dg, vec!["MeGusta"]);
-
-    Mock::given(method("GET"))
-        .and(path("/outage.json"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&server)
-        .await;
-    assert!(
-        fetch_bad_groups_feed(
-            &HttpClientFactory::new_default(),
-            "custom",
-            Some(&format!("{}/outage.json", server.uri())),
-            BadGroupsFeedOverrides::default(),
-        )
-        .await
-        .is_err()
-    );
-}
-
-#[tokio::test]
-async fn quality_sync_resilience_hardening() {
-    let server = MockServer::start().await;
-    let qs = QualitySyncClient::new(HttpClientFactory::new_default());
-
-    // 1. SeaDexClient blocks 302 redirects
-    Mock::given(method("GET"))
-        .and(path("/seadex-redir/api/collections/entries/records"))
-        .respond_with(
-            ResponseTemplate::new(302)
-                .insert_header("Location", "http://169.254.169.254/latest"),
-        )
-        .mount(&server)
-        .await;
-    let seadex = SeaDexClient::new(
-        HttpClientFactory::new_default(),
-        format!("{}/seadex-redir", server.uri()),
-    )
-    .unwrap();
-    assert!(seadex.fetch_entry(154587).await.is_err());
-
-    // 2. fetch_bad_groups_feed fails when HTTP 200 body fails JSON parsing (succeeded_parses == 0)
-    Mock::given(method("GET"))
-        .and(path("/html-error.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<html>maintenance</html>"))
-        .mount(&server)
-        .await;
-    assert!(
-        fetch_bad_groups_feed(
-            &HttpClientFactory::new_default(),
-            "trash",
-            None,
-            BadGroupsFeedOverrides {
-                trash_urls: Some(&[&format!("{}/html-error.json", server.uri())]),
-                dictionarry_url: None,
-            },
-        )
-        .await
-        .is_err()
-    );
-
-    // 3. Manifest traversal guards: absolute URL escaping repo prefix, percent-encoded %2e%2e, invalid branch
-    Mock::given(method("GET"))
-        .and(path("/subrepo/manifest.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "profiles": [format!("{}/other/profile.json", server.uri())],
-            "custom_formats": []
-        })))
-        .mount(&server)
-        .await;
-    assert!(
-        qs.fetch_sync_bundle(
-            "trash",
-            &format!("{}/subrepo", server.uri()),
-            "main",
-            "movies",
-            &[],
-            None,
-        )
-        .await
-        .is_err()
-    );
-
-    Mock::given(method("GET"))
-        .and(path("/encrepo/manifest.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "profiles": ["%2e%2e/secret.json"],
-            "custom_formats": []
-        })))
-        .mount(&server)
-        .await;
-    assert!(
-        qs.fetch_sync_bundle(
-            "trash",
-            &format!("{}/encrepo", server.uri()),
-            "main",
-            "movies",
-            &[],
-            None,
-        )
-        .await
-        .is_err()
-    );
-
-    assert!(
-        qs.fetch_sync_bundle(
-            "trash",
-            "https://github.com/TRaSH-Guides/Guides",
-            "../evil",
-            "movies",
-            &[],
-            None,
-        )
-        .await
-        .is_err()
-    );
-
     // 4. TRaSH numeric source/modifier mapping + formatScores layering over formatItems
     let Ok(ParsedRawPayload::CustomFormat(sonarr_remux)) = QualitySyncClient::parse_raw_payload(
         "trash",
@@ -768,7 +710,7 @@ async fn quality_sync_resilience_hardening() {
         .mount(&server)
         .await;
 
-    let layered = qs
+    let layered = sync
         .fetch_sync_bundle(
             "trash",
             &format!("{}/layer", server.uri()),
@@ -811,4 +753,76 @@ async fn quality_sync_resilience_hardening() {
         .find(|q| q.name == "WEBDL-1080p")
         .unwrap();
     assert_eq!(web.min_mb_per_min, None);
+}
+
+#[tokio::test]
+async fn seadex_redirect_guard_and_bad_groups_feed_resilience() {
+    let server = MockServer::start().await;
+
+    // 6. Bad groups skips negate=true, deduplicates case-insensitively, and errors when all feeds fail
+    let tg = extract_groups_from_trash_json(
+        r#"{"specifications":[
+            {"name":"YTS","implementation":"ReleaseGroupSpecification","negate":false},
+            {"name":"yts","implementation":"ReleaseGroupSpecification","negate":false},
+            {"name":"ExceptionGroup","implementation":"ReleaseGroupSpecification","negate":true}
+        ]}"#,
+    );
+    assert_eq!(tg, vec!["YTS"]);
+    let dg = extract_groups_from_dictionarry_yaml(
+        "conditions:\n  - type: release_group\n    name: MeGusta\n    negate: false\n  - type: release_group\n    name: GoodGrp\n    negate: true\n",
+    );
+    assert_eq!(dg, vec!["MeGusta"]);
+
+    Mock::given(method("GET"))
+        .and(path("/outage.json"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    assert!(
+        fetch_bad_groups_feed(
+            &HttpClientFactory::new_default(),
+            "custom",
+            Some(&format!("{}/outage.json", server.uri())),
+            BadGroupsFeedOverrides::default(),
+        )
+        .await
+        .is_err()
+    );
+
+    // 1. SeaDexClient blocks 302 redirects
+    Mock::given(method("GET"))
+        .and(path("/seadex-redir/api/collections/entries/records"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "http://169.254.169.254/latest"),
+        )
+        .mount(&server)
+        .await;
+    let seadex = SeaDexClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/seadex-redir", server.uri()),
+    )
+    .unwrap();
+    assert!(seadex.fetch_entry(154587).await.is_err());
+
+    // 2. fetch_bad_groups_feed fails when HTTP 200 body fails JSON parsing (succeeded_parses == 0)
+    Mock::given(method("GET"))
+        .and(path("/html-error.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>maintenance</html>"))
+        .mount(&server)
+        .await;
+    assert!(
+        fetch_bad_groups_feed(
+            &HttpClientFactory::new_default(),
+            "trash",
+            None,
+            BadGroupsFeedOverrides {
+                trash_urls: Some(&[&format!("{}/html-error.json", server.uri())]),
+                dictionarry_url: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+
 }

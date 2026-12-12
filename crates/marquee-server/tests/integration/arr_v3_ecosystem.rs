@@ -1,56 +1,25 @@
-mod common;
-
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tower::ServiceExt;
 
 use marquee_core::{
     AppRuntime, CreateLibraryInput, CreateRoutingRuleInput, ImportFileRequest, ImportMode,
-    SetupRequest, UpsertEpisodeInput, UpsertSeasonInput,
+    UpsertEpisodeInput, UpsertSeasonInput,
 };
-use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::routing::RoutingConditions;
 use marquee_domain::{
     ImportConflictPolicy, MediaType, MinimumAvailability, MonitorPreset, RoutingMode,
     ScanProfileMode, VersionTargetId,
 };
+use marquee_server::ProxyConfig;
+
+use crate::common::{boot_admin_env, send_json};
 
 async fn boot_arr_env() -> (TempDir, Arc<AppRuntime>, axum::Router, String) {
-    let (dir, runtime, app) = common::boot_test_env("arr_v3_ecosystem.sqlite").await;
-    let mut cfg = MediaManagementConfig::preset_trash();
-    cfg.use_ffprobe = false;
-    runtime
-        .importer
-        .update_media_management_config(cfg)
-        .await
-        .expect("disable ffprobe");
-
-    let (admin, _) = runtime
-        .auth
-        .initial_setup(
-            SetupRequest {
-                username: "admin".to_string(),
-                email: None,
-                password: "StrongPassword123!".to_string(),
-            },
-            None,
-            None,
-        )
-        .await
-        .expect("initial setup");
-    let (_, api_key) = runtime
-        .auth
-        .create_api_key(admin.user_id, "Arr Ecosystem Key", None)
-        .await
-        .expect("create api key");
-
+    let (dir, runtime, app, _admin, api_key) =
+        boot_admin_env("arr_v3_ecosystem.sqlite", ProxyConfig::default()).await;
     (dir, runtime, app, api_key)
 }
 
@@ -61,29 +30,7 @@ async fn arr_req(
     api_key: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(k) = api_key {
-        builder = builder.header("X-Api-Key", k);
-    }
-    let req_body = if let Some(b) = body {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-        Body::from(serde_json::to_vec(&b).unwrap())
-    } else {
-        Body::empty()
-    };
-    let res = app
-        .clone()
-        .oneshot(builder.body(req_body).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    };
-    (status, json)
+    send_json(app, method, uri, api_key, body).await
 }
 
 #[tokio::test]
@@ -819,3 +766,281 @@ async fn arr_v3_routing_precedence_scoped_vs_unified() {
     assert_eq!(forced_target.summary.routed_by_rule_id, Some(rule_force.id));
     assert_eq!(forced_target.summary.label, "4K");
 }
+
+#[tokio::test]
+async fn arr_v3_scope_isolation_and_custom_format_parity() {
+    let (dir, runtime, app, api_key) = boot_arr_env().await;
+
+    let movies_root = dir.path().join("movies");
+    let tv_root = dir.path().join("tv");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Add a movie via Radarr v3 and a series via Sonarr v3.
+    let (st, movie_json) = send_json(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Arrival",
+            "year": 2016,
+            "tmdbId": 329865,
+            "rootFolderPath": movies_root.to_string_lossy(),
+            "monitored": true,
+            "addOptions": { "searchForMovie": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_i64().unwrap();
+
+    let (st, series_json) = send_json(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&api_key),
+        Some(json!({
+            "title": "Severance",
+            "year": 2022,
+            "tvdbId": 371980,
+            "rootFolderPath": tv_root.to_string_lossy(),
+            "monitored": true,
+            "addOptions": { "monitor": "firstSeason", "searchForMissingEpisodes": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let series_id = series_json["id"].as_i64().unwrap();
+
+    // Import an episode file into the series so we can test cross-media-type /moviefile isolation.
+    let series_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            series_target.summary.media_item_id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2022-02-18".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: Some(1),
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Good News About Hell".to_string()),
+                    overview: None,
+                    air_date: Some("2022-02-18".to_string()),
+                    air_timestamp: None,
+                    runtime_mins: Some(57),
+                }],
+            }],
+            Some(&runtime.quality),
+        )
+        .await
+        .unwrap();
+    let refreshed_series = runtime
+        .targets
+        .get_target(VersionTargetId::new(series_id))
+        .await
+        .unwrap();
+    let ep_id = refreshed_series.episodes[0].episode_id;
+
+    let src_ep = dir.path().join("Severance.S01E01.1080p.WEB-DL.mkv");
+    std::fs::write(&src_ep, b"fake video data").unwrap();
+    let imp = runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_ep,
+            version_target_id: VersionTargetId::new(series_id),
+            episode_ids: vec![ep_id],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Severance.S01E01.1080p.WEB-DL".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+    let ep_file_id = imp.media_file.id.as_i64();
+
+    // 1. REV4-015: Cross-media-type isolation on /series/{movie_id} and /moviefile/{ep_file_id}.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/series/{movie_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/moviefile/{ep_file_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, movie_files) = send_json(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/moviefile",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(movie_files.as_array().unwrap().len(), 0);
+
+    // 2. REV4-013: /radarr/api/v3/history must NOT return TV import history.
+    let (st, radarr_hist) = send_json(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/history",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(radarr_hist["totalRecords"].as_u64().unwrap(), 0);
+
+    let (st, sonarr_hist) = send_json(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/history",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sonarr_hist["totalRecords"].as_u64().unwrap() >= 1);
+
+    // 3. REV4-014: Library-scoped /command/{id} isolation.
+    let (st, cmd) = send_json(
+        &app,
+        Method::POST,
+        &format!("/arr/library/{}/api/v3/command", movie_lib.id.as_i64()),
+        Some(&api_key),
+        Some(json!({ "name": "RescanMovie" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cmd_id = cmd["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/arr/library/{}/api/v3/command/{cmd_id}", tv_lib.id.as_i64()),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 4. REV4-034: PUT /sonarr/api/v3/episode/monitor returns EpisodeResource[].
+    let (st, mon_res) = send_json(
+        &app,
+        Method::PUT,
+        "/sonarr/api/v3/episode/monitor",
+        Some(&api_key),
+        Some(json!({ "episodeIds": [ep_id.as_i64()], "monitored": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mon_arr = mon_res.as_array().expect("must return JSON array");
+    assert_eq!(mon_arr.len(), 1);
+    assert_eq!(mon_arr[0]["monitored"].as_bool(), Some(false));
+
+    // 5. REV4-018: Custom Format SizeSpecification & QualityModifierSpecification round-trip.
+    let (st, cf) = send_json(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/customformat",
+        Some(&api_key),
+        Some(json!({
+            "name": "Remux Size Guard",
+            "includeCustomFormatWhenRenaming": false,
+            "specifications": [
+                {
+                    "name": "Remux Modifier",
+                    "implementation": "QualityModifierSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [{ "name": "value", "value": 5 }]
+                },
+                {
+                    "name": "Size Range",
+                    "implementation": "SizeSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [
+                        { "name": "min", "value": 10.5 },
+                        { "name": "max", "value": 80.0 }
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let specs = cf["specifications"].as_array().unwrap();
+    assert_eq!(specs[0]["implementation"], "QualityModifierSpecification");
+    assert_eq!(specs[0]["fields"][0]["value"], 5);
+    assert_eq!(specs[1]["implementation"], "SizeSpecification");
+    assert_eq!(specs[1]["fields"][0]["name"], "min");
+    assert_eq!(specs[1]["fields"][0]["value"], 10.5);
+    assert_eq!(specs[1]["fields"][1]["name"], "max");
+    assert_eq!(specs[1]["fields"][1]["value"], 80.0);
+}
+

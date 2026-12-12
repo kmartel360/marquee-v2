@@ -856,7 +856,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
 }
 
 #[tokio::test]
-async fn adapters_session_caching_and_hardening() {
+async fn download_client_session_caching_and_invalidation() {
     let http = HttpClientFactory::new_default();
 
     // 1. qBittorrent session SID caching across test() + list_queue() (auth/login hit ONCE)
@@ -948,6 +948,87 @@ async fn adapters_session_caching_and_hardening() {
     assert!(tx_client.test().await.unwrap().ok);
     assert!(tx_client.list_queue().await.unwrap().is_empty());
 
+    // 4. Deluge tracker 403 error message in JSON-RPC error must NOT trigger re-login replay.
+    let deluge_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({ "method": "auth.login" })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "_session_id=deluge-sid; Path=/")
+                .set_body_json(json!({ "result": true, "error": null })),
+        )
+        .expect(1)
+        .mount(&deluge_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({ "method": "web.connected" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "result": true, "error": null })))
+        .mount(&deluge_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({ "method": "core.add_torrent_url" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null,
+            "error": { "code": 4, "message": "Tracker returned 403 Forbidden" }
+        })))
+        .expect(1)
+        .mount(&deluge_srv)
+        .await;
+    let deluge_dc = build_download_client(
+        http.clone(),
+        "deluge-no-replay",
+        "Deluge",
+        ClientConnection {
+            client_type: DownloadClientType::Deluge,
+            base_url: deluge_srv.uri(),
+            username: None,
+            secret: Some("pass".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    assert!(
+        deluge_dc
+            .add(&AddDownloadRequest {
+                download_url: "https://tracker.example/test.torrent".to_string(),
+                torrent_bytes: None,
+                title: "Test.Release".to_string(),
+                category: String::new(),
+                tags: Vec::new(),
+                paused: false,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+            })
+            .await
+            .is_err()
+    );
+
+    // 5. cached_session_invalidate_if_matches preserves newly refreshed cookies.
+    http.cached_session_put("qbit:test".to_string(), "SID=new".to_string())
+        .await;
+    assert!(
+        !http
+            .cached_session_invalidate_if_matches("qbit:test", "SID=old")
+            .await
+    );
+    assert_eq!(
+        http.cached_session_get("qbit:test").await.as_deref(),
+        Some("SID=new")
+    );
+    assert!(
+        http.cached_session_invalidate_if_matches("qbit:test", "SID=new")
+            .await
+    );
+
+}
+
+#[tokio::test]
+async fn download_client_input_guards_and_bencode_safety() {
+    let http = HttpClientFactory::new_default();
+
     // 3. rTorrent rejects injected inline category syntax
     let rt_client = build_download_client(
         http.clone(),
@@ -1016,43 +1097,6 @@ async fn adapters_session_caching_and_hardening() {
     .unwrap();
     assert!(matches!(unicode_magnet, ResolvedTorrentPayload::Url(_)));
 
-    // 6. resolve_torrent_payload blocks cloud metadata redirect (does NOT fall back to URL)
-    let ssrf_srv = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/redirect"))
-        .respond_with(
-            ResponseTemplate::new(302)
-                .insert_header("Location", "http://169.254.169.254/latest/meta-data"),
-        )
-        .mount(&ssrf_srv)
-        .await;
-    assert!(
-        resolve_torrent_payload(&http, &format!("{}/redirect", ssrf_srv.uri()), false)
-            .await
-            .is_err()
-    );
-
-    // 7. read_limited_bytes enforces hard upper bound
-    let big_srv = MockServer::start().await;
-    let oversized = vec![b'x'; SMALL_MAX_RESPONSE_BYTES + 128];
-    Mock::given(method("GET"))
-        .and(path("/big"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
-        .mount(&big_srv)
-        .await;
-    let client = http.get_or_build_no_redirects(false, None).await.unwrap();
-    let res = client
-        .get(format!("{}/big", big_srv.uri()))
-        .send()
-        .await
-        .unwrap();
-    assert!(read_limited_bytes(res, SMALL_MAX_RESPONSE_BYTES).await.is_err());
-}
-
-#[tokio::test]
-async fn adapters_security_and_edge_case_hardening() {
-    let http = HttpClientFactory::new_default();
-
     // 1. validate_download_url blocks file://, local paths, metadata SSRF, magnets on Usenet, and newline injection.
     assert!(resolve_torrent_payload(&http, "file:///etc/passwd", false).await.is_err());
     assert!(resolve_torrent_payload(&http, "/etc/passwd", false).await.is_err());
@@ -1103,6 +1147,58 @@ async fn adapters_security_and_edge_case_hardening() {
             .is_err()
         );
     }
+
+    // 6. Custom Debug redacts URLs/secrets on AddDownloadRequest and ChannelPublicConfig.
+    let req_dbg = format!(
+        "{:?}",
+        bad_req("https://tracker.example/download.php?passkey=TOPSECRET99")
+    );
+    assert!(!req_dbg.contains("TOPSECRET99"));
+    let pub_dbg = format!(
+        "{:?}",
+        ChannelPublicConfig {
+            url: Some("https://user:PASS99@ntfy.example/topic".to_string()),
+            ..Default::default()
+        }
+    );
+    assert!(!pub_dbg.contains("PASS99"));
+}
+
+#[tokio::test]
+async fn http_redirect_ssrf_and_notification_error_redaction() {
+    let http = HttpClientFactory::new_default();
+
+    // 6. resolve_torrent_payload blocks cloud metadata redirect (does NOT fall back to URL)
+    let ssrf_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redirect"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "http://169.254.169.254/latest/meta-data"),
+        )
+        .mount(&ssrf_srv)
+        .await;
+    assert!(
+        resolve_torrent_payload(&http, &format!("{}/redirect", ssrf_srv.uri()), false)
+            .await
+            .is_err()
+    );
+
+    // 7. read_limited_bytes enforces hard upper bound
+    let big_srv = MockServer::start().await;
+    let oversized = vec![b'x'; SMALL_MAX_RESPONSE_BYTES + 128];
+    Mock::given(method("GET"))
+        .and(path("/big"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+        .mount(&big_srv)
+        .await;
+    let client = http.get_or_build_no_redirects(false, None).await.unwrap();
+    let res = client
+        .get(format!("{}/big", big_srv.uri()))
+        .send()
+        .await
+        .unwrap();
+    assert!(read_limited_bytes(res, SMALL_MAX_RESPONSE_BYTES).await.is_err());
 
     // 2. Notification HTTP errors preserve provider prose and redact embedded URLs/tokens.
     let discord_srv = MockServer::start().await;
@@ -1161,84 +1257,4 @@ async fn adapters_security_and_edge_case_hardening() {
         .to_string()
         .contains("Blocked outbound request targeting restricted address"));
 
-    // 4. Deluge tracker 403 error message in JSON-RPC error must NOT trigger re-login replay.
-    let deluge_srv = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/json"))
-        .and(body_partial_json(json!({ "method": "auth.login" })))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Set-Cookie", "_session_id=deluge-sid; Path=/")
-                .set_body_json(json!({ "result": true, "error": null })),
-        )
-        .expect(1)
-        .mount(&deluge_srv)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/json"))
-        .and(body_partial_json(json!({ "method": "web.connected" })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "result": true, "error": null })))
-        .mount(&deluge_srv)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/json"))
-        .and(body_partial_json(json!({ "method": "core.add_torrent_url" })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "result": null,
-            "error": { "code": 4, "message": "Tracker returned 403 Forbidden" }
-        })))
-        .expect(1)
-        .mount(&deluge_srv)
-        .await;
-    let deluge_dc = build_download_client(
-        http.clone(),
-        "deluge-no-replay",
-        "Deluge",
-        ClientConnection {
-            client_type: DownloadClientType::Deluge,
-            base_url: deluge_srv.uri(),
-            username: None,
-            secret: Some("pass".to_string()),
-            ignore_tls_errors: false,
-            completed_path: None,
-        },
-    );
-    assert!(
-        deluge_dc
-            .add(&bad_req("https://tracker.example/test.torrent"))
-            .await
-            .is_err()
-    );
-
-    // 5. cached_session_invalidate_if_matches preserves newly refreshed cookies.
-    http.cached_session_put("qbit:test".to_string(), "SID=new".to_string())
-        .await;
-    assert!(
-        !http
-            .cached_session_invalidate_if_matches("qbit:test", "SID=old")
-            .await
-    );
-    assert_eq!(
-        http.cached_session_get("qbit:test").await.as_deref(),
-        Some("SID=new")
-    );
-    assert!(
-        http.cached_session_invalidate_if_matches("qbit:test", "SID=new")
-            .await
-    );
-
-    // 6. Custom Debug redacts URLs/secrets on AddDownloadRequest and ChannelPublicConfig.
-    let req_dbg = format!(
-        "{:?}",
-        bad_req("https://tracker.example/download.php?passkey=TOPSECRET99")
-    );
-    assert!(!req_dbg.contains("TOPSECRET99"));
-    let pub_dbg = format!(
-        "{:?}",
-        ChannelPublicConfig {
-            url: Some("https://user:PASS99@ntfy.example/topic".to_string()),
-            ..Default::default()
-        }
-    );
-    assert!(!pub_dbg.contains("PASS99"));
 }

@@ -15,20 +15,13 @@ use marquee_core::{
     AppRuntime, EnqueueJobRequest, OutboxDispatcher, OutboxEventInput, OutboxHandler, SecretKey,
 };
 use marquee_db::{
-    DbPools, PageRequest,
+    PageRequest,
     entities::{jobs, outbox_events},
 };
 use marquee_domain::{JobState, OutboxState, QueueClass};
 
 async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("core_test.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    (dir, Arc::new(AppRuntime::new(db, key)))
+    crate::common::test_runtime("core_test.sqlite").await
 }
 
 struct CountingOutbox {

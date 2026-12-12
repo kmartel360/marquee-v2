@@ -8,14 +8,14 @@ use marquee_core::{
     CreateVersionTargetInput, GrabOutcome, GrabReleaseRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
     JOB_RSS_SYNC, PreferredProtocol, SaveDelayProfileInput, SaveDownloadClientInput,
     SaveIndexerInput, SaveQualityProfileInput, SaveReleaseProfileInput, SaveRemotePathMappingInput,
-    SecretKey, UpsertEpisodeInput, UpsertMediaFileInput, UpsertMovieInput, UpsertSeasonInput,
+    UpsertEpisodeInput, UpsertMediaFileInput, UpsertMovieInput, UpsertSeasonInput,
     UpsertSeriesInput,
 };
 use marquee_db::entities::{
     active_download_claims, download_clients, indexers, outbox_events, pending_delayed_grabs,
     tracked_downloads, version_targets,
 };
-use marquee_db::{DbPools, PageRequest};
+use marquee_db::PageRequest;
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::{FormatCondition, QualityTierConfig};
 use marquee_domain::{
@@ -32,23 +32,7 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("phase_3c_test.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    let rt = Arc::new(AppRuntime::new(db, key));
-
-    let mut cfg = MediaManagementConfig::preset_trash();
-    cfg.use_ffprobe = false;
-    rt.importer
-        .update_media_management_config(cfg)
-        .await
-        .expect("disable ffprobe in tests");
-
-    (dir, rt)
+    crate::common::test_runtime_without_ffprobe("phase_3c_test.sqlite", true).await
 }
 
 async fn setup_movie_target(
@@ -1363,9 +1347,8 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
 }
 
 #[tokio::test]
-async fn acquisition_security_recovery_and_pipeline_hardening() {
-    let (dir, rt) = test_runtime().await;
-    let (_lib, item, prof, target) = setup_movie_target(&rt, dir.path()).await;
+async fn acquisition_origin_change_guard_and_url_redaction() {
+    let (_dir, rt) = test_runtime().await;
 
     // 1. Fail-closed origin-change check on download_clients and indexers
     let dc_a = MockServer::start().await;
@@ -1506,6 +1489,13 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
     assert!(!redacted_err.contains("hunter2"));
     assert!(!redacted_err.contains("XYZ123"));
     assert!(!redacted_err.contains("PASS"));
+
+}
+
+#[tokio::test]
+async fn delayed_grab_aad_supersede_and_stale_upgrade_conflict() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
 
     // 3. Delayed grab hardening: per-row AAD, info_hash, supersede on direct grab, conflict on stale upgrade, cancel on permanent error
     let dl_server = MockServer::start().await;
@@ -1728,6 +1718,47 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
         GrabOutcome::Grabbed(_) => panic!("Expected held2 delayed"),
     };
 
+    // Direct grab supersedes held2!
+    let _td_sample = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.2160p.REMUX.DV".to_string(),
+            download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(live_dc.id),
+            quality: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(500),
+            size_bytes: Some(19),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+    let held2_after = pending_delayed_grabs::Entity::find_by_id(held2_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held2_after.state, DelayedGrabState::Superseded.as_str());
+
+    let _ = dl_server;
+}
+
+#[tokio::test]
+async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+    let seed_relocate_root = dir.path().join("seeding_root");
+    let mapped_dl_root = dir.path().join("completed_dl");
+    std::fs::create_dir_all(&seed_relocate_root).unwrap();
+    std::fs::create_dir_all(&mapped_dl_root).unwrap();
+
     // Mount queue mock for Sample/ hygiene, Torrent non-Move, manual_import confinement, recover_stuck_downloads, backfill
     let seeded_dir = mapped_dl_root.join("Inception.Seed");
     std::fs::create_dir_all(&seeded_dir).unwrap();
@@ -1835,9 +1866,7 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
 
     let live_dc2 = rt
         .acquisition
-        .update_download_client(
-            live_dc.id,
-            SaveDownloadClientInput {
+        .create_download_client(SaveDownloadClientInput {
                 name: "qBit Pipeline".to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 base_url: dl_server2.uri(),
@@ -1854,12 +1883,10 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
                 ignore_tls_errors: false,
                 seed_relocate_path: Some(seed_relocate_root.to_string_lossy().to_string()),
                 tag_ids: vec![],
-            },
-        )
+        })
         .await
         .unwrap();
 
-    // Direct grab supersedes held2!
     let td_sample = rt
         .acquisition
         .grab_release(GrabReleaseRequest {
@@ -1881,12 +1908,6 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
         })
         .await
         .unwrap();
-    let held2_after = pending_delayed_grabs::Entity::find_by_id(held2_id.as_i64())
-        .one(rt.db.read().conn())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(held2_after.state, DelayedGrabState::Superseded.as_str());
 
     // 4. Sample/trojan.exe triggers hygiene failure on CDH!
     q_phase.store(1, Ordering::SeqCst);
@@ -2186,6 +2207,46 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
             .state,
         DownloadState::Failed.as_str()
     );
+
+}
+
+#[tokio::test]
+async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, _item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+    let dl_server = MockServer::start().await;
+    mount_qbit_auth_and_version(&dl_server, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit RSS".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dl_server.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
 
     // 6. Search serialization redaction, TV-as-movie rejection, season-pack per-episode upgrade, RSS watermark & sweep rotation
     let tv_prof = rt
@@ -2588,7 +2649,6 @@ async fn acquisition_security_recovery_and_pipeline_hardening() {
         .unwrap();
     assert!(tv_t_after.last_searched_at.is_some());
     assert!(dune_t_after.last_searched_at.is_some());
-    let _ = (prof, dl_server, idx_b);
 }
 
 #[tokio::test]

@@ -361,7 +361,7 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
 }
 
 #[tokio::test]
-async fn indexer_and_prowlarr_regression_hardening() {
+async fn indexer_tag_routing_rss_xml_parsing_and_stage3_tv_fallback() {
     // 1. Tag routing: untagged items must NOT match tag-restricted indexers; untagged indexers match all.
     assert!(!indexer_matches_tags(&[], &[(10, "anime"), (99, "prowlarr")]));
     assert!(indexer_matches_tags(&[], &[(99, "prowlarr")]));
@@ -458,70 +458,36 @@ async fn indexer_and_prowlarr_regression_hardening() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].title, "Frieren S01E05");
 
-    // 4. Prowlarr nested subCategories, host:port without IPv6 brackets, metadata rejection, and empty base URL check
-    let psrv = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/system/status"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"appName":"Prowlarr"})))
-        .mount(&psrv)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/tag"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-        .mount(&psrv)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/indexer"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "id": 3,
-                "name": "NestedCat",
-                "protocol": "torrent",
-                "capabilities": {
-                    "categories": [
-                        { "id": 5000, "subCategories": [{ "id": 5070 }] }
-                    ]
-                }
-            }
-        ])))
-        .mount(&psrv)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/downloadclient"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-        .mount(&psrv)
-        .await;
-
-    let prowlarr = ProwlarrClient::new(
-        HttpClientFactory::new_default(),
-        psrv.uri(),
-        SecretString::new("pkey".into()),
-        false,
-    )
-    .unwrap();
-    let snap = prowlarr.fetch_snapshot().await.unwrap();
-    assert_eq!(snap.indexers[0].categories, vec![5000, 5070]);
-
+    // 3. Prefixed XML tags do not clobber RSS fields & HTML entities in attrs are preserved
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/" xmlns:media="http://search.yahoo.com/mrss/" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Caf&eacute;.2025.1080p.WEB-DL-GRP</title>
+      <media:title>Wrong Prefixed Title</media:title>
+      <comments>https://tracker.example/details/42</comments>
+      <slash:comments>9</slash:comments>
+      <enclosure url="https://tracker.example/dl/42?name=Caf&eacute;&amp;x=1" length="123456" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="12" />
+    </item>
+  </channel>
+</rss>"#;
+    let parsed = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].title, "Caf&eacute;.2025.1080p.WEB-DL-GRP");
     assert_eq!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "qbit:9090" })]
-        )
-        .unwrap(),
-        "http://qbit:9090"
+        parsed[0].info_url.as_deref(),
+        Some("https://tracker.example/details/42")
     );
-    assert!(
-        build_client_url(
-            DownloadClientType::Qbittorrent,
-            &[json!({ "name": "host", "value": "169.254.169.254" })]
-        )
-        .is_err()
+    assert_eq!(
+        parsed[0].download_url,
+        "https://tracker.example/dl/42?name=Caf&eacute;&x=1"
     );
-    assert!(!is_prowlarr_proxy_url("/12/api", ""));
+
 }
 
 #[tokio::test]
-async fn indexer_rate_limit_and_prowlarr_hardening() {
+async fn indexer_rate_limit_retry_after_and_per_attempt_rpm_gate() {
     let srv = MockServer::start().await;
 
     // 1. 429 with long Retry-After returns RateLimited immediately without inline retry/sleep
@@ -605,31 +571,70 @@ async fn indexer_rate_limit_and_prowlarr_hardening() {
         .expect_err("retry attempt must be blocked by RPM gate");
     assert!(gate_err.to_string().contains("Rate limit"));
 
-    // 3. Prefixed XML tags do not clobber RSS fields & HTML entities in attrs are preserved
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/" xmlns:media="http://search.yahoo.com/mrss/" xmlns:torznab="http://torznab.com/schemas/2015/feed">
-  <channel>
-    <item>
-      <title>Caf&eacute;.2025.1080p.WEB-DL-GRP</title>
-      <media:title>Wrong Prefixed Title</media:title>
-      <comments>https://tracker.example/details/42</comments>
-      <slash:comments>9</slash:comments>
-      <enclosure url="https://tracker.example/dl/42?name=Caf&eacute;&amp;x=1" length="123456" type="application/x-bittorrent" />
-      <torznab:attr name="seeders" value="12" />
-    </item>
-  </channel>
-</rss>"#;
-    let parsed = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].title, "Caf&eacute;.2025.1080p.WEB-DL-GRP");
+}
+
+#[tokio::test]
+async fn prowlarr_subcategories_ipv6_and_url_injection_guards() {
+    // 4. Prowlarr nested subCategories, host:port without IPv6 brackets, metadata rejection, and empty base URL check
+    let psrv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"appName":"Prowlarr"})))
+        .mount(&psrv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&psrv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 3,
+                "name": "NestedCat",
+                "protocol": "torrent",
+                "capabilities": {
+                    "categories": [
+                        { "id": 5000, "subCategories": [{ "id": 5070 }] }
+                    ]
+                }
+            }
+        ])))
+        .mount(&psrv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&psrv)
+        .await;
+
+    let prowlarr = ProwlarrClient::new(
+        HttpClientFactory::new_default(),
+        psrv.uri(),
+        SecretString::new("pkey".into()),
+        false,
+    )
+    .unwrap();
+    let snap = prowlarr.fetch_snapshot().await.unwrap();
+    assert_eq!(snap.indexers[0].categories, vec![5000, 5070]);
+
     assert_eq!(
-        parsed[0].info_url.as_deref(),
-        Some("https://tracker.example/details/42")
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "qbit:9090" })]
+        )
+        .unwrap(),
+        "http://qbit:9090"
     );
-    assert_eq!(
-        parsed[0].download_url,
-        "https://tracker.example/dl/42?name=Caf&eacute;&x=1"
+    assert!(
+        build_client_url(
+            DownloadClientType::Qbittorrent,
+            &[json!({ "name": "host", "value": "169.254.169.254" })]
+        )
+        .is_err()
     );
+    assert!(!is_prowlarr_proxy_url("/12/api", ""));
 
     // 4. Prowlarr build_client_url handles bracketed IPv6 and rejects userinfo/query injection
     assert_eq!(

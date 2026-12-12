@@ -1,59 +1,15 @@
-mod common;
-
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
-use serde_json::{Value, json};
+use axum::http::{Method, StatusCode};
+use serde_json::json;
 use tempfile::TempDir;
-use tower::ServiceExt;
 
 use marquee_core::AppRuntime;
 
+use crate::common::{boot_test_env, send_with_raw as send};
+
 async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
-    common::boot_test_env("api_v1_openapi.sqlite").await
-}
-
-async fn send(
-    app: &axum::Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Value>,
-) -> (StatusCode, Option<String>, String, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    for (k, v) in headers {
-        builder = builder.header(*k, *v);
-    }
-    let req_body = if let Some(b) = body {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-        Body::from(serde_json::to_vec(&b).unwrap())
-    } else {
-        Body::empty()
-    };
-
-    let res = app
-        .clone()
-        .oneshot(builder.body(req_body).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let set_cookie = res
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or(s).to_string());
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let raw = String::from_utf8_lossy(&bytes).to_string();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    };
-    (status, set_cookie, raw, json)
+    boot_test_env("api_v1_openapi.sqlite").await
 }
 
 #[tokio::test]

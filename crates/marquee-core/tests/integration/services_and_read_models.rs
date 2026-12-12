@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use serde_json::json;
@@ -13,46 +12,20 @@ use marquee_core::{
     LibraryBrowseQuery, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
     OutboxDispatcher, OutboxEventInput, PermissionOverrideInput, SaveMediaServerInput,
     SaveNotificationChannelInput, SaveQualityProfileInput, SaveRoleInput, SaveVirtualLibraryInput,
-    SecretKey, SetupRequest, SortDirection, UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
+    SetupRequest, SortDirection, UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
     UpdateUserInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
     VirtualLibraryRules, WantedFilter,
 };
-use marquee_db::DbPools;
-use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::QualityTierConfig;
 use marquee_domain::{
     EpisodeOrdering, ExternalIdProvider, MediaServerType, MediaType, MinimumAvailability,
     MonitorPreset, NotificationChannelType, PermissionEffect, ProfileMode, ScanProfileMode,
     SeriesType, SourceKind, VirtualMediaType,
 };
-use marquee_integrations::{
-    ChannelPublicConfig, ChannelSecretConfig, HttpClientFactory, PathMapping,
-};
+use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig, PathMapping};
 
 async fn boot_runtime() -> (AppRuntime, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let db_path = dir.path().join("phase4a.db");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect_and_migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    let http = HttpClientFactory::new_default();
-    let runtime = AppRuntime::with_options(
-        db,
-        key.clone(),
-        key.source,
-        http,
-        dir.path().to_path_buf(),
-    );
-    let mut cfg = MediaManagementConfig::preset_trash();
-    cfg.use_ffprobe = false;
-    runtime
-        .importer
-        .update_media_management_config(cfg)
-        .await
-        .expect("disable ffprobe");
-    (runtime, dir)
+    crate::common::boot_runtime_with_data_dir("phase4a.db").await
 }
 
 #[tokio::test]

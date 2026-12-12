@@ -3,61 +3,20 @@ use std::time::Duration;
 
 use axum::{
     body::Body,
-    http::{Method, Request, StatusCode, header},
+    http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use marquee_core::{AppRuntime, SecretKey};
-use marquee_db::DbPools;
-use marquee_server::{ProxyConfig, build_router};
+use marquee_core::AppRuntime;
+use marquee_server::ProxyConfig;
+
+use crate::common::{boot_test_env, send};
 
 async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("vertical_slice.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let runtime = Arc::new(AppRuntime::new(db, Arc::new(SecretKey::ephemeral_for_tests())));
-    let app = build_router(runtime.clone(), ProxyConfig::default());
-    (dir, runtime, app)
-}
-
-async fn send(
-    app: &axum::Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Value>,
-) -> (StatusCode, Option<String>, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    for (k, v) in headers {
-        builder = builder.header(*k, *v);
-    }
-    let req_body = if let Some(b) = body {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-        Body::from(serde_json::to_vec(&b).unwrap())
-    } else {
-        Body::empty()
-    };
-
-    let res = app.clone().oneshot(builder.body(req_body).unwrap()).await.unwrap();
-    let status = res.status();
-    let set_cookie = res
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or(s).to_string());
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    };
-    (status, set_cookie, json)
+    boot_test_env("vertical_slice.sqlite").await
 }
 
 #[tokio::test]

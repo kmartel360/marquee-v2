@@ -4,10 +4,9 @@ use std::sync::Arc;
 use marquee_core::{
     AppRuntime, CoreError, CreateLibraryInput, CreateRoutingRuleInput, CreateVersionTargetInput,
     ImportFileRequest, ImportMode, MoveCollisionAction, MoveTargetRequest,
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, ReconcilePreviewFilter, SaveQualityProfileInput, SecretKey,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, ReconcilePreviewFilter, SaveQualityProfileInput,
     UpdateVersionTargetInput, UpsertMovieInput, VersionsSettings,
 };
-use marquee_db::DbPools;
 use marquee_db::entities::{activity_history, outbox_events};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::QualityTierConfig;
@@ -21,24 +20,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("routing_phase3.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    let rt = Arc::new(AppRuntime::new(db, key));
-
-    let mut cfg = MediaManagementConfig::preset_trash();
-    cfg.use_ffprobe = false;
-    cfg.use_hardlinks = false;
-    rt.importer
-        .update_media_management_config(cfg)
-        .await
-        .expect("configure media management");
-
-    (dir, rt)
+    crate::common::test_runtime_without_ffprobe("routing_phase3.sqlite", false).await
 }
 
 async fn setup_two_movie_libraries(

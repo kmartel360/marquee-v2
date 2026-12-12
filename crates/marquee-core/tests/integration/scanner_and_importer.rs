@@ -7,10 +7,9 @@ use marquee_core::{
     AppRuntime, CoreError, CreateLibraryInput, CreateVersionTargetInput, EnqueueJobRequest,
     ImportFileRequest, ImportMode, JOB_LIBRARY_SCAN, JOB_RECYCLE_BIN_CLEANUP,
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    SaveQualityProfileInput, ScanOptions, SecretKey, TransferOutcome, UpsertEpisodeInput,
+    SaveQualityProfileInput, ScanOptions, TransferOutcome, UpsertEpisodeInput,
     UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
 };
-use marquee_db::DbPools;
 use marquee_db::entities::{activity_history, outbox_events};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::QualityTierConfig;
@@ -25,23 +24,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("phase_3b_test.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    let rt = Arc::new(AppRuntime::new(db, key));
-
-    let mut cfg = MediaManagementConfig::preset_trash();
-    cfg.use_ffprobe = false;
-    rt.importer
-        .update_media_management_config(cfg)
-        .await
-        .expect("disable ffprobe in tests");
-
-    (dir, rt)
+    crate::common::test_runtime_without_ffprobe("phase_3b_test.sqlite", true).await
 }
 
 async fn create_movie_and_tv_profiles(

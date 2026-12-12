@@ -6,12 +6,12 @@ use marquee_core::{
     AddImportExclusionInput, AnimeMappingQuery, AppRuntime, BulkUpdateTargetsInput, CoreError,
     CreateLibraryInput, CreateVersionTargetInput, MediaCatalogFilter, PreferredProtocol,
     SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
-    SaveQualityProfileInput, SaveReleaseProfileInput, SecretKey, TargetListFilter,
+    SaveQualityProfileInput, SaveReleaseProfileInput, TargetListFilter,
     UpdateQualityDefinitionInput, UpdateVersionTargetInput, UpsertAliasInput,
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMediaFileInput,
     UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
 };
-use marquee_db::{DbPools, PageRequest};
+use marquee_db::PageRequest;
 use marquee_domain::quality::{
     FormatCondition, QualityTierConfig, ScoreContext, SimpleProfileConfig,
 };
@@ -28,14 +28,7 @@ use marquee_integrations::quality_sync::{
 use tempfile::TempDir;
 
 async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("phase_3a_test.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let key = Arc::new(SecretKey::ephemeral_for_tests());
-    (dir, Arc::new(AppRuntime::new(db, key)))
+    crate::common::test_runtime("phase_3a_test.sqlite").await
 }
 
 #[tokio::test]
@@ -673,7 +666,7 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
 }
 
 #[tokio::test]
-async fn target_service_presets_multi_version_rollups_bulk_exclusions_and_recompute_job() {
+async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions() {
     let (_dir, rt) = test_runtime().await;
 
     let cf_dv = rt
@@ -1011,6 +1004,62 @@ async fn target_service_presets_multi_version_rollups_bulk_exclusions_and_recomp
         .await
         .unwrap();
 
+}
+
+#[tokio::test]
+async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill() {
+    let (_dir, rt) = test_runtime().await;
+    let qp = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "1080p Target Profile".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Series".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(qp.id),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/tv".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
     // Series presets + S01E01-E02 multi-episode file + backfill on sync_seasons_and_episodes
     let show = rt
         .catalog
@@ -1267,7 +1316,7 @@ async fn target_service_presets_multi_version_rollups_bulk_exclusions_and_recomp
 }
 
 #[tokio::test]
-async fn quality_catalog_targets_hardening() {
+async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_protection() {
     let (_dir, rt) = test_runtime().await;
 
     // 1. Unknown size limit preset is rejected (not silently mapped to trash) + preferred clamping
@@ -1450,6 +1499,35 @@ async fn quality_catalog_targets_hardening() {
         .unwrap();
     assert_eq!(custom_cf_after.source, "custom");
     assert_eq!(custom_cf_after.description.as_deref(), Some("User custom CF"));
+
+}
+
+#[tokio::test]
+async fn catalog_like_escaping_collection_validation_and_target_path_confinement() {
+    let (_dir, rt) = test_runtime().await;
+    let switched = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Cutoff Profile".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "Bluray-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
 
     // 5. Catalog LIKE escaping, MonitorPreset::Future same-day date, upsert_series conflict, collection clearing
     let mov_lib = rt
@@ -1721,7 +1799,7 @@ async fn quality_catalog_targets_hardening() {
         .await;
     assert!(matches!(bad_rel, Err(CoreError::Validation { .. })));
 
-    let added_file = rt
+    let _added_file = rt
         .targets
         .upsert_media_file(UpsertMediaFileInput {
             version_target_id: valid_vt.summary.id,
@@ -1760,6 +1838,30 @@ async fn quality_catalog_targets_hardening() {
             .quality_profile_id
             .is_none()
     );
+
+}
+
+#[tokio::test]
+async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
+    let (_dir, rt) = test_runtime().await;
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV H".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/tv-h".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
 
     // Series <-> Anime conflict when target exists, and sync_seasons_and_episodes(None) respects cutoff
     let show = rt
@@ -1903,7 +2005,6 @@ async fn quality_catalog_targets_hardening() {
         })
         .await;
     assert!(matches!(flip, Err(CoreError::Conflict(_))));
-    let _ = added_file;
 }
 
 #[tokio::test]

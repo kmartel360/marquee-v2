@@ -1,44 +1,10 @@
-use std::sync::Arc;
+use axum::http::StatusCode;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use http_body_util::BodyExt;
-use serde_json::Value;
-use tempfile::TempDir;
-use tower::ServiceExt;
-
-use marquee_core::{AppRuntime, SecretKey};
-use marquee_db::DbPools;
-use marquee_server::{ProxyConfig, build_router};
-
-async fn test_app() -> (TempDir, axum::Router) {
-    let dir = TempDir::new().expect("temp dir");
-    let db_path = dir.path().join("server_smoke.sqlite");
-    let url = format!("sqlite://{}?mode=rwc", db_path.display());
-    let db = DbPools::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
-    let runtime = Arc::new(AppRuntime::new(db, Arc::new(SecretKey::ephemeral_for_tests())));
-    (dir, build_router(runtime, ProxyConfig::default()))
-}
-
-async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
-    let res = app
-        .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let json: Value = serde_json::from_slice(&bytes).expect("valid json body");
-    (status, json)
-}
+use crate::common::{boot_test_env, get_json};
 
 #[tokio::test]
 async fn health_openapi_and_arr_discovery_smoke() {
-    let (_dir, app) = test_app().await;
+    let (_dir, _runtime, app) = boot_test_env("server_smoke.sqlite").await;
 
     let (status, healthz) = get_json(&app, "/healthz").await;
     assert_eq!(status, StatusCode::OK);

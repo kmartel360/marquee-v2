@@ -528,11 +528,7 @@ async fn anime_anilist_fribb_thexem_and_multi_cour_correlation() {
 }
 
 #[tokio::test]
-async fn metadata_regression_hardening() {
-    use futures::future::join_all;
-    use std::time::Duration;
-    use marquee_integrations::resilience::HttpResilience;
-
+async fn anime_xem_fribb_correlation_and_redirect_guards() {
     let server = MockServer::start().await;
 
     // 1. TheXEM origin=anidb without row.tvdb preserves AniDB coordinates
@@ -635,148 +631,6 @@ async fn metadata_regression_hardening() {
     assert!(corr[1].air_timestamp.is_some());
     assert!(corr[2].air_timestamp.is_none());
 
-    // 4. TvdbClient: single-flight 401 refresh without cascading invalidation, absoluteNumber=0 filtered, dup page stop
-    Mock::given(method("POST"))
-        .and(path("/tvdb/login"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": { "token": "old_jwt" }
-        })))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/tvdb/login"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": { "token": "fresh_jwt" }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/tvdb/series/555/episodes/default"))
-        .and(header("authorization", "Bearer old_jwt"))
-        .respond_with(ResponseTemplate::new(401))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/tvdb/series/555/episodes/default"))
-        .and(header("authorization", "Bearer fresh_jwt"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": {
-                "episodes": [
-                    { "id": 10, "seasonNumber": 1, "number": 1, "absoluteNumber": 0 }
-                ]
-            },
-            "links": { "next": "page=1" }
-        })))
-        .mount(&server)
-        .await;
-
-    let tvdb = TvdbClient::new(
-        HttpClientFactory::new_default(),
-        format!("{}/tvdb", server.uri()),
-        SecretString::from("tvdb-key"),
-        None,
-    )
-    .unwrap()
-    .with_resilience(HttpResilience::with_retry_delays(
-        Duration::from_millis(5),
-        Duration::from_millis(20),
-        1,
-    ));
-    let _ = tvdb.series_episodes(555, "default").await;
-    let both = join_all([
-        tvdb.series_episodes(555, "default"),
-        tvdb.series_episodes(555, "default"),
-    ])
-    .await;
-    assert_eq!(both[0].as_ref().unwrap()[0].absolute_number, None);
-    assert_eq!(both[1].as_ref().unwrap().len(), 1);
-
-    // 5. TvMazeClient: short title "You" must NOT match "Young Sheldon", and 400 IMDb lookup falls through
-    Mock::given(method("GET"))
-        .and(path("/tvmaze/lookup/shows"))
-        .and(query_param("imdb", "bad-id"))
-        .respond_with(ResponseTemplate::new(400))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/tvmaze/singlesearch/shows"))
-        .and(query_param("q", "You"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": 9001,
-            "name": "Young Sheldon"
-        })))
-        .mount(&server)
-        .await;
-    let tvmaze = TvMazeClient::new(HttpClientFactory::new_default(), format!("{}/tvmaze", server.uri())).unwrap();
-    let ym = tvmaze.fetch_show_and_episodes(Some("bad-id"), None, "You").await.unwrap();
-    assert!(ym.is_none());
-
-    // 6. TmdbClient: strips "Bearer " prefix, accepts explicit JSON nulls on nested structs, rejects invalid date
-    let raw_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ2NCJ9.signature_padding_to_exceed_sixty_characters_cleanly";
-    Mock::given(method("GET"))
-        .and(path("/tmdb/configuration"))
-        .and(header("authorization", format!("Bearer {raw_jwt}").as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/tmdb/movie/603"))
-        .and(header("authorization", format!("Bearer {raw_jwt}").as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": 603,
-            "title": "The Matrix",
-            "release_date": "1999-03-31",
-            "genres": null,
-            "external_ids": null,
-            "release_dates": {
-                "results": [{
-                    "iso_3166_1": "US",
-                    "release_dates": [
-                        { "release_date": "0000-00-00T00:00:00Z", "type": 3 },
-                        { "release_date": "1999-03-31T00:00:00Z", "type": 3 }
-                    ]
-                }]
-            }
-        })))
-        .mount(&server)
-        .await;
-
-    let tmdb = TmdbClient::new(
-        HttpClientFactory::new_default(),
-        format!("{}/tmdb", server.uri()),
-        SecretString::from(format!("Bearer {raw_jwt}")),
-        TmdbPreferences::default(),
-    )
-    .unwrap();
-    assert_eq!(tmdb.test_connection().await.unwrap().token_type, "v4_bearer");
-    let details = tmdb.movie_details(603).await.unwrap();
-    assert_eq!(details.in_cinemas_date.as_deref(), Some("1999-03-31"));
-}
-
-#[tokio::test]
-async fn metadata_and_anime_hardening() {
-    let server = MockServer::start().await;
-
-    // 1. TvMazeClient blocks cross-origin redirects
-    Mock::given(method("GET"))
-        .and(path("/tvmaze/lookup/shows"))
-        .respond_with(ResponseTemplate::new(302).insert_header("Location", "http://evil.example/shows/1"))
-        .mount(&server)
-        .await;
-    let tvmaze = TvMazeClient::new(
-        HttpClientFactory::new_default(),
-        format!("{}/tvmaze", server.uri()),
-    )
-    .unwrap();
-    assert!(
-        tvmaze
-            .fetch_show_and_episodes(Some("tt0133093"), None, "Matrix")
-            .await
-            .is_err()
-    );
-
     // 2. AnimeClient: redacts URL creds in Debug, blocks redirects on AniList/XEM, fails closed on
     // empty GraphQL search error payload, preserves Fribb season 0, and tolerates N/A/false sentinels
     Mock::given(method("POST"))
@@ -855,4 +709,156 @@ async fn metadata_and_anime_hardening() {
     let entry = index.lookup_by_anilist(2001).unwrap();
     assert_eq!(entry.season_tmdb, Some(0));
     assert_eq!(entry.season_tvdb, Some(0));
+}
+
+#[tokio::test]
+async fn tvdb_single_flight_refresh_and_tvmaze_matching_and_redirect_guards() {
+    use futures::future::join_all;
+    use std::time::Duration;
+    use marquee_integrations::resilience::HttpResilience;
+
+    let server = MockServer::start().await;
+
+    // 4. TvdbClient: single-flight 401 refresh without cascading invalidation, absoluteNumber=0 filtered, dup page stop
+    Mock::given(method("POST"))
+        .and(path("/tvdb/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "token": "old_jwt" }
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tvdb/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "token": "fresh_jwt" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvdb/series/555/episodes/default"))
+        .and(header("authorization", "Bearer old_jwt"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvdb/series/555/episodes/default"))
+        .and(header("authorization", "Bearer fresh_jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "episodes": [
+                    { "id": 10, "seasonNumber": 1, "number": 1, "absoluteNumber": 0 }
+                ]
+            },
+            "links": { "next": "page=1" }
+        })))
+        .mount(&server)
+        .await;
+
+    let tvdb = TvdbClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/tvdb", server.uri()),
+        SecretString::from("tvdb-key"),
+        None,
+    )
+    .unwrap()
+    .with_resilience(HttpResilience::with_retry_delays(
+        Duration::from_millis(5),
+        Duration::from_millis(20),
+        1,
+    ));
+    let _ = tvdb.series_episodes(555, "default").await;
+    let both = join_all([
+        tvdb.series_episodes(555, "default"),
+        tvdb.series_episodes(555, "default"),
+    ])
+    .await;
+    assert_eq!(both[0].as_ref().unwrap()[0].absolute_number, None);
+    assert_eq!(both[1].as_ref().unwrap().len(), 1);
+
+    // 5. TvMazeClient: short title "You" must NOT match "Young Sheldon", and 400 IMDb lookup falls through
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .and(query_param("imdb", "bad-id"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/singlesearch/shows"))
+        .and(query_param("q", "You"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 9001,
+            "name": "Young Sheldon"
+        })))
+        .mount(&server)
+        .await;
+    let tvmaze = TvMazeClient::new(HttpClientFactory::new_default(), format!("{}/tvmaze", server.uri())).unwrap();
+    let ym = tvmaze.fetch_show_and_episodes(Some("bad-id"), None, "You").await.unwrap();
+    assert!(ym.is_none());
+
+    // 1. TvMazeClient blocks cross-origin redirects
+    Mock::given(method("GET"))
+        .and(path("/tvmaze/lookup/shows"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "http://evil.example/shows/1"))
+        .mount(&server)
+        .await;
+    let tvmaze = TvMazeClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/tvmaze", server.uri()),
+    )
+    .unwrap();
+    assert!(
+        tvmaze
+            .fetch_show_and_episodes(Some("tt0133093"), None, "Matrix")
+            .await
+            .is_err()
+    );
+
+}
+
+#[tokio::test]
+async fn tmdb_bearer_prefix_null_fields_and_input_validation() {
+    let server = MockServer::start().await;
+
+    // 6. TmdbClient: strips "Bearer " prefix, accepts explicit JSON nulls on nested structs, rejects invalid date
+    let raw_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ2NCJ9.signature_padding_to_exceed_sixty_characters_cleanly";
+    Mock::given(method("GET"))
+        .and(path("/tmdb/configuration"))
+        .and(header("authorization", format!("Bearer {raw_jwt}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(header("authorization", format!("Bearer {raw_jwt}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 603,
+            "title": "The Matrix",
+            "release_date": "1999-03-31",
+            "genres": null,
+            "external_ids": null,
+            "release_dates": {
+                "results": [{
+                    "iso_3166_1": "US",
+                    "release_dates": [
+                        { "release_date": "0000-00-00T00:00:00Z", "type": 3 },
+                        { "release_date": "1999-03-31T00:00:00Z", "type": 3 }
+                    ]
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let tmdb = TmdbClient::new(
+        HttpClientFactory::new_default(),
+        format!("{}/tmdb", server.uri()),
+        SecretString::from(format!("Bearer {raw_jwt}")),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+    assert_eq!(tmdb.test_connection().await.unwrap().token_type, "v4_bearer");
+    let details = tmdb.movie_details(603).await.unwrap();
+    assert_eq!(details.in_cinemas_date.as_deref(), Some("1999-03-31"));
 }
