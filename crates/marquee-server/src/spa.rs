@@ -7,7 +7,6 @@
 //! - `/api/*`, `/arr/*`, `/radarr/api*`, and `/sonarr/api*` never fall back to the SPA.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -17,7 +16,7 @@ use axum::{
 use rust_embed::RustEmbed;
 
 use crate::error::ApiError;
-use crate::proxy::ProxyConfig;
+use crate::proxy::ProxyConfigHandle;
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/dist"]
@@ -109,7 +108,8 @@ fn asset_response(path: &str, data: Cow<'static, [u8]>, etag: String, head_only:
 }
 
 /// Router fallback serving embedded UI files and SPA deep links.
-pub async fn spa_fallback(proxy: Arc<ProxyConfig>, method: Method, uri: Uri) -> Response {
+pub async fn spa_fallback(proxy_handle: ProxyConfigHandle, method: Method, uri: Uri) -> Response {
+    let proxy = proxy_handle.snapshot();
     let path = uri.path();
     if is_api_path(path) {
         return ApiError::NotFound.into_response();

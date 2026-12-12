@@ -6,11 +6,13 @@ import { ExternalLink, KeyRound, Loader2, Shield } from 'lucide-vue-next';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';
 import {
   getAuthProviders,
+  loginForwardAuth,
   loginJellyfin,
   pollPlexLogin,
   startOidcLogin,
   startPlexLogin,
   type AuthProvidersResponse,
+  type PrincipalResponse,
 } from '@/api/auth';
 import { ApiClientError, apiUrl } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
@@ -37,10 +39,11 @@ const password = ref('');
 const errorMsg = ref('');
 const submitting = ref(false);
 
-// Plex PIN login state
+// Plex PIN / OIDC / Forward-Auth login state
 const plexPolling = ref(false);
 const plexAuthUrl = ref<string | null>(null);
 const oidcStarting = ref(false);
+const forwardAuthStarting = ref(false);
 let plexTimer: ReturnType<typeof setInterval> | null = null;
 let plexPollInFlight = false;
 
@@ -51,7 +54,10 @@ const showCredentialsForm = computed(
 );
 
 const hasExternalButtons = computed(
-  () => providers.value.plex_enabled || providers.value.oidc_enabled,
+  () =>
+    providers.value.plex_enabled ||
+    providers.value.oidc_enabled ||
+    providers.value.forward_auth_enabled,
 );
 
 function stopPlexPolling(): void {
@@ -66,8 +72,8 @@ function stopPlexPolling(): void {
 
 onBeforeUnmount(stopPlexPolling);
 
-async function finishLogin(): Promise<void> {
-  await auth.refresh();
+async function finishLogin(principal: PrincipalResponse): Promise<void> {
+  auth.adoptPrincipal(principal);
   await shell.initShellTelemetry();
   const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/';
   await router.replace(redirect);
@@ -78,11 +84,11 @@ async function submit(): Promise<void> {
   submitting.value = true;
   try {
     if (mode.value === 'jellyfin') {
-      await loginJellyfin({
+      const principal = await loginJellyfin({
         username: username.value.trim(),
         password: password.value,
       });
-      await finishLogin();
+      await finishLogin(principal);
     } else {
       await auth.login({
         username: username.value.trim(),
@@ -119,9 +125,9 @@ async function beginPlexLogin(): Promise<void> {
       plexPollInFlight = true;
       try {
         const res = await pollPlexLogin(pin.pin_id);
-        if (res.status === 'authenticated') {
+        if (res.authorized && res.principal) {
           stopPlexPolling();
-          await finishLogin();
+          await finishLogin(res.principal);
         }
       } catch (err) {
         stopPlexPolling();
@@ -149,12 +155,31 @@ async function beginOidcLogin(): Promise<void> {
   }
 }
 
+async function beginForwardAuthLogin(silent = false): Promise<void> {
+  if (!silent) errorMsg.value = '';
+  forwardAuthStarting.value = true;
+  try {
+    const principal = await loginForwardAuth();
+    await finishLogin(principal);
+  } catch (err) {
+    if (!silent) {
+      errorMsg.value =
+        err instanceof ApiClientError ? err.message : 'Forward-Auth sign-in failed.';
+    }
+  } finally {
+    forwardAuthStarting.value = false;
+  }
+}
+
 onMounted(async () => {
   try {
     const p = await getAuthProviders();
     providers.value = p;
     if (!p.local_enabled && p.jellyfin_enabled) {
       mode.value = 'jellyfin';
+    }
+    if (p.forward_auth_enabled && route.query.logged_out !== '1') {
+      await beginForwardAuthLogin(true);
     }
   } catch {
     // Fallback to local login
@@ -300,6 +325,18 @@ onMounted(async () => {
             <Loader2 v-if="oidcStarting" class="h-3.5 w-3.5 animate-spin" />
             <Shield v-else class="h-3.5 w-3.5" />
             <span>Sign in with {{ providers.oidc_display_name || 'SSO' }}</span>
+          </button>
+
+          <button
+            v-if="providers.forward_auth_enabled"
+            type="button"
+            class="btn w-full"
+            :disabled="forwardAuthStarting"
+            @click="beginForwardAuthLogin(false)"
+          >
+            <Loader2 v-if="forwardAuthStarting" class="h-3.5 w-3.5 animate-spin" />
+            <Shield v-else class="h-3.5 w-3.5" />
+            <span>{{ forwardAuthStarting ? 'Signing in via Proxy…' : 'Sign in with Forward-Auth' }}</span>
           </button>
         </div>
       </div>

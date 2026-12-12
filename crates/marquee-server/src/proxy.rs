@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{
@@ -9,6 +9,7 @@ use axum::{
     response::Response,
 };
 use ipnet::IpNet;
+use marquee_core::GeneralSettings;
 use url::Url;
 
 const MAX_USER_AGENT_LEN: usize = 512;
@@ -18,11 +19,50 @@ pub struct ProxyConfig {
     pub trusted_proxies: Vec<IpNet>,
     pub public_origin: Option<String>,
     pub base_path: String,
+    /// Subpath mounted into the Axum router at process startup. Changing `base_path` at
+    /// runtime updates URLs and `<base href>` immediately, but re-nesting the router
+    /// requires a process restart.
+    pub mounted_base_path: String,
     pub frame_ancestors: String,
     pub csp_header: HeaderValue,
     pub frame_options_header: Option<HeaderValue>,
     pub trust_cf_connecting_ip: bool,
     warned_missing_connect_info: Arc<AtomicBool>,
+}
+
+/// Live-reloadable handle to the active `ProxyConfig`.
+///
+/// Always clone the `Arc<ProxyConfig>` snapshot before any `.await` so the read lock is
+/// held only for a few nanoseconds.
+#[derive(Debug, Clone)]
+pub struct ProxyConfigHandle(Arc<RwLock<Arc<ProxyConfig>>>);
+
+impl ProxyConfigHandle {
+    pub fn new(mut cfg: ProxyConfig) -> Self {
+        if cfg.mounted_base_path.is_empty() && !cfg.base_path.is_empty() {
+            cfg.mounted_base_path = cfg.base_path.clone();
+        }
+        Self(Arc::new(RwLock::new(Arc::new(cfg))))
+    }
+
+    pub fn snapshot(&self) -> Arc<ProxyConfig> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn replace(&self, cfg: ProxyConfig) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(cfg);
+    }
+
+    pub fn reload_from_general(&self, general: &GeneralSettings) -> Arc<ProxyConfig> {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let next = Arc::new(guard.apply_general(general));
+        *guard = next.clone();
+        next
+    }
 }
 
 impl Default for ProxyConfig {
@@ -33,6 +73,7 @@ impl Default for ProxyConfig {
             trusted_proxies: Vec::new(),
             public_origin: None,
             base_path: String::new(),
+            mounted_base_path: String::new(),
             frame_ancestors,
             csp_header,
             frame_options_header,
@@ -83,51 +124,115 @@ fn normalize_base_path(raw: &str) -> String {
     }
 }
 
+fn parse_trusted_proxies<I, S>(entries: I) -> Vec<IpNet>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    entries
+        .into_iter()
+        .filter_map(|part| {
+            let t = part.as_ref().trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(net) = t.parse::<IpNet>() {
+                return Some(canonicalize_ip_net(net));
+            }
+            if let Ok(ip) = t.parse::<IpAddr>() {
+                return Some(IpNet::from(ip.to_canonical()));
+            }
+            tracing::warn!(entry = t, "Ignoring invalid trusted proxy entry");
+            None
+        })
+        .collect()
+}
+
+fn parse_public_url(raw: &str) -> (Option<String>, String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, String::new(), false);
+    }
+    match Url::parse(trimmed) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => {
+            let origin = u.origin().ascii_serialization();
+            let public_origin = if origin != "null" { Some(origin) } else { None };
+            let public_is_https = public_origin.is_some() && u.scheme() == "https";
+            let base_path = normalize_base_path(u.path());
+            (public_origin, base_path, public_is_https)
+        }
+        _ => {
+            tracing::warn!(public_url = trimmed, "Ignoring invalid PUBLIC_URL value");
+            (None, String::new(), false)
+        }
+    }
+}
+
 impl ProxyConfig {
     pub fn from_env() -> Self {
-        let trusted_proxies: Vec<IpNet> = std::env::var("TRUSTED_PROXIES")
+        Self::from_env_and_general(None)
+    }
+
+    /// Builds startup `ProxyConfig` from environment variables merged with persisted
+    /// `GeneralSettings` (DB values take precedence when explicitly configured).
+    pub fn from_env_and_general(general: Option<&GeneralSettings>) -> Self {
+        let env_trusted_proxies: Vec<IpNet> = std::env::var("TRUSTED_PROXIES")
             .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .filter_map(|part| {
-                        let t = part.trim();
-                        if t.is_empty() {
-                            return None;
-                        }
-                        if let Ok(net) = t.parse::<IpNet>() {
-                            return Some(canonicalize_ip_net(net));
-                        }
-                        if let Ok(ip) = t.parse::<IpAddr>() {
-                            return Some(IpNet::from(ip.to_canonical()));
-                        }
-                        tracing::warn!(entry = t, "Ignoring invalid TRUSTED_PROXIES entry");
-                        None
-                    })
-                    .collect()
-            })
+            .map(|raw| parse_trusted_proxies(raw.split(',')))
             .unwrap_or_default();
 
-        let mut public_origin = None;
-        let mut base_path = String::new();
-        let mut public_is_https = false;
-        if let Ok(raw) = std::env::var("PUBLIC_URL") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                match Url::parse(trimmed) {
-                    Ok(u) if matches!(u.scheme(), "http" | "https") => {
-                        let origin = u.origin().ascii_serialization();
-                        if origin != "null" {
-                            public_origin = Some(origin);
-                            public_is_https = u.scheme() == "https";
-                        }
-                        base_path = normalize_base_path(u.path());
-                    }
-                    _ => {
-                        tracing::warn!(public_url = trimmed, "Ignoring invalid PUBLIC_URL value");
-                    }
-                }
-            }
-        }
+        let (env_public_origin, env_base_path, env_public_is_https) = std::env::var("PUBLIC_URL")
+            .ok()
+            .map(|raw| parse_public_url(&raw))
+            .unwrap_or((None, String::new(), false));
+
+        let env_frame_ancestors = std::env::var("FRAME_ANCESTORS")
+            .ok()
+            .map(|s| sanitize_frame_ancestors(&s))
+            .unwrap_or_else(|| "'self'".to_string());
+
+        let trust_cf_connecting_ip = std::env::var("TRUST_CF_CONNECTING_IP")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+
+        let (trusted_proxies, public_origin, base_path, public_is_https, frame_ancestors) =
+            if let Some(g) = general {
+                let trusted = if !g.trusted_proxies.is_empty() {
+                    parse_trusted_proxies(&g.trusted_proxies)
+                } else {
+                    env_trusted_proxies
+                };
+
+                let (origin, bp, is_https) = if !g.public_url.trim().is_empty() {
+                    parse_public_url(&g.public_url)
+                } else {
+                    (env_public_origin, env_base_path, env_public_is_https)
+                };
+
+                let fa = if !g.frame_ancestors.trim().is_empty()
+                    && (g.frame_ancestors.trim() != "'self'"
+                        || env_frame_ancestors == "'self'")
+                {
+                    sanitize_frame_ancestors(&g.frame_ancestors)
+                } else {
+                    env_frame_ancestors
+                };
+
+                (trusted, origin, bp, is_https, fa)
+            } else {
+                (
+                    env_trusted_proxies,
+                    env_public_origin,
+                    env_base_path,
+                    env_public_is_https,
+                    env_frame_ancestors,
+                )
+            };
 
         if public_is_https && trusted_proxies.is_empty() {
             tracing::warn!(
@@ -135,25 +240,47 @@ impl ProxyConfig {
             );
         }
 
-        let frame_ancestors = std::env::var("FRAME_ANCESTORS")
-            .ok()
-            .map(|s| sanitize_frame_ancestors(&s))
-            .unwrap_or_else(|| "'self'".to_string());
         let (csp_header, frame_options_header) = build_csp_headers(&frame_ancestors);
-
-        let trust_cf_connecting_ip = std::env::var("TRUST_CF_CONNECTING_IP")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         Self {
             trusted_proxies,
             public_origin,
+            mounted_base_path: base_path.clone(),
             base_path,
             frame_ancestors,
             csp_header,
             frame_options_header,
             trust_cf_connecting_ip,
             warned_missing_connect_info: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Produces a live-reloaded `ProxyConfig` from updated `GeneralSettings`,
+    /// preserving the startup `mounted_base_path` and `trust_cf_connecting_ip`.
+    pub fn apply_general(&self, general: &GeneralSettings) -> Self {
+        let trusted_proxies = parse_trusted_proxies(&general.trusted_proxies);
+        let (public_origin, base_path, public_is_https) = parse_public_url(&general.public_url);
+        let frame_ancestors = if general.frame_ancestors.trim().is_empty() {
+            "'self'".to_string()
+        } else {
+            sanitize_frame_ancestors(&general.frame_ancestors)
+        };
+        if public_is_https && trusted_proxies.is_empty() {
+            tracing::warn!(
+                "PUBLIC_URL is https:// but trusted_proxies is empty; proxy X-Forwarded-Proto headers will be ignored and session cookies may omit Secure"
+            );
+        }
+        let (csp_header, frame_options_header) = build_csp_headers(&frame_ancestors);
+        Self {
+            trusted_proxies,
+            public_origin,
+            base_path,
+            mounted_base_path: self.mounted_base_path.clone(),
+            frame_ancestors,
+            csp_header,
+            frame_options_header,
+            trust_cf_connecting_ip: self.trust_cf_connecting_ip,
+            warned_missing_connect_info: self.warned_missing_connect_info.clone(),
         }
     }
 
@@ -263,10 +390,11 @@ impl RequestContext {
 }
 
 pub async fn proxy_context_middleware(
-    State(proxy): State<Arc<ProxyConfig>>,
+    State(proxy_handle): State<ProxyConfigHandle>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let proxy = proxy_handle.snapshot();
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -423,6 +551,150 @@ mod tests {
         assert_eq!(
             untrusted.client_ip,
             Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)))
+        );
+    }
+
+    #[test]
+    fn all_proxy_connection_presets_resolve_origin_https_and_client_ip() {
+        use std::net::Ipv6Addr;
+
+        // 1. Direct (LAN / Localhost, No Proxy): spoofed X-Forwarded-* headers must be ignored.
+        let direct = ProxyConfig::default();
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("host", "192.168.1.50:9898".parse().unwrap());
+        spoofed.insert("x-forwarded-proto", "https".parse().unwrap());
+        spoofed.insert("x-forwarded-host", "evil.example.com".parse().unwrap());
+        spoofed.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        let ctx_direct = RequestContext::from_headers(
+            &direct,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            &spoofed,
+        );
+        assert!(!ctx_direct.is_trusted_proxy);
+        assert!(!ctx_direct.is_https);
+        assert_eq!(
+            ctx_direct.effective_origin().as_deref(),
+            Some("http://192.168.1.50:9898")
+        );
+        assert_eq!(
+            ctx_direct.client_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)))
+        );
+
+        // 2. Nginx / NPM & Pangolin (Docker/LAN bridge): trusts X-Forwarded-Proto/Host/For.
+        let npm_cfg = ProxyConfig::default().apply_general(&GeneralSettings {
+            public_url: "https://marquee.example.com".to_string(),
+            trusted_proxies: vec![
+                "127.0.0.1/32".into(),
+                "::1/128".into(),
+                "172.16.0.0/12".into(),
+                "10.0.0.0/8".into(),
+                "192.168.0.0/16".into(),
+            ],
+            ..Default::default()
+        });
+        let mut npm_headers = HeaderMap::new();
+        npm_headers.insert("host", "marquee:9898".parse().unwrap());
+        npm_headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        npm_headers.insert("x-forwarded-host", "marquee.example.com".parse().unwrap());
+        npm_headers.insert("x-forwarded-for", "203.0.113.42, 172.18.0.2".parse().unwrap());
+        let ctx_npm = RequestContext::from_headers(
+            &npm_cfg,
+            IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2)),
+            &npm_headers,
+        );
+        assert!(ctx_npm.is_trusted_proxy);
+        assert!(ctx_npm.is_https);
+        assert_eq!(
+            ctx_npm.effective_origin().as_deref(),
+            Some("https://marquee.example.com")
+        );
+        assert_eq!(
+            ctx_npm.client_ip,
+            Some("203.0.113.42".parse::<IpAddr>().unwrap())
+        );
+
+        // 3. Caddy over IPv6 loopback (::1) with Host preserved and X-Forwarded-Proto: https.
+        let caddy_cfg = ProxyConfig::default().apply_general(&GeneralSettings {
+            public_url: "https://media.home.arpa".to_string(),
+            trusted_proxies: vec!["127.0.0.1/32".into(), "::1/128".into(), "172.16.0.0/12".into()],
+            ..Default::default()
+        });
+        let mut caddy_headers = HeaderMap::new();
+        caddy_headers.insert("host", "media.home.arpa".parse().unwrap());
+        caddy_headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        caddy_headers.insert("x-forwarded-for", "198.51.100.12".parse().unwrap());
+        let ctx_caddy = RequestContext::from_headers(
+            &caddy_cfg,
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            &caddy_headers,
+        );
+        assert!(ctx_caddy.is_trusted_proxy);
+        assert!(ctx_caddy.is_https);
+        assert_eq!(
+            ctx_caddy.effective_origin().as_deref(),
+            Some("https://media.home.arpa")
+        );
+        assert_eq!(
+            ctx_caddy.client_ip,
+            Some("198.51.100.12".parse::<IpAddr>().unwrap())
+        );
+
+        // 4. Traefik in Kubernetes/Docker (10.0.0.0/8) with subpath /marquee.
+        let traefik_cfg = ProxyConfig::default().apply_general(&GeneralSettings {
+            public_url: "https://apps.example.com/marquee".to_string(),
+            trusted_proxies: vec![
+                "127.0.0.1/32".into(),
+                "::1/128".into(),
+                "172.16.0.0/12".into(),
+                "10.0.0.0/8".into(),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(traefik_cfg.base_path, "/marquee");
+        assert_eq!(traefik_cfg.cookie_path(), "/marquee");
+        let mut traefik_headers = HeaderMap::new();
+        traefik_headers.insert("host", "apps.example.com".parse().unwrap());
+        traefik_headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        traefik_headers.insert("x-forwarded-host", "apps.example.com".parse().unwrap());
+        traefik_headers.insert("x-forwarded-for", "203.0.113.88".parse().unwrap());
+        let ctx_traefik = RequestContext::from_headers(
+            &traefik_cfg,
+            IpAddr::V4(Ipv4Addr::new(10, 42, 0, 15)),
+            &traefik_headers,
+        );
+        assert!(ctx_traefik.is_trusted_proxy);
+        assert!(ctx_traefik.is_https);
+        assert_eq!(
+            ctx_traefik.effective_origin().as_deref(),
+            Some("https://apps.example.com")
+        );
+
+        // 5. Tailscale Serve (::1 and 100.64.0.0/10 CGNAT).
+        let ts_cfg = ProxyConfig::default().apply_general(&GeneralSettings {
+            public_url: "https://box.tail1234.ts.net".to_string(),
+            trusted_proxies: vec![
+                "127.0.0.1/32".into(),
+                "::1/128".into(),
+                "172.16.0.0/12".into(),
+                "100.64.0.0/10".into(),
+            ],
+            ..Default::default()
+        });
+        let mut ts_headers = HeaderMap::new();
+        ts_headers.insert("host", "box.tail1234.ts.net".parse().unwrap());
+        ts_headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        ts_headers.insert("x-forwarded-for", "100.101.102.103".parse().unwrap());
+        let ctx_ts = RequestContext::from_headers(
+            &ts_cfg,
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)),
+            &ts_headers,
+        );
+        assert!(ctx_ts.is_trusted_proxy);
+        assert!(ctx_ts.is_https);
+        assert_eq!(
+            ctx_ts.effective_origin().as_deref(),
+            Some("https://box.tail1234.ts.net")
         );
     }
 }

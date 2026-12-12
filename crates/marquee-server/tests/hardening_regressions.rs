@@ -124,7 +124,7 @@ async fn rev4_external_auth_and_session_security_hardening() {
 
     let takeover_attempt = runtime
         .external_auth
-        .authenticate_forward_auth("attacker_sub", Some("admin@example.com"), None, None)
+        .authenticate_forward_auth("attacker_sub", Some("admin@example.com"), &[], None, None)
         .await;
     assert!(
         takeover_attempt.is_err(),
@@ -776,6 +776,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
         .authenticate_forward_auth(
             "auto_user",
             Some("auto@example.com"),
+            &[],
             Some("198.51.100.42".to_string()),
             Some("ProxyBrowser/3.0".to_string()),
         )
@@ -1012,6 +1013,288 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
         .await
         .unwrap();
     assert_eq!(rl_logs.items.len(), 1);
+}
+
+#[tokio::test]
+async fn proxy_live_reload_and_forward_auth_group_mapping() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let (_dir, runtime, app, _admin, api_key) = boot_env().await;
+
+    // 1. Obtain a cookie session for admin.
+    let (_principal, raw_token) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login_local");
+
+    // Before setting public_url, a cookie-authenticated mutation with Origin: https://marquee.kmartel.com
+    // is rejected as cross-origin by csrf_guard_middleware.
+    let mut pre_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header(header::HOST, "127.0.0.1:9898")
+        .header(header::ORIGIN, "https://marquee.kmartel.com")
+        .header("X-Requested-With", "Marquee")
+        .header(header::COOKIE, format!("marquee_v2_session={raw_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"instance_name":"Marquee"}"#))
+        .unwrap();
+    pre_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))));
+    let pre_res = app.clone().oneshot(pre_req).await.unwrap();
+    assert_eq!(pre_res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Save public_url + trusted_proxies via PUT /api/v1/settings/general (using API key).
+    let (save_status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        Some(&api_key),
+        Some(json!({
+            "instance_name": "Marquee",
+            "public_url": "https://marquee.kmartel.com",
+            "trusted_proxies": ["127.0.0.1/32"],
+            "frame_ancestors": "'self'",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "info",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(save_status, StatusCode::OK);
+
+    // 3. Without restarting, the same cookie-authenticated mutation with Origin: https://marquee.kmartel.com
+    // must now succeed because ProxyConfigHandle live-reloaded immediately!
+    let mut post_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header(header::HOST, "127.0.0.1:9898")
+        .header(header::ORIGIN, "https://marquee.kmartel.com")
+        .header("X-Requested-With", "Marquee")
+        .header(header::COOKIE, format!("marquee_v2_session={raw_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "instance_name": "Marquee Live",
+                "public_url": "https://marquee.kmartel.com",
+                "trusted_proxies": ["127.0.0.1/32"],
+                "frame_ancestors": "'self'",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    post_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44445))));
+    let post_res = app.clone().oneshot(post_req).await.unwrap();
+    assert_eq!(post_res.status(), StatusCode::OK);
+
+    // 4. Configure Forward-Auth with Authentik preset + pipe-delimited groups_header + group_role_map.
+    let (get_auth_status, mut auth_payload) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/settings/auth",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(get_auth_status, StatusCode::OK);
+    auth_payload["forward_auth"] = json!({
+        "enabled": true,
+        "preset": "authentik",
+        "user_header": "X-authentik-username",
+        "email_header": "X-authentik-email",
+        "groups_header": "X-authentik-groups",
+        "group_delimiter": "|",
+        "auto_provision": true,
+        "default_role": "Viewer",
+        "group_role_map": {
+            "marquee-admins": "Admin"
+        }
+    });
+    let (auth_save_status, auth_saved) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/auth",
+        Some(&api_key),
+        Some(auth_payload),
+    )
+    .await;
+    assert_eq!(auth_save_status, StatusCode::OK, "PUT /settings/auth failed: {auth_saved}");
+    assert_eq!(auth_saved["trusted_proxies_configured"], json!(true));
+
+    // Forward-Auth from trusted proxy IP 127.0.0.1 with X-authentik-groups: users|marquee-admins
+    // must auto-provision the user with the mapped Admin role!
+    let mut fa_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/forward")
+        .header("X-Requested-With", "Marquee")
+        .header("X-authentik-username", "alice")
+        .header("X-authentik-email", "alice@example.com")
+        .header("X-authentik-groups", "users|marquee-admins")
+        .body(Body::empty())
+        .unwrap();
+    fa_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44446))));
+    let fa_res = app.clone().oneshot(fa_req).await.unwrap();
+    assert_eq!(fa_res.status(), StatusCode::OK);
+    let fa_bytes = axum::body::to_bytes(fa_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let fa_json: serde_json::Value = serde_json::from_slice(&fa_bytes).unwrap();
+    assert_eq!(fa_json["username"], json!("alice"));
+    assert_eq!(fa_json["roles"], json!(["Admin"]));
+
+    // Forward-Auth from an untrusted peer IP must be rejected with 403.
+    let mut untrusted_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/forward")
+        .header("X-Requested-With", "Marquee")
+        .header("X-authentik-username", "mallory")
+        .body(Body::empty())
+        .unwrap();
+    untrusted_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 9], 44447))));
+    let untrusted_res = app.clone().oneshot(untrusted_req).await.unwrap();
+    assert_eq!(untrusted_res.status(), StatusCode::FORBIDDEN);
+
+    // 5. Tailscale Serve preset over IPv6 loopback (::1) + Tailscale-User-Login.
+    let (ts_gen_status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        Some(&api_key),
+        Some(json!({
+            "instance_name": "Marquee",
+            "public_url": "https://box.tail1234.ts.net",
+            "trusted_proxies": ["127.0.0.1/32", "::1/128", "172.16.0.0/12", "100.64.0.0/10"],
+            "frame_ancestors": "'self'",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "info",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(ts_gen_status, StatusCode::OK);
+
+    let (_, mut ts_auth) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/settings/auth",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    ts_auth["forward_auth"] = json!({
+        "enabled": true,
+        "preset": "tailscale",
+        "user_header": "Tailscale-User-Login",
+        "email_header": "Tailscale-User-Login",
+        "groups_header": "",
+        "group_delimiter": ",",
+        "auto_provision": true,
+        "default_role": "User",
+        "group_role_map": {}
+    });
+    let (ts_save_status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/auth",
+        Some(&api_key),
+        Some(ts_auth),
+    )
+    .await;
+    assert_eq!(ts_save_status, StatusCode::OK);
+
+    let mut ts_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/forward")
+        .header("X-Requested-With", "Marquee")
+        .header("X-Forwarded-Proto", "https")
+        .header("Tailscale-User-Login", "bob@example.com")
+        .body(Body::empty())
+        .unwrap();
+    ts_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 44448))));
+    let ts_res = app.clone().oneshot(ts_req).await.unwrap();
+    assert_eq!(ts_res.status(), StatusCode::OK);
+    let ts_cookie = ts_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ts_cookie.contains("Secure"),
+        "HTTPS proxy request must set Secure session cookie: {ts_cookie}"
+    );
+    let ts_bytes = axum::body::to_bytes(ts_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let ts_json: serde_json::Value = serde_json::from_slice(&ts_bytes).unwrap();
+    assert_eq!(ts_json["username"], json!("bob@example.com"));
+    assert_eq!(ts_json["roles"], json!(["User"]));
+
+    // 6. Cloudflare Access preset (Cf-Access-Authenticated-User-Email).
+    let (_, mut cf_auth) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/settings/auth",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    cf_auth["forward_auth"] = json!({
+        "enabled": true,
+        "preset": "cloudflare",
+        "user_header": "Cf-Access-Authenticated-User-Email",
+        "email_header": "Cf-Access-Authenticated-User-Email",
+        "groups_header": "",
+        "group_delimiter": ",",
+        "auto_provision": true,
+        "default_role": "Viewer",
+        "group_role_map": {}
+    });
+    let (cf_save_status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/auth",
+        Some(&api_key),
+        Some(cf_auth),
+    )
+    .await;
+    assert_eq!(cf_save_status, StatusCode::OK);
+
+    let mut cf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/forward")
+        .header("X-Requested-With", "Marquee")
+        .header("X-Forwarded-Proto", "https")
+        .header("Cf-Access-Authenticated-User-Email", "carol@example.com")
+        .body(Body::empty())
+        .unwrap();
+    cf_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([172, 18, 0, 5], 44449))));
+    let cf_res = app.clone().oneshot(cf_req).await.unwrap();
+    assert_eq!(cf_res.status(), StatusCode::OK);
+    let cf_bytes = axum::body::to_bytes(cf_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let cf_json: serde_json::Value = serde_json::from_slice(&cf_bytes).unwrap();
+    assert_eq!(cf_json["username"], json!("carol@example.com"));
+    assert_eq!(cf_json["roles"], json!(["Viewer"]));
 }
 
 

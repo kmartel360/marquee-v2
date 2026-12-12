@@ -21,7 +21,7 @@ use marquee_core::{AppRuntime, AuditContext, AuthMethod, AuthPrincipal};
 use marquee_domain::UserId;
 
 use crate::error::ApiError;
-use crate::proxy::{ProxyConfig, RequestContext};
+use crate::proxy::{ProxyConfigHandle, RequestContext};
 
 pub const SESSION_COOKIE_NAME: &str = "marquee_v2_session";
 pub const CSRF_HEADER_NAME: &str = "x-requested-with";
@@ -120,7 +120,7 @@ impl AuditActorSlot {
 #[derive(Clone)]
 pub struct ServerState {
     pub runtime: Arc<AppRuntime>,
-    pub proxy: Arc<ProxyConfig>,
+    pub proxy: ProxyConfigHandle,
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_user_counts: Arc<Mutex<HashMap<UserId, usize>>>,
     pub auth_rate_limiter: Arc<AuthRateLimiter>,
@@ -270,10 +270,11 @@ pub async fn security_audit_middleware(
 }
 
 pub async fn security_headers_middleware(
-    State(proxy): State<Arc<ProxyConfig>>,
+    State(proxy_handle): State<ProxyConfigHandle>,
     req: Request,
     next: Next,
 ) -> Response {
+    let proxy = proxy_handle.snapshot();
     let is_https = req
         .extensions()
         .get::<RequestContext>()
@@ -359,7 +360,7 @@ pub async fn csrf_guard_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let proxy = &state.proxy;
+    let proxy = state.proxy.snapshot();
     let is_mutating = matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE

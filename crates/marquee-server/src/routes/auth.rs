@@ -223,9 +223,10 @@ async fn setup(
         .await
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
+    let proxy = state.proxy.snapshot();
     let jar = jar.add(build_session_cookie(
         raw_token,
-        state.proxy.cookie_path(),
+        proxy.cookie_path(),
         ctx.is_https,
         lifetime_days,
     ));
@@ -268,9 +269,10 @@ async fn login(
         )
         .await?;
 
+    let proxy = state.proxy.snapshot();
     let jar = jar.add(build_session_cookie(
         raw_token,
-        state.proxy.cookie_path(),
+        proxy.cookie_path(),
         ctx.is_https,
         auth_cfg.session_lifetime_days,
     ));
@@ -293,9 +295,10 @@ async fn logout(
     if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
         state.runtime.auth.logout(cookie.value()).await?;
     }
+    let proxy = state.proxy.snapshot();
     Ok((
         StatusCode::NO_CONTENT,
-        jar.add(clear_session_cookie(state.proxy.cookie_path(), ctx.is_https)),
+        jar.add(clear_session_cookie(proxy.cookie_path(), ctx.is_https)),
     ))
 }
 
@@ -493,9 +496,9 @@ async fn oidc_start(
             "OIDC redirect_uri must use http or https".to_string(),
         ));
     }
+    let proxy = state.proxy.snapshot();
     let redirect_origin = parsed_redirect.origin().ascii_serialization();
-    let expected_origin = state
-        .proxy
+    let expected_origin = proxy
         .public_origin
         .as_deref()
         .map(str::to_string)
@@ -515,7 +518,7 @@ async fn oidc_start(
         .await?;
     let jar = jar.add(build_oidc_state_cookie(
         res.state.clone(),
-        state.proxy.cookie_path(),
+        proxy.cookie_path(),
         ctx.is_https,
     ));
     Ok((jar, Json(res.into())))
@@ -558,14 +561,15 @@ async fn oidc_callback(
         .await
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
+    let proxy = state.proxy.snapshot();
     let jar = jar
         .add(clear_oidc_state_cookie(
-            state.proxy.cookie_path(),
+            proxy.cookie_path(),
             ctx.is_https,
         ))
         .add(build_session_cookie(
             raw_token,
-            state.proxy.cookie_path(),
+            proxy.cookie_path(),
             ctx.is_https,
             lifetime_days,
         ));
@@ -584,9 +588,10 @@ async fn plex_start(
     jar: CookieJar,
 ) -> Result<(CookieJar, Json<PlexLoginPinDto>), ApiError> {
     let pin = state.runtime.external_auth.plex_start().await?;
+    let proxy = state.proxy.snapshot();
     let jar = jar.add(build_plex_pin_cookie(
         pin.pin_id,
-        state.proxy.cookie_path(),
+        proxy.cookie_path(),
         ctx.is_https,
     ));
     Ok((jar, Json(pin.into())))
@@ -630,13 +635,14 @@ async fn plex_poll(
             .await
             .map(|a| a.settings.session_lifetime_days)
             .unwrap_or(30);
+        let proxy = state.proxy.snapshot();
         jar.add(clear_plex_pin_cookie(
-            state.proxy.cookie_path(),
+            proxy.cookie_path(),
             ctx.is_https,
         ))
         .add(build_session_cookie(
             raw_token,
-            state.proxy.cookie_path(),
+            proxy.cookie_path(),
             ctx.is_https,
             lifetime_days,
         ))
@@ -679,9 +685,10 @@ async fn jellyfin_login(
         .await
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
+    let proxy = state.proxy.snapshot();
     let jar = jar.add(build_session_cookie(
         raw_token,
-        state.proxy.cookie_path(),
+        proxy.cookie_path(),
         ctx.is_https,
         lifetime_days,
     ));
@@ -718,21 +725,43 @@ async fn forward_auth_login(
         ));
     }
     // Use the last header value appended by the trusted reverse proxy.
+    let (user_header, email_header, groups_header, group_delimiter) = cfg.effective_headers();
     let remote_user = headers
-        .get_all(cfg.user_header.as_str())
+        .get_all(user_header)
         .iter()
         .next_back()
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::Unauthorized("Missing Forward-Auth user header".to_string()))?;
-    let remote_email = headers
-        .get_all(cfg.email_header.as_str())
-        .iter()
-        .next_back()
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let remote_email = if email_header.is_empty() {
+        None
+    } else {
+        headers
+            .get_all(email_header)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let remote_groups: Vec<String> = if groups_header.is_empty() {
+        Vec::new()
+    } else {
+        headers
+            .get_all(groups_header)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                raw.split(group_delimiter)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
 
     let (principal, raw_token) = state
         .runtime
@@ -740,13 +769,15 @@ async fn forward_auth_login(
         .authenticate_forward_auth(
             remote_user,
             remote_email,
+            &remote_groups,
             ctx.client_ip_string(),
             ctx.user_agent,
         )
         .await?;
+    let proxy = state.proxy.snapshot();
     let jar = jar.add(build_session_cookie(
         raw_token,
-        state.proxy.cookie_path(),
+        proxy.cookie_path(),
         ctx.is_https,
         auth_cfg.session_lifetime_days,
     ));

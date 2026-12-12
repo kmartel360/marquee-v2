@@ -12,6 +12,10 @@ export type OidcPublicConfigDto = Schema<'OidcPublicConfigDto'>;
 export type PlexAuthConfigDto = Schema<'PlexAuthConfigDto'>;
 export type JellyfinAuthConfigDto = Schema<'JellyfinAuthConfigDto'>;
 export type ForwardAuthConfigDto = Schema<'ForwardAuthConfigDto'>;
+export type TestOidcDiscoveryBody = Schema<'TestOidcDiscoveryBody'>;
+export type TestOidcDiscoveryResponse = Schema<'TestOidcDiscoveryResponse'>;
+export type TestJellyfinAuthBody = Schema<'TestJellyfinAuthBody'>;
+export type TestJellyfinAuthResponse = Schema<'TestJellyfinAuthResponse'>;
 export type AutomationSettingsDto = Schema<'AutomationSettingsDto'>;
 export type MetadataSettingsResponse = Schema<'MetadataSettingsResponse'>;
 export type UpdateMetadataSettingsBody = Schema<'UpdateMetadataSettingsBody'>;
@@ -45,6 +49,14 @@ export function getAuthSettings(): Promise<AuthSettingsResponse> {
 
 export function putAuthSettings(body: UpdateAuthSettingsBody): Promise<AuthSettingsResponse> {
   return api.put('/api/v1/settings/auth', { body });
+}
+
+export function testOidcDiscovery(body: TestOidcDiscoveryBody): Promise<TestOidcDiscoveryResponse> {
+  return api.post('/api/v1/settings/auth/oidc/test', { body });
+}
+
+export function testJellyfinAuth(body: TestJellyfinAuthBody): Promise<TestJellyfinAuthResponse> {
+  return api.post('/api/v1/settings/auth/jellyfin/test', { body });
 }
 
 export function listPlexAuthUsers(query?: {
