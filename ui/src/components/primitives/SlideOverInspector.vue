@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, toRef, watch } from 'vue';
+import { computed, ref, toRef, watch } from 'vue';
 import { onKeyStroke, useMediaQuery, useScrollLock } from '@vueuse/core';
 import { X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import { useFocusTrap } from '@/composables/useFocusTrap';
 
 const props = withDefaults(
   defineProps<{
@@ -31,6 +32,9 @@ const isTeleportedOverlay = computed(() => props.open && !renderInlineDocked.val
 
 const bodyEl = typeof document !== 'undefined' ? toRef(document, 'body') : undefined;
 const locked = useScrollLock(bodyEl);
+const overlayPanelRef = ref<HTMLElement | null>(null);
+
+useFocusTrap(overlayPanelRef, isTeleportedOverlay);
 
 watch(
   isTeleportedOverlay,
@@ -103,7 +107,9 @@ onKeyStroke('Escape', (event) => {
 
       <!-- Panel: 90dvh bottom sheet on phones, full-dvh right drawer on sm+ -->
       <aside
-        class="relative z-10 flex w-full max-h-[90dvh] sm:max-h-none sm:h-dvh flex-col border-t sm:border-t-0 sm:border-l border-border-strong bg-card rounded-t-ui sm:rounded-none"
+        ref="overlayPanelRef"
+        tabindex="-1"
+        class="relative z-10 flex w-full max-h-[90dvh] sm:max-h-none sm:h-dvh flex-col border-t sm:border-t-0 sm:border-l border-border-strong bg-card rounded-t-ui sm:rounded-none outline-none"
         :class="widthClass"
       >
         <header class="flex items-start justify-between gap-3 border-b border-border px-4 py-3 shrink-0">
@@ -125,13 +131,13 @@ onKeyStroke('Escape', (event) => {
           </button>
         </header>
 
-        <div class="flex-1 overflow-y-auto p-4 min-h-0">
+        <div class="flex-1 overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-4 min-h-0">
           <slot />
         </div>
 
         <footer
           v-if="$slots.footer"
-          class="border-t border-border bg-obi px-4 py-3 shrink-0"
+          class="border-t border-border bg-obi px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3 shrink-0"
         >
           <slot name="footer" />
         </footer>

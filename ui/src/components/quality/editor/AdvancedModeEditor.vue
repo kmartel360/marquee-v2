@@ -330,13 +330,13 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
             />
             <span class="text-xs font-semibold text-fg">{{ qualityDisplayLabel(tier.name) }}</span>
             <span v-if="showRawScores" class="font-mono text-[11px] text-muted">{{ tier.name }}</span>
-            <span v-if="tier.allowed && tier.name === draft.cutoff_quality" class="chip text-accent text-[9px]">
+            <span v-if="tier.allowed && tier.name === draft.cutoff_quality" class="chip text-accent text-[10px]">
               TARGET
             </span>
-            <span v-if="tier.group" class="chip text-info text-[9px]">
+            <span v-if="tier.group" class="chip text-info text-[10px]">
               GROUP: {{ tier.group }}
             </span>
-            <span v-if="tierSizeHint(tier).isOverride" class="chip text-warn text-[9px]">
+            <span v-if="tierSizeHint(tier).isOverride" class="chip text-warn text-[10px]">
               CUSTOM LIMITS
             </span>
           </div>
@@ -597,7 +597,7 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-medium text-fg">{{ cf.name }}</span>
-                  <span v-if="cf.include_when_renaming" class="chip text-[9px]">RENAME TAG</span>
+                  <span v-if="cf.include_when_renaming" class="chip text-[10px]">RENAME TAG</span>
                 </div>
                 <div v-if="cf.description && !showRawScores" class="text-[11px] text-muted truncate">
                   {{ cf.description }}

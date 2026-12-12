@@ -49,10 +49,10 @@ const emit = defineEmits<{
         <slot name="header-badge" />
       </div>
 
-      <div v-if="customizeMode" class="flex items-center gap-1 shrink-0">
+      <div v-if="customizeMode" class="flex items-center gap-1.5 sm:gap-1 shrink-0">
         <button
           type="button"
-          class="flex h-7 w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg rounded-ui cursor-pointer disabled:opacity-35"
+          class="flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg rounded-ui cursor-pointer disabled:opacity-35"
           :disabled="!canMoveUp"
           aria-label="Move widget up"
           title="Move up"
@@ -62,7 +62,7 @@ const emit = defineEmits<{
         </button>
         <button
           type="button"
-          class="flex h-7 w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg rounded-ui cursor-pointer disabled:opacity-35"
+          class="flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg rounded-ui cursor-pointer disabled:opacity-35"
           :disabled="!canMoveDown"
           aria-label="Move widget down"
           title="Move down"
@@ -72,7 +72,8 @@ const emit = defineEmits<{
         </button>
         <button
           type="button"
-          class="inline-flex h-7 items-center gap-1 px-1.5 border border-border bg-bg font-mono text-[10px] text-muted hover:text-fg rounded-ui cursor-pointer"
+          class="inline-flex h-10 sm:h-7 items-center gap-1 px-2 sm:px-1.5 border border-border bg-bg font-mono text-[10px] text-muted hover:text-fg rounded-ui cursor-pointer"
+          :aria-label="width === 'full' ? 'Switch to half width' : 'Switch to full width'"
           :title="width === 'full' ? 'Switch to half width' : 'Switch to full width'"
           @click="emit('toggleWidth')"
         >
@@ -82,7 +83,7 @@ const emit = defineEmits<{
         </button>
         <button
           type="button"
-          class="flex h-7 w-7 items-center justify-center border border-border bg-bg text-muted hover:text-err rounded-ui cursor-pointer"
+          class="flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-err rounded-ui cursor-pointer"
           aria-label="Hide widget"
           title="Hide widget"
           @click="emit('hide')"

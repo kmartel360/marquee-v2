@@ -60,7 +60,7 @@ function handlePlateClick(): void {
 
 <template>
   <article
-    class="group flex flex-col overflow-hidden border bg-card rounded-ui transition-colors cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-accent"
+    class="cv-card group flex flex-col overflow-hidden border bg-card rounded-ui transition-colors cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-accent"
     :class="[
       selected || checked
         ? 'border-accent ring-1 ring-accent'
@@ -111,16 +111,15 @@ function handlePlateClick(): void {
     <div class="flex flex-1 flex-col justify-between gap-1.5 border-t border-border bg-obi p-2.5 min-w-0">
       <div class="flex items-start justify-between gap-1.5 min-w-0">
         <div class="flex items-center gap-1.5 min-w-0 flex-1">
-          <button
+          <span
             v-if="selectable"
-            type="button"
-            class="flex h-4 w-4 shrink-0 items-center justify-center border rounded-chip transition-colors cursor-pointer"
+            data-obi-checkbox
+            aria-hidden="true"
+            class="flex h-4 w-4 shrink-0 items-center justify-center border rounded-chip transition-colors"
             :class="checked ? 'border-accent bg-accent text-accent-fg' : 'border-border-strong bg-card text-transparent'"
-            :aria-label="`Select ${title}`"
-            @click.stop="emit('toggleCheck')"
           >
             <Check class="h-3 w-3" />
-          </button>
+          </span>
           <span class="truncate text-xs font-semibold tracking-tight text-fg">
             {{ title }}
           </span>

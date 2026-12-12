@@ -55,7 +55,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       rail: '#1B2430',
       card: '#171F2B',
       obi: '#1F2937',
-      accent: '#6D8099',
+      accent: '#8A9AAE',
       border: '#2C3747',
     },
     light: {
@@ -76,7 +76,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       rail: '#151B28',
       card: '#181A1F',
       obi: '#171E2C',
-      accent: '#DC4C3E',
+      accent: '#E36F64',
       border: '#282C36',
     },
     light: {
@@ -97,7 +97,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       rail: '#141A26',
       card: '#141821',
       obi: '#181F2E',
-      accent: '#5B8DEF',
+      accent: '#5E8FEF',
       border: '#242C3D',
     },
     light: {
@@ -118,7 +118,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       rail: '#191817',
       card: '#1A1918',
       obi: '#1F1E1C',
-      accent: '#D9483B',
+      accent: '#E16F65',
       border: '#2D2B28',
     },
     light: {
@@ -147,7 +147,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       rail: '#161D24',
       card: '#FFFFFF',
       obi: '#ECEAE3',
-      accent: '#B57B1E',
+      accent: '#8D6017',
       border: '#DDD9CE',
     },
   },
@@ -168,7 +168,7 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       rail: '#0E2226',
       card: '#FAFBF9',
       obi: '#E5E8E5',
-      accent: '#18865A',
+      accent: '#15764F',
       border: '#D2D8D4',
     },
   },

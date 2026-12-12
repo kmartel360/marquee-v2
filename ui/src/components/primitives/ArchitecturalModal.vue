@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, toRef, watch } from 'vue';
+import { computed, ref, toRef, watch } from 'vue';
 import { onKeyStroke, useScrollLock } from '@vueuse/core';
 import { X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import { useFocusTrap } from '@/composables/useFocusTrap';
 
 const props = withDefaults(
   defineProps<{
@@ -45,6 +46,10 @@ const widthClass = computed(() => {
 
 const bodyEl = typeof document !== 'undefined' ? toRef(document, 'body') : undefined;
 const locked = useScrollLock(bodyEl);
+const dialogPanelRef = ref<HTMLElement | null>(null);
+const isOpenRef = computed(() => props.open);
+
+useFocusTrap(dialogPanelRef, isOpenRef);
 
 watch(
   () => props.open,
@@ -82,7 +87,9 @@ onKeyStroke('Escape', (event) => {
       />
 
       <div
-        class="relative z-10 flex w-full max-h-[90dvh] flex-col border border-border-strong bg-card rounded-ui"
+        ref="dialogPanelRef"
+        tabindex="-1"
+        class="relative z-10 flex w-full max-h-[90dvh] flex-col border border-border-strong bg-card rounded-ui outline-none"
         :class="widthClass"
       >
         <header class="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5 shrink-0">

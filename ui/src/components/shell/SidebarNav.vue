@@ -237,6 +237,7 @@ function activityIcon(icon: ActivityIconName) {
               v-for="item in group.items"
               :key="item.id"
               type="button"
+              :aria-current="isActive(item.to) ? 'page' : undefined"
               class="relative flex w-full items-center gap-2.5 px-3.5 text-left text-[13px] transition-colors cursor-pointer"
               :class="[
                 mode === 'mobile' ? 'min-h-[40px] py-2' : 'py-1.5',
@@ -286,6 +287,7 @@ function activityIcon(icon: ActivityIconName) {
         <button
           type="button"
           :aria-label="t('nav.items.dashboard')"
+          :aria-current="isActive('/') ? 'page' : undefined"
           class="relative flex w-full items-center transition-colors cursor-pointer"
           :class="[
             isCollapsed ? 'justify-center py-2.5' : 'gap-2.5 px-3.5 text-left text-[13px]',
@@ -320,6 +322,7 @@ function activityIcon(icon: ActivityIconName) {
             :key="`lib-${lib.id}`"
             type="button"
             :aria-label="lib.name"
+            :aria-current="isActive(`/library/${lib.id}`) ? 'page' : undefined"
             class="relative flex w-full items-center transition-colors cursor-pointer"
             :class="[
               isCollapsed ? 'justify-center py-2.5' : 'gap-2.5 px-3.5 text-left text-[13px]',
@@ -363,6 +366,7 @@ function activityIcon(icon: ActivityIconName) {
             :key="`vlib-${vlib.id}`"
             type="button"
             :aria-label="vlib.name"
+            :aria-current="isActive(`/virtual-library/${vlib.id}`) ? 'page' : undefined"
             class="relative flex w-full items-center transition-colors cursor-pointer"
             :class="[
               isCollapsed ? 'justify-center py-2.5' : 'gap-2.5 px-3.5 text-left text-[13px]',
@@ -405,6 +409,7 @@ function activityIcon(icon: ActivityIconName) {
           :key="item.id"
           type="button"
           :aria-label="t(item.labelKey)"
+          :aria-current="isActive(item.to) ? 'page' : undefined"
           class="relative flex w-full items-center transition-colors cursor-pointer"
           :class="[
             isCollapsed ? 'justify-center py-2.5' : 'gap-2.5 px-3.5 text-left text-[13px]',

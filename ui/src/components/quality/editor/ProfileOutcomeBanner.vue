@@ -68,6 +68,7 @@ const emit = defineEmits<{
           type="button"
           class="btn btn-sm btn-danger"
           :disabled="saving"
+          aria-label="Delete profile"
           title="Delete profile"
           @click="emit('requestDelete')"
         >

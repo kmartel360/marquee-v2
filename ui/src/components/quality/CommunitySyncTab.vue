@@ -405,7 +405,7 @@ onMounted(() => {
       <div class="plate-header flex-wrap gap-2">
         <div class="flex items-center gap-2">
           <span class="micro-label">EXTERNAL PROFILARR / RECYCLARR PUSH ENDPOINTS</span>
-          <span class="chip text-accent text-[9px]">*ARR V3 BRIDGE</span>
+          <span class="chip text-accent text-[10px]">*ARR V3 BRIDGE</span>
         </div>
       </div>
       <div class="plate-body space-y-4 text-xs">
@@ -413,7 +413,7 @@ onMounted(() => {
           <div class="space-y-1.5 rounded-ui border border-border bg-bg p-3">
             <div class="flex items-center justify-between gap-2">
               <span class="font-semibold text-fg">Movies (Radarr v3)</span>
-              <span class="chip text-[9px]">RADARR V3</span>
+              <span class="chip text-[10px]">RADARR V3</span>
             </div>
             <div class="flex items-center gap-1.5">
               <input :value="radarrUrl" readonly class="field flex-1 font-mono text-base sm:text-xs" />
@@ -427,7 +427,7 @@ onMounted(() => {
           <div class="space-y-1.5 rounded-ui border border-border bg-bg p-3">
             <div class="flex items-center justify-between gap-2">
               <span class="font-semibold text-fg">TV &amp; Anime (Sonarr v3)</span>
-              <span class="chip text-[9px]">SONARR V3</span>
+              <span class="chip text-[10px]">SONARR V3</span>
             </div>
             <div class="flex items-center gap-1.5">
               <input :value="sonarrUrl" readonly class="field flex-1 font-mono text-base sm:text-xs" />
@@ -594,7 +594,7 @@ onMounted(() => {
               />
               <span class="font-medium text-fg truncate">{{ entry.name }}</span>
             </div>
-            <span v-if="entry.already_imported" class="chip text-ok text-[9px] shrink-0">IMPORTED</span>
+            <span v-if="entry.already_imported" class="chip text-ok text-[10px] shrink-0">IMPORTED</span>
           </label>
         </div>
       </div>
@@ -625,9 +625,9 @@ onMounted(() => {
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-semibold text-fg">{{ s.name }}</span>
-                  <span class="chip uppercase text-[9px]">{{ s.kind }}</span>
-                  <span class="chip uppercase text-[9px]">{{ s.media_type }}</span>
-                  <span v-if="!s.enabled" class="chip text-warn text-[9px]">PAUSED</span>
+                  <span class="chip uppercase text-[10px]">{{ s.kind }}</span>
+                  <span class="chip uppercase text-[10px]">{{ s.media_type }}</span>
+                  <span v-if="!s.enabled" class="chip text-warn text-[10px]">PAUSED</span>
                 </div>
                 <div class="font-mono text-[11px] text-muted truncate">
                   {{ s.repo_url }} ({{ s.branch }}) · {{ s.last_synced_at ? formatRelative(s.last_synced_at) : 'Never synced' }}
@@ -642,10 +642,10 @@ onMounted(() => {
                 >
                   {{ s.enabled ? 'Pause' : 'Enable' }}
                 </button>
-                <button type="button" class="btn btn-sm" title="Sync now" @click="handleRunSync(s)">
+                <button type="button" class="btn btn-sm" aria-label="Sync now" title="Sync now" @click="handleRunSync(s)">
                   <Play class="h-3.5 w-3.5" />
                 </button>
-                <button type="button" class="btn btn-sm btn-danger" title="Delete source" @click="deleteTarget = s">
+                <button type="button" class="btn btn-sm btn-danger" aria-label="Delete source" title="Delete source" @click="deleteTarget = s">
                   <Trash2 class="h-3.5 w-3.5" />
                 </button>
               </div>

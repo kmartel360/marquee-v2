@@ -510,6 +510,7 @@ async function submit(): Promise<void> {
                   <button
                     type="button"
                     class="btn btn-sm shrink-0"
+                    aria-label="Browse local path"
                     title="Browse local path"
                     @click="browsingMappingIdx = browsingMappingIdx === idx ? null : idx"
                   >

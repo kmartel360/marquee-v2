@@ -674,6 +674,7 @@ onMounted(() => {
                 type="button"
                 class="btn btn-sm"
                 :disabled="togglingRuleId === String(rule.id)"
+                :aria-label="rule.enabled ? 'Disable rule' : 'Enable rule'"
                 :title="rule.enabled ? 'Disable rule' : 'Enable rule'"
                 @click="toggleRuleEnabled(rule)"
               >

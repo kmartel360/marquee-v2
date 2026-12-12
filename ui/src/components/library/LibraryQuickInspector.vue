@@ -174,6 +174,8 @@ watch(
           v-if="card.poster_url"
           :src="card.poster_url"
           :alt="card.title"
+          loading="lazy"
+          decoding="async"
           class="h-24 w-16 shrink-0 border border-border object-cover rounded-ui"
         />
         <div class="min-w-0 flex-1 space-y-1">
@@ -191,7 +193,7 @@ watch(
         </div>
       </div>
 
-      <div v-if="actionError" role="alert" class="border border-err/50 bg-err-soft px-3 py-2 text-xs text-err rounded-ui">
+      <div v-if="actionError" role="alert" class="alert alert-err text-xs text-err">
         {{ actionError }}
       </div>
       <div v-if="actionFeedback" class="border border-ok/40 bg-ok-soft px-3 py-2 text-xs text-ok rounded-ui">

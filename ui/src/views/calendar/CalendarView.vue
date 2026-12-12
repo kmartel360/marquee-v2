@@ -419,7 +419,14 @@ onMounted(() => void loadCalendar());
       <div v-if="inspected" class="space-y-4">
         <div class="flex items-start gap-3">
           <div class="w-20 aspect-[2/3] shrink-0 border border-border bg-obi rounded-ui overflow-hidden flex items-center justify-center">
-            <img v-if="inspected.poster_url" :src="inspected.poster_url" :alt="inspected.title" class="h-full w-full object-cover" />
+            <img
+              v-if="inspected.poster_url"
+              :src="inspected.poster_url"
+              :alt="inspected.title"
+              loading="lazy"
+              decoding="async"
+              class="h-full w-full object-cover"
+            />
             <CalendarDays v-else class="h-6 w-6 text-subtle" />
           </div>
           <div class="min-w-0 space-y-1.5">

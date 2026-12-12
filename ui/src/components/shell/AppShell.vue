@@ -12,6 +12,7 @@ import {
   User,
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import { useFocusTrap } from '@/composables/useFocusTrap';
 import { resolveTopbarContext } from '@/lib/navigation';
 import { useAppearanceStore } from '@/stores/appearance';
 import { useAuthStore } from '@/stores/auth';
@@ -28,6 +29,10 @@ const appearance = useAppearanceStore();
 
 const userMenuOpen = ref(false);
 const userMenuRef = ref<HTMLElement | null>(null);
+const mobileDrawerPanelRef = ref<HTMLElement | null>(null);
+const mobileDrawerActive = computed(() => shell.mobileDrawerOpen);
+
+useFocusTrap(mobileDrawerPanelRef, mobileDrawerActive);
 
 const isSettingsRoute = computed(() => route.path.startsWith('/settings'));
 
@@ -82,6 +87,13 @@ async function handleSignOut(): Promise<void> {
 
 <template>
   <div class="flex min-h-dvh w-full bg-bg text-fg">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:border focus:border-accent focus:bg-card focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-fg focus:rounded-ui"
+    >
+      Skip to main content
+    </a>
+
     <!-- Desktop Committed Sidebar Rail (md+) -->
     <aside
       class="hidden md:flex shrink-0 border-r border-rail-border sticky top-0 h-dvh transition-[width] duration-150"
@@ -262,7 +274,7 @@ async function handleSignOut(): Promise<void> {
       </div>
 
       <!-- Main Workspace Canvas -->
-      <main class="flex-1 min-w-0 p-4 sm:p-6">
+      <main id="main-content" tabindex="-1" class="flex-1 min-w-0 p-4 sm:p-6 outline-none">
         <slot />
       </main>
     </div>
@@ -276,7 +288,11 @@ async function handleSignOut(): Promise<void> {
         aria-modal="true"
         :aria-label="t('nav.openMenu')"
       >
-        <div class="relative z-10 h-dvh w-72 max-w-[85vw] border-r border-rail-border bg-rail">
+        <div
+          ref="mobileDrawerPanelRef"
+          tabindex="-1"
+          class="relative z-10 h-dvh w-72 max-w-[85vw] border-r border-rail-border bg-rail pb-[env(safe-area-inset-bottom)] outline-none"
+        >
           <SidebarNav mode="mobile" @navigate="shell.setMobileDrawer(false)" />
         </div>
         <div

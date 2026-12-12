@@ -355,7 +355,7 @@ onMounted(() => void loadAll());
           <input v-model="mappingForm.remote_path" type="text" class="field font-mono text-base sm:text-sm" placeholder="Remote path (/downloads)" required />
           <div class="flex gap-1.5">
             <input v-model="mappingForm.local_path" type="text" class="field flex-1 font-mono text-base sm:text-sm" placeholder="Local path (/data/torrents)" required />
-            <button type="button" class="btn btn-sm shrink-0" title="Browse local path" @click="showMappingBrowser = !showMappingBrowser">
+            <button type="button" class="btn btn-sm shrink-0" aria-label="Browse local path" title="Browse local path" @click="showMappingBrowser = !showMappingBrowser">
               <FolderSearch class="h-3.5 w-3.5" />
             </button>
           </div>

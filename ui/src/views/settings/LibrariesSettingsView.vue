@@ -669,6 +669,7 @@ onMounted(() => {
               type="button"
               class="btn btn-sm"
               :disabled="togglingVlibId === String(v.id)"
+              :aria-label="v.enabled ? 'Disable virtual library' : 'Enable virtual library'"
               :title="v.enabled ? 'Disable' : 'Enable'"
               @click="toggleVlibEnabled(v)"
             >

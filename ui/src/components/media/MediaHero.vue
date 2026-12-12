@@ -94,6 +94,8 @@ const isBusy = computed(() => Boolean(props.busyAction));
       <img
         :src="media.backdrop_url"
         alt=""
+        decoding="async"
+        fetchpriority="low"
         class="h-full w-full object-cover object-top"
       />
       <div
@@ -142,6 +144,8 @@ const isBusy = computed(() => Boolean(props.busyAction));
               v-if="media.poster_url"
               :src="media.poster_url"
               :alt="media.title"
+              decoding="async"
+              fetchpriority="high"
               class="h-full w-full object-cover"
             />
             <component
@@ -208,7 +212,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
 
           <p
             v-if="media.overview"
-            class="text-sm text-muted leading-relaxed max-w-3xl break-words"
+            class="text-sm text-muted leading-relaxed max-w-[68ch] break-words"
           >
             {{ media.overview }}
           </p>
@@ -278,6 +282,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
             type="button"
             class="btn"
             :disabled="isBusy || !hasActiveTarget"
+            :aria-describedby="readOnlyMode ? 'media-hero-readonly-note' : undefined"
             :title="readOnlyMode ? 'Preview available; apply disabled in Read-Only Safe Mode' : undefined"
             @click="emit('organize')"
           >
@@ -300,6 +305,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
           type="button"
           class="btn text-err hover:bg-err-soft hover:border-err/40"
           :disabled="isBusy || readOnlyMode"
+          :aria-describedby="readOnlyMode ? 'media-hero-readonly-note' : undefined"
           :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Delete title from library'"
           @click="emit('delete')"
         >
@@ -307,6 +313,14 @@ const isBusy = computed(() => Boolean(props.busyAction));
           <span>Delete</span>
         </button>
       </div>
+
+      <p
+        v-if="readOnlyMode"
+        id="media-hero-readonly-note"
+        class="text-xs text-warn font-mono"
+      >
+        Read-Only Safe Mode: destructive actions are disabled; organize runs in preview only.
+      </p>
     </div>
   </section>
 </template>

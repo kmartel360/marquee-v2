@@ -389,6 +389,7 @@ function rowBarColor(entry: QueueEntryResponse): string {
                 v-if="canManage"
                 type="button"
                 class="btn btn-sm text-err hover:bg-err-soft"
+                aria-label="Remove from queue"
                 title="Remove from queue"
                 @click="openRemove(entry)"
               >

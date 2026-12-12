@@ -27,5 +27,22 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes('node_modules/vue/') ||
+            id.includes('node_modules/@vue/') ||
+            id.includes('node_modules/vue-router/') ||
+            id.includes('node_modules/pinia/') ||
+            id.includes('node_modules/vue-i18n/') ||
+            id.includes('node_modules/@intlify/') ||
+            id.includes('node_modules/@vueuse/')
+          ) {
+            return 'vue-vendor';
+          }
+        },
+      },
+    },
   },
 });

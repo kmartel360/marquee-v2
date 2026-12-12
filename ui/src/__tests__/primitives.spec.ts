@@ -34,10 +34,10 @@ describe('Phase 0 Architectural Primitives', () => {
     expect(posterZone.find('button').exists()).toBe(false);
     expect(posterZone.find('input').exists()).toBe(false);
 
-    // Selection button lives inside the docked Obi-Strip
-    const checkboxBtn = wrapper.find('button[aria-label="Select Dune: Part Two"]');
-    expect(checkboxBtn.exists()).toBe(true);
-    await checkboxBtn.trigger('click');
+    // Selection indicator lives inside the docked Obi-Strip without nesting a <button> inside role="button"
+    expect(wrapper.find('button').exists()).toBe(false);
+    expect(wrapper.find('[data-obi-checkbox]').exists()).toBe(true);
+    await wrapper.find('article[role="button"]').trigger('click');
     expect(wrapper.emitted('toggleCheck')).toHaveLength(1);
   });
 
@@ -150,5 +150,48 @@ describe('Phase 0 Architectural Primitives', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     expect(wrapper.emitted('close')).toHaveLength(2);
+  });
+
+  it('ArchitecturalModal traps Tab focus inside the dialog and restores trigger focus on close', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Open dialog';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const wrapper = mount(ArchitecturalModal, {
+      attachTo: document.body,
+      global: {
+        plugins: [i18n],
+        stubs: { teleport: true },
+      },
+      props: {
+        open: true,
+        title: 'Focus Trap Check',
+      },
+      slots: {
+        default: '<button type="button" data-test="confirm">Confirm</button>',
+      },
+    });
+
+    await wrapper.vm.$nextTick();
+    const closeBtn = wrapper.find('button[aria-label="Close"]').element as HTMLElement;
+    const confirmBtn = wrapper.find('[data-test="confirm"]').element as HTMLElement;
+
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Shift+Tab from first element wraps to last
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, cancelable: true }));
+    expect(document.activeElement).toBe(confirmBtn);
+
+    // Tab from last element wraps back to first
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', cancelable: true }));
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Closing restores focus to the trigger
+    await wrapper.setProps({ open: false });
+    expect(document.activeElement).toBe(trigger);
+
+    wrapper.unmount();
+    trigger.remove();
   });
 });

@@ -733,15 +733,17 @@ onMounted(async () => {
             <input
               v-model="filterYearMin"
               type="number"
+              aria-label="Minimum release year"
               placeholder="Year min"
-              class="h-8 w-24 border border-border bg-bg px-2 text-xs text-fg rounded-ui font-mono tabular-nums"
+              class="field w-28 font-mono tabular-nums text-base sm:text-xs"
             />
-            <span class="text-xs text-muted">–</span>
+            <span class="text-xs text-muted" aria-hidden="true">–</span>
             <input
               v-model="filterYearMax"
               type="number"
+              aria-label="Maximum release year"
               placeholder="Year max"
-              class="h-8 w-24 border border-border bg-bg px-2 text-xs text-fg rounded-ui font-mono tabular-nums"
+              class="field w-28 font-mono tabular-nums text-base sm:text-xs"
             />
           </div>
           <button
@@ -799,7 +801,7 @@ onMounted(async () => {
     </CommandBar>
 
     <!-- Error -->
-    <div v-if="errorMsg" role="alert" class="border border-err/50 bg-err-soft px-3.5 py-2.5 text-xs text-err rounded-ui">
+    <div v-if="errorMsg" role="alert" class="alert alert-err text-xs text-err">
       {{ errorMsg }}
     </div>
 
@@ -895,7 +897,7 @@ onMounted(async () => {
       <article
         v-for="card in items"
         :key="String(card.version_target_id)"
-        class="flex gap-3.5 border border-border bg-card p-3 rounded-ui cursor-pointer transition-colors hover:border-border-strong"
+        class="cv-row flex gap-3.5 border border-border bg-card p-3 rounded-ui cursor-pointer transition-colors hover:border-border-strong"
         :class="
           selectedIds.has(String(card.version_target_id))
             ? 'border-accent bg-accent-soft'
@@ -1067,6 +1069,8 @@ onMounted(async () => {
             v-if="card.poster_url"
             :src="card.poster_url"
             :alt="card.title"
+            loading="lazy"
+            decoding="async"
             class="h-12 w-8 shrink-0 border border-border object-cover rounded-ui"
           />
           <div class="min-w-0 flex-1">
@@ -1139,6 +1143,8 @@ onMounted(async () => {
                     v-if="card.poster_url"
                     :src="card.poster_url"
                     :alt="card.title"
+                    loading="lazy"
+                    decoding="async"
                     class="h-9 w-6 shrink-0 border border-border object-cover rounded-ui"
                   />
                   <div class="min-w-0">

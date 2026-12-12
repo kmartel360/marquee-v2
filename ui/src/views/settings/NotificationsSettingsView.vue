@@ -357,6 +357,7 @@ onMounted(() => void load());
           <button
             type="button"
             class="btn btn-sm"
+            :aria-label="c.enabled ? 'Disable channel' : 'Enable channel'"
             :title="c.enabled ? 'Disable channel' : 'Enable channel'"
             :disabled="togglingId === String(c.id)"
             @click="toggleEnabled(c)"

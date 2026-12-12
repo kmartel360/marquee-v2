@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, defineAsyncComponent, onMounted, reactive, ref } from 'vue';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -13,9 +13,14 @@ import {
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
-import CommunitySyncTab from '@/components/quality/CommunitySyncTab.vue';
-import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue';
 import QualityProfileEditor from '@/components/quality/QualityProfileEditor.vue';
+
+const CommunitySyncTab = defineAsyncComponent(
+  () => import('@/components/quality/CommunitySyncTab.vue'),
+);
+const FileSizeLimitsTab = defineAsyncComponent(
+  () => import('@/components/quality/FileSizeLimitsTab.vue'),
+);
 import {
   createCustomFormat,
   deleteCustomFormat,
@@ -481,7 +486,7 @@ onMounted(() => void loadAll());
               <span class="chip">{{ CATEGORY_LABELS[cf.category] ?? cf.category }}</span>
               <span class="chip uppercase">{{ cf.source }}</span>
               <span class="chip font-mono text-[10px]">{{ cf.conditions.length }} cond</span>
-              <span v-if="cf.include_when_renaming" class="chip text-accent text-[9px]">RENAME TAG</span>
+              <span v-if="cf.include_when_renaming" class="chip text-accent text-[10px]">RENAME TAG</span>
               <span
                 v-if="cf.compile_warnings?.length"
                 class="chip text-warn text-[10px]"

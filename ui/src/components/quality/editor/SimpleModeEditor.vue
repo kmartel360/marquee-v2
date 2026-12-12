@@ -416,7 +416,7 @@ onMounted(() => {
           <div class="flex items-center justify-between gap-1">
             <span class="text-xs font-semibold text-fg truncate">{{ stage.shortLabel }}</span>
             <span
-              class="font-mono text-[9px] font-semibold shrink-0"
+              class="font-mono text-[10px] font-semibold shrink-0"
               :class="
                 stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
                   ? 'text-ok'

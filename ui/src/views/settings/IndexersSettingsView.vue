@@ -689,7 +689,7 @@ onMounted(() => void loadAll());
               <RefreshCw v-else class="h-3.5 w-3.5" />
               <span>Sync Now</span>
             </button>
-            <button type="button" class="btn btn-sm" title="Edit Prowlarr settings" @click="openProwlarrModal">
+            <button type="button" class="btn btn-sm" aria-label="Edit Prowlarr settings" title="Edit Prowlarr settings" @click="openProwlarrModal">
               <Pencil class="h-3.5 w-3.5" />
             </button>
           </div>

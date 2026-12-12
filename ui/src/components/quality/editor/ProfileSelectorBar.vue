@@ -64,8 +64,9 @@ const filteredProfiles = computed(() => {
           v-if="expanded && profiles.length > 4"
           v-model="profileSearch"
           type="text"
+          aria-label="Filter quality profiles"
           placeholder="Filter profiles…"
-          class="field w-44 text-base sm:text-xs"
+          class="field w-full sm:w-44 text-base sm:text-xs"
         />
       </div>
 
@@ -109,7 +110,7 @@ const filteredProfiles = computed(() => {
       >
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold text-fg truncate">{{ p.name }}</span>
-          <span class="chip uppercase text-[9px] shrink-0">{{ p.source }}</span>
+          <span class="chip uppercase text-[10px] shrink-0">{{ p.source }}</span>
         </div>
         <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted">
           <span class="truncate">{{ profileTargetLabel(p) }}</span>

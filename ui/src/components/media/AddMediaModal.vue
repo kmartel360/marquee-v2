@@ -569,6 +569,8 @@ watch(chosenLibraryId, () => {
               v-if="selected.poster_url"
               :src="selected.poster_url"
               :alt="selected.title"
+              loading="lazy"
+              decoding="async"
               class="h-20 w-14 shrink-0 border border-border object-cover rounded-ui"
             />
             <div class="min-w-0 space-y-1">
@@ -828,6 +830,8 @@ watch(chosenLibraryId, () => {
             v-if="hit.poster_url"
             :src="hit.poster_url"
             :alt="hit.title"
+            loading="lazy"
+            decoding="async"
             class="h-16 w-11 shrink-0 border border-border object-cover rounded-ui"
           />
           <div v-else class="flex h-16 w-11 shrink-0 items-center justify-center border border-border bg-obi text-muted rounded-ui">

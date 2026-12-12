@@ -520,8 +520,8 @@ async function saveLimits(): Promise<void> {
               <div class="space-y-1">
                 <div class="flex items-start justify-between gap-1">
                   <span class="text-xs font-semibold text-fg leading-snug">{{ p.name }}</span>
-                  <span v-if="activePreset === p.key" class="chip text-ok text-[9px] shrink-0">ACTIVE</span>
-                  <span v-else class="chip text-[9px] shrink-0">{{ p.badge }}</span>
+                  <span v-if="activePreset === p.key" class="chip text-ok text-[10px] shrink-0">ACTIVE</span>
+                  <span v-else class="chip text-[10px] shrink-0">{{ p.badge }}</span>
                 </div>
                 <p class="text-[11px] text-muted leading-snug">{{ p.tagline }}</p>
               </div>
@@ -653,7 +653,7 @@ async function saveLimits(): Promise<void> {
               <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <div class="flex items-center gap-2">
                   <span class="text-xs font-semibold text-fg">{{ qualityDisplayLabel(meta.id) }}</span>
-                  <span v-if="selectedTierId === meta.id" class="chip text-accent text-[9px]">INSPECTING</span>
+                  <span v-if="selectedTierId === meta.id" class="chip text-accent text-[10px]">INSPECTING</span>
                 </div>
                 <span class="text-xs font-mono tabular-nums text-fg">{{ formatRange(getTierDef(meta.id)) }}</span>
               </div>

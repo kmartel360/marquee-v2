@@ -3,8 +3,6 @@ import { resolveBasePath, setUnauthorizedHandler } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
-import LoginView from '@/views/auth/LoginView.vue';
-import SetupView from '@/views/auth/SetupView.vue';
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -30,8 +28,18 @@ const settings = (
 });
 
 export const routes: RouteRecordRaw[] = [
-  { path: '/login', name: 'login', component: LoginView, meta: { public: true, noShell: true } },
-  { path: '/setup', name: 'setup', component: SetupView, meta: { public: true, noShell: true } },
+  {
+    path: '/login',
+    name: 'login',
+    component: () => import('@/views/auth/LoginView.vue'),
+    meta: { public: true, noShell: true },
+  },
+  {
+    path: '/setup',
+    name: 'setup',
+    component: () => import('@/views/auth/SetupView.vue'),
+    meta: { public: true, noShell: true },
+  },
   {
     path: '/auth/oidc/callback',
     name: 'oidc-callback',

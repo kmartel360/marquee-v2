@@ -21,8 +21,10 @@ const emit = defineEmits<{
       v-for="b in buckets"
       :key="b.letter"
       type="button"
+      :aria-label="`Jump to ${b.letter} (${b.count} items)`"
+      :aria-pressed="activeLetter === b.letter"
       :title="`${b.letter} (${b.count})`"
-      class="flex h-5 w-6 items-center justify-center font-mono text-[10px] font-medium rounded-ui transition-colors cursor-pointer"
+      class="flex h-6 w-7 items-center justify-center font-mono text-[11px] font-medium rounded-ui transition-colors cursor-pointer"
       :class="
         activeLetter === b.letter
           ? 'bg-accent text-accent-fg font-semibold'
