@@ -862,3 +862,219 @@ async fn import_file_single_hop_relocation_and_preview_reconcile() {
     assert_eq!(preview[0].dest_library_id, uhd_lib.id);
     assert_eq!(preview[0].collision.level, CollisionLevel::None);
 }
+
+#[tokio::test]
+async fn target_service_security_and_safety_guards() {
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+
+    // Create a Series library to verify cross-media-type move rejection.
+    let series_dir = dir.path().join("series");
+    std::fs::create_dir_all(&series_dir).unwrap();
+    let series_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Series".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            default_tag_ids: vec![],
+            root_folders: vec![],
+        })
+        .await
+        .unwrap();
+    let series_rf = rt
+        .libraries
+        .add_root_folder(series_lib.id, series_dir.to_str().unwrap(), true)
+        .await
+        .unwrap();
+
+    let movie = create_movie_item(&rt, "Blade Runner 2049", "335984").await;
+    let old_dir = std::path::Path::new(&std_rf.path).join("Blade Runner 2049 (2017)");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let mkv_path = old_dir.join("Blade.Runner.2049.mkv");
+    std::fs::write(&mkv_path, b"fake-video-bytes").unwrap();
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: target.summary.id,
+            relative_path: "Blade.Runner.2049.mkv".to_string(),
+            size_bytes: 16,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. Pre-cancelled token aborts move_target with Conflict.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancel_err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            cancelled,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancel_err, CoreError::Conflict(_)));
+
+    // 2. Cross-media-type destination library is rejected with Validation.
+    let mismatch_err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: series_lib.id,
+                dest_root_folder_id: series_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch_err, CoreError::Validation { .. }));
+
+    // 3. Mismatched root folder (belongs to std_lib, not uhd_lib) is rejected.
+    let wrong_rf_err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: std_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(wrong_rf_err, CoreError::Validation { .. }));
+
+    // 4. read_only_mode blocks both move_target(move_files=true) and delete_target(delete_files=true).
+    let mut ro_cfg = MediaManagementConfig::preset_trash();
+    ro_cfg.use_ffprobe = false;
+    ro_cfg.read_only_mode = true;
+    rt.importer
+        .update_media_management_config(ro_cfg)
+        .await
+        .unwrap();
+
+    let ro_move_err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(ro_move_err, CoreError::Forbidden(_)));
+    assert!(mkv_path.exists(), "read_only_mode must not touch disk files");
+
+    let ro_del_err = rt
+        .targets
+        .delete_target(target.summary.id, true, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(ro_del_err, CoreError::Forbidden(_)));
+    assert!(mkv_path.exists(), "read_only_mode must not delete disk files");
+
+    // 5. Bulk update > 500 targets is rejected to prevent SQLite write-lock starvation.
+    let too_many: Vec<marquee_domain::VersionTargetId> = (1..=501)
+        .map(marquee_domain::VersionTargetId::new)
+        .collect();
+    let bulk_err = rt
+        .targets
+        .bulk_update_targets(marquee_core::BulkUpdateTargetsInput {
+            target_ids: too_many,
+            monitored: Some(false),
+            quality_profile_id: None,
+            root_folder_id: None,
+            minimum_availability: None,
+            add_tag_ids: vec![],
+            remove_tag_ids: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bulk_err, CoreError::Validation { .. }));
+}
+
