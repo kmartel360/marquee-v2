@@ -4,14 +4,20 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createRouter, createMemoryHistory } from 'vue-router';
 import { i18n } from '@/i18n';
 import LibraryView from '@/views/library/LibraryView.vue';
+import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import { useAuthStore } from '@/stores/auth';
+import { useShellStore } from '@/stores/shell';
 
 const browseMock = vi.fn();
+const listLibrariesMock = vi.fn().mockResolvedValue([]);
+const upsertMovieMock = vi.fn().mockResolvedValue({ id: '99' });
+const createTargetMock = vi.fn().mockResolvedValue({ summary: { id: '200' } });
+const listTargetsMock = vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100, has_more: false });
 
 vi.mock('@/api/libraries', () => ({
   browseLibrary: (...args: unknown[]) => browseMock(...args),
   scanLibrary: vi.fn().mockResolvedValue({ job_id: '1', kind: 'library_scan', deduplicated: false }),
-  listLibraries: vi.fn().mockResolvedValue([]),
+  listLibraries: (...args: unknown[]) => listLibrariesMock(...args),
   listVirtualLibraries: vi.fn().mockResolvedValue([]),
 }));
 
@@ -19,10 +25,16 @@ vi.mock('@/api/media', () => ({
   listGenres: vi.fn().mockResolvedValue([{ id: '1', name: 'Sci-Fi' }]),
   getMedia: vi.fn().mockResolvedValue({ id: '10', title: 'Arrival', overview: 'First contact.' }),
   rescanMedia: vi.fn().mockResolvedValue({ job_id: '2' }),
+  lookupMedia: vi.fn().mockResolvedValue([]),
+  upsertMovie: (...args: unknown[]) => upsertMovieMock(...args),
+  upsertSeries: vi.fn().mockResolvedValue({ id: '100' }),
 }));
 
 vi.mock('@/api/quality', () => ({
-  listQualityProfiles: vi.fn().mockResolvedValue([{ id: '1', name: '4K Remux' }]),
+  listQualityProfiles: vi.fn().mockResolvedValue([
+    { id: '1', name: '1080p HD' },
+    { id: '2', name: '4K Remux' },
+  ]),
 }));
 
 vi.mock('@/api/tags', () => ({
@@ -30,6 +42,8 @@ vi.mock('@/api/tags', () => ({
 }));
 
 vi.mock('@/api/targets', () => ({
+  listTargets: (...args: unknown[]) => listTargetsMock(...args),
+  createTarget: (...args: unknown[]) => createTargetMock(...args),
   getTarget: vi.fn().mockResolvedValue({
     summary: { id: '100', monitored: true },
     files: [],
@@ -182,8 +196,131 @@ describe('LibraryView', () => {
     await flushPromises();
 
     expect(router.currentRoute.value.path).toBe('/media/10');
+    expect(router.currentRoute.value.query.target).toBe('100');
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     wrapper.unmount();
+  });
+
+  it('shows owning library badge on poster plates in All Libraries view', async () => {
+    mockMatchMedia(1280);
+    const shell = useShellStore();
+    shell.libraries = [
+      {
+        id: '1',
+        name: '4K Movies',
+        media_type: 'movie',
+        enabled: true,
+        item_count: 1,
+        root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/4k', is_default: true, free_space_bytes: null, total_space_bytes: null }],
+        default_tags: [],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+        default_use_season_folders: true,
+        monitor_on_scan: true,
+        scan_quality_profile_mode: 'library_default',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: LibraryView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/');
+    await router.isReady();
+
+    const wrapper = mount(LibraryView, {
+      props: { libraryId: null, virtualLibraryId: null },
+      global: { plugins: [i18n, router] },
+    });
+
+    await flushPromises();
+    expect(wrapper.text()).toContain('4K Movies');
+    wrapper.unmount();
+  });
+
+  it('supports one-click multi-library add in AddMediaModal', async () => {
+    createTargetMock.mockClear();
+    upsertMovieMock.mockClear().mockResolvedValue({ id: '99' });
+    listLibrariesMock.mockResolvedValueOnce([
+      {
+        id: '1',
+        name: 'Movies',
+        media_type: 'movie',
+        enabled: true,
+        default_quality_profile_id: '1',
+        root_folders: [{ id: '10', library_id: '1', path: '/mnt/media/movies', is_default: true }],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+      },
+      {
+        id: '2',
+        name: '4K Movies',
+        media_type: 'movie',
+        enabled: true,
+        default_quality_profile_id: '2',
+        root_folders: [{ id: '20', library_id: '2', path: '/mnt/media/4k', is_default: true }],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+      },
+    ]);
+
+    const wrapper = mount(AddMediaModal, {
+      props: {
+        open: false,
+        mediaType: 'movie',
+        initialSelection: {
+          media_type: 'movie',
+          title: 'Dune',
+          year: 2021,
+          tmdb_id: 438631,
+          overview: 'Desert planet.',
+        },
+      },
+      global: { plugins: [i18n] },
+    });
+
+    try {
+      await wrapper.setProps({ open: true });
+      await flushPromises();
+
+      // Check the second library ("4K Movies") in addition to the default ("Movies")
+      const dialog = document.body.querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      const libCheckboxes = Array.from(dialog!.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+      expect(libCheckboxes.length).toBeGreaterThanOrEqual(2);
+      expect(libCheckboxes[0].checked).toBe(true);
+      expect(libCheckboxes[1].checked).toBe(false);
+
+      libCheckboxes[1].click();
+      await flushPromises();
+
+      const submitBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Add to 2 Libraries'),
+      );
+      expect(submitBtn).toBeDefined();
+      submitBtn!.click();
+      await flushPromises();
+
+      expect(upsertMovieMock).toHaveBeenCalledTimes(1);
+      expect(createTargetMock).toHaveBeenCalledTimes(2);
+      expect(createTargetMock).toHaveBeenNthCalledWith(
+        1,
+        '99',
+        expect.objectContaining({ library_id: '1', root_folder_id: '10', label: 'Movies', quality_profile_id: '1' }),
+      );
+      expect(createTargetMock).toHaveBeenNthCalledWith(
+        2,
+        '99',
+        expect.objectContaining({ library_id: '2', root_folder_id: '20', label: '4K Movies', quality_profile_id: '2' }),
+      );
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('opens the bottom quick-inspector card on mobile when clicking a media title', async () => {

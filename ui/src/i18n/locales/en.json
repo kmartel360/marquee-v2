@@ -69,6 +69,10 @@
         "label": "Libraries & Roots",
         "desc": "Manage physical libraries, root folders, and virtual libraries."
       },
+      "versions": {
+        "label": "Versions & Multi-Library",
+        "desc": "Version folder layout, automatic library routing rules, live simulator, and reconciliation."
+      },
       "mediaManagement": {
         "label": "Media Management",
         "desc": "Naming templates, hardlink behavior, recycle bin, and Safe Mode."

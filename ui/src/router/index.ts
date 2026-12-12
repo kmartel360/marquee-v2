@@ -121,6 +121,10 @@ export const routes: RouteRecordRaw[] = [
     'system.settings',
     'library.manage',
   ]),
+  settings('versions', 'versions', () => import('@/views/settings/VersionsSettingsView.vue'), [
+    'system.settings',
+    'library.manage',
+  ]),
   settings('media-management', 'media-management', () =>
     import('@/views/settings/MediaManagementSettingsView.vue'),
   ),

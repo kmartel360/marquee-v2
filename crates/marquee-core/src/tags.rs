@@ -12,7 +12,8 @@ use marquee_db::{
     DbPools,
     entities::{
         delay_profile_tags, download_client_tags, indexer_tags, library_default_tags,
-        release_profile_tags, release_profiles, tags, version_target_tags,
+        library_routing_rule_tags, release_profile_tags, release_profiles, tags,
+        version_target_tags,
     },
 };
 use marquee_domain::TagId;
@@ -30,6 +31,7 @@ pub struct TagSummary {
     pub download_clients: u64,
     pub delay_profiles: u64,
     pub release_profiles: u64,
+    pub routing_rules: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -147,6 +149,16 @@ impl TagService {
                 .all(conn)
                 .await?,
         );
+        let rr_counts = group_counts(
+            library_routing_rule_tags::Entity::find()
+                .select_only()
+                .column(library_routing_rule_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(library_routing_rule_tags::Column::RuleId)), "cnt")
+                .group_by(library_routing_rule_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
 
         Ok(rows
             .into_iter()
@@ -157,12 +169,14 @@ impl TagService {
                 let download_clients = dc_counts.get(&r.id).copied().unwrap_or(0);
                 let delay_profiles = dp_counts.get(&r.id).copied().unwrap_or(0);
                 let release_profiles = rp_counts.get(&r.id).copied().unwrap_or(0);
+                let routing_rules = rr_counts.get(&r.id).copied().unwrap_or(0);
                 let total_usages = libraries
                     + version_targets
                     + indexers
                     + download_clients
                     + delay_profiles
-                    + release_profiles;
+                    + release_profiles
+                    + routing_rules;
                 TagSummary {
                     id: TagId::new(r.id),
                     name: r.name,
@@ -172,6 +186,7 @@ impl TagService {
                     download_clients,
                     delay_profiles,
                     release_profiles,
+                    routing_rules,
                     total_usages,
                     created_at: r.created_at.with_timezone(&Utc),
                 }
@@ -215,6 +230,7 @@ impl TagService {
             download_clients: 0,
             delay_profiles: 0,
             release_profiles: 0,
+            routing_rules: 0,
             total_usages: 0,
             created_at: inserted.created_at.with_timezone(&Utc),
         })
@@ -337,8 +353,17 @@ async fn single_tag_usage(
         .filter(release_profile_tags::Column::TagId.eq(raw_id))
         .count(conn)
         .await?;
-    let total_usages =
-        libraries + version_targets + indexers + download_clients + delay_profiles + release_profiles;
+    let routing_rules = library_routing_rule_tags::Entity::find()
+        .filter(library_routing_rule_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let total_usages = libraries
+        + version_targets
+        + indexers
+        + download_clients
+        + delay_profiles
+        + release_profiles
+        + routing_rules;
     Ok(TagSummary {
         id,
         name: tag_row.name,
@@ -348,6 +373,7 @@ async fn single_tag_usage(
         download_clients,
         delay_profiles,
         release_profiles,
+        routing_rules,
         total_usages,
         created_at: tag_row.created_at.with_timezone(&Utc),
     })

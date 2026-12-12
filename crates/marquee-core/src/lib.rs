@@ -16,6 +16,7 @@ pub mod notifications;
 pub mod outbox;
 pub mod quality;
 pub mod read_models;
+pub mod routing;
 pub mod runtime;
 pub mod scanner;
 pub mod settings;
@@ -105,6 +106,13 @@ pub use read_models::{
     LookupResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket, SortDirection,
     VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
 };
+pub use routing::{
+    CONFIG_KEY_VERSIONS_SETTINGS, CreateRoutingRuleInput, EvaluateRoutingInput,
+    EvaluateRoutingOutput, JOB_ROUTING_RECONCILE_APPLY, ReconcileApplyItem, ReconcileApplyReport,
+    ReconcileItemError, ReconcileItemPreview, ReconcilePreviewFilter,
+    RoutingReconcileApplyJobHandler, RoutingRuleView, RoutingService, RoutingSuggestion,
+    UpdateRoutingRuleInput, VersionsSettings,
+};
 pub use runtime::AppRuntime;
 pub use scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanReport, ScanOptions,
@@ -127,6 +135,7 @@ pub use system::{
 pub use tags::{TagService, TagSummary};
 pub use targets::{
     AddImportExclusionInput, BulkUpdateTargetsInput, CreateVersionTargetInput, ImportExclusionView,
-    MediaFileView, TargetEpisodeView, TargetListFilter, TargetService, UpdateVersionTargetInput,
-    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
+    JOB_TARGET_MOVE, MediaFileView, MoveCollisionAction, MoveTargetRequest, MoveTargetResult,
+    TargetEpisodeView, TargetListFilter, TargetMoveJobHandler, TargetService,
+    UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
 };

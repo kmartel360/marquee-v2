@@ -11,8 +11,10 @@ import {
   type MediaType,
 } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import { evaluateRouting, type EvaluateRoutingResponse } from '@/api/routing';
 import {
   createTarget,
+  listTargets,
   type MinimumAvailability,
   type MonitorPreset,
 } from '@/api/targets';
@@ -50,18 +52,81 @@ const libraries = ref<LibraryResponse[]>([]);
 const profiles = ref<QualityProfileResponse[]>([]);
 const loadingMeta = ref(false);
 
+interface LibraryAddSelection {
+  selected: boolean;
+  rootFolderId: string;
+  profileId: string;
+}
+
 const chosenLibraryId = ref<string>('');
 const chosenRootFolderId = ref<string>('');
 const chosenProfileId = ref<string>('');
+const librarySelections = ref<Record<string, LibraryAddSelection>>({});
+const existingLibraryIds = ref<string[]>([]);
 const folderName = ref('');
 const monitored = ref(true);
 const searchOnAdd = ref(true);
 const monitorPreset = ref<MonitorPreset>('all');
 const minimumAvailability = ref<MinimumAvailability>('released');
 const submitting = ref(false);
+const routingEval = ref<EvaluateRoutingResponse | null>(null);
+const routingOverridden = ref(false);
+let routingEvalSeq = 0;
+
+async function runAddRoutingEval(): Promise<void> {
+  if (!selected.value) {
+    routingEval.value = null;
+    return;
+  }
+  const seq = ++routingEvalSeq;
+  try {
+    const res = await evaluateRouting({
+      stage: 'add_time',
+      media_item_id: selected.value.local_media_item_id ? String(selected.value.local_media_item_id) : null,
+      media_type: activeType.value,
+      quality_profile_id: chosenProfileId.value || null,
+    });
+    if (seq !== routingEvalSeq) return;
+    routingEval.value = res;
+    if (res.evaluation.matched_rule_id && res.evaluation.target_library_id && !routingOverridden.value && !props.libraryId) {
+      const destId = String(res.evaluation.target_library_id);
+      if (isMultiLibrary.value) {
+        const next: Record<string, LibraryAddSelection> = {};
+        for (const lib of matchingLibraries.value) {
+          const id = String(lib.id);
+          const existing = librarySelections.value[id];
+          next[id] = {
+            selected: id === destId,
+            rootFolderId:
+              id === destId && res.evaluation.target_root_folder_id
+                ? String(res.evaluation.target_root_folder_id)
+                : existing?.rootFolderId ?? defaultRootFolderIdFor(lib),
+            profileId: existing?.profileId ?? defaultProfileIdFor(lib),
+          };
+        }
+        librarySelections.value = next;
+      } else {
+        chosenLibraryId.value = destId;
+        if (res.evaluation.target_root_folder_id) {
+          chosenRootFolderId.value = String(res.evaluation.target_root_folder_id);
+        }
+      }
+    }
+  } catch {
+    if (seq === routingEvalSeq) routingEval.value = null;
+  }
+}
 
 const matchingLibraries = computed(() =>
   libraries.value.filter((l) => l.media_type === activeType.value),
+);
+
+const isMultiLibrary = computed(() => matchingLibraries.value.length > 1);
+
+const existingLibraryNames = computed(() =>
+  existingLibraryIds.value
+    .map((id) => libraries.value.find((l) => String(l.id) === id)?.name)
+    .filter((name): name is string => Boolean(name)),
 );
 
 const selectedLibrary = computed(
@@ -70,22 +135,97 @@ const selectedLibrary = computed(
 
 const rootFolders = computed(() => selectedLibrary.value?.root_folders ?? []);
 
+const selectedLibraryEntries = computed(() => {
+  if (!isMultiLibrary.value) {
+    if (!selectedLibrary.value || !chosenRootFolderId.value) return [];
+    return [
+      {
+        library: selectedLibrary.value,
+        rootFolderId: chosenRootFolderId.value,
+        profileId: chosenProfileId.value,
+      },
+    ];
+  }
+  return matchingLibraries.value
+    .filter((lib) => librarySelections.value[String(lib.id)]?.selected)
+    .map((lib) => {
+      const sel = librarySelections.value[String(lib.id)];
+      return {
+        library: lib,
+        rootFolderId: sel?.rootFolderId || (lib.root_folders[0] ? String(lib.root_folders[0].id) : ''),
+        profileId: sel?.profileId ?? '',
+      };
+    })
+    .filter((entry) => Boolean(entry.rootFolderId));
+});
+
+function defaultRootFolderIdFor(lib: LibraryResponse): string {
+  const def = lib.root_folders.find((r) => r.is_default) ?? lib.root_folders[0];
+  return def ? String(def.id) : '';
+}
+
+function defaultProfileIdFor(lib: LibraryResponse): string {
+  if (lib.default_quality_profile_id) return String(lib.default_quality_profile_id);
+  return profiles.value[0] ? String(profiles.value[0].id) : '';
+}
+
 function syncDefaultsForLibrary(): void {
-  const lib = selectedLibrary.value ?? matchingLibraries.value[0] ?? null;
-  if (!lib) {
+  const existingSet = new Set(existingLibraryIds.value);
+  const preferred =
+    (props.libraryId
+      ? matchingLibraries.value.find((l) => String(l.id) === props.libraryId)
+      : null) ??
+    selectedLibrary.value ??
+    matchingLibraries.value.find((l) => !existingSet.has(String(l.id))) ??
+    matchingLibraries.value[0] ??
+    null;
+
+  const nextSelections: Record<string, LibraryAddSelection> = {};
+  for (const lib of matchingLibraries.value) {
+    const id = String(lib.id);
+    nextSelections[id] = {
+      selected: preferred ? String(preferred.id) === id : false,
+      rootFolderId: defaultRootFolderIdFor(lib),
+      profileId: defaultProfileIdFor(lib),
+    };
+  }
+  librarySelections.value = nextSelections;
+
+  if (!preferred) {
     chosenLibraryId.value = '';
     chosenRootFolderId.value = '';
     return;
   }
-  chosenLibraryId.value = String(lib.id);
-  chosenRootFolderId.value = lib.root_folders[0] ? String(lib.root_folders[0].id) : '';
-  chosenProfileId.value = lib.default_quality_profile_id
-    ? String(lib.default_quality_profile_id)
-    : profiles.value[0]
-      ? String(profiles.value[0].id)
-      : '';
-  monitorPreset.value = lib.default_monitor_preset ?? 'all';
-  minimumAvailability.value = lib.default_minimum_availability ?? 'released';
+  chosenLibraryId.value = String(preferred.id);
+  chosenRootFolderId.value = defaultRootFolderIdFor(preferred);
+  chosenProfileId.value = defaultProfileIdFor(preferred);
+  monitorPreset.value = preferred.default_monitor_preset ?? 'all';
+  minimumAvailability.value = preferred.default_minimum_availability ?? 'released';
+}
+
+function toggleLibrarySelection(libId: string): void {
+  const entry = librarySelections.value[libId];
+  if (!entry) return;
+  routingOverridden.value = true;
+  entry.selected = !entry.selected;
+}
+
+let existingTargetsSeq = 0;
+async function loadExistingLibrariesForItem(localMediaItemId: string | null | undefined): Promise<void> {
+  const seq = ++existingTargetsSeq;
+  if (!localMediaItemId) {
+    existingLibraryIds.value = [];
+    return;
+  }
+  try {
+    const page = await listTargets({ media_item_id: String(localMediaItemId), page: 1, page_size: 100 });
+    if (seq !== existingTargetsSeq) return;
+    existingLibraryIds.value = Array.from(new Set(page.items.map((t) => String(t.library_id))));
+    syncDefaultsForLibrary();
+  } catch {
+    if (seq !== existingTargetsSeq) return;
+    existingLibraryIds.value = [];
+  }
 }
 
 async function loadOptions(): Promise<void> {
@@ -157,11 +297,19 @@ async function runLookup(): Promise<void> {
 function selectCandidate(hit: MediaLookupResult): void {
   selected.value = hit;
   folderName.value = sanitizeFolderName(hit.title, hit.year);
+  existingLibraryIds.value = [];
+  routingOverridden.value = false;
+  routingEval.value = null;
   syncDefaultsForLibrary();
+  if (hit.local_media_item_id) {
+    void loadExistingLibrariesForItem(String(hit.local_media_item_id));
+  }
+  void runAddRoutingEval();
 }
 
 async function submitAdd(): Promise<void> {
-  if (!selected.value || !selectedLibrary.value || !chosenRootFolderId.value) return;
+  const entries = selectedLibraryEntries.value;
+  if (!selected.value || entries.length === 0) return;
   submitting.value = true;
   errorMsg.value = '';
   try {
@@ -212,21 +360,41 @@ async function submitAdd(): Promise<void> {
       }
     }
 
-    await createTarget(mediaItemId, {
-      library_id: chosenLibraryId.value,
-      root_folder_id: chosenRootFolderId.value,
-      label: 'Default',
-      folder_path: folderName.value.trim() || sanitizeFolderName(hit.title, hit.year),
-      quality_profile_id: chosenProfileId.value || null,
-      monitored: monitored.value,
-      monitor_preset: monitorPreset.value,
-      minimum_availability: minimumAvailability.value,
-      use_season_folders: activeType.value !== 'movie',
-      source_kind: 'manual',
-      tag_ids: [],
-      inherit_library_defaults: !chosenProfileId.value,
-      search_on_add: searchOnAdd.value && monitored.value,
-    });
+    const useLibraryNameLabel = entries.length > 1 || existingLibraryIds.value.length > 0;
+    const targetFolderPath = folderName.value.trim() || sanitizeFolderName(hit.title, hit.year);
+
+    for (const entry of entries) {
+      const matchedRuleForEntry =
+        !routingOverridden.value &&
+        routingEval.value?.evaluation.matched_rule_id &&
+        String(routingEval.value.evaluation.target_library_id) === String(entry.library.id);
+      const suggestedLabel =
+        routingEval.value?.resolved_label ?? routingEval.value?.evaluation.default_label ?? null;
+      await createTarget(mediaItemId, {
+        library_id: String(entry.library.id),
+        root_folder_id: entry.rootFolderId,
+        label:
+          matchedRuleForEntry && suggestedLabel
+            ? suggestedLabel
+            : useLibraryNameLabel
+              ? entry.library.name
+              : 'Default',
+        folder_path: targetFolderPath,
+        quality_profile_id: entry.profileId || null,
+        monitored: monitored.value,
+        monitor_preset: monitorPreset.value,
+        minimum_availability: minimumAvailability.value,
+        use_season_folders: activeType.value !== 'movie',
+        source_kind: 'manual',
+        tag_ids: [],
+        inherit_library_defaults: !entry.profileId,
+        search_on_add: searchOnAdd.value && monitored.value,
+        routing_mode: routingOverridden.value ? 'pinned' : 'auto',
+        routed_by_rule_id: matchedRuleForEntry
+          ? String(routingEval.value!.evaluation.matched_rule_id)
+          : null,
+      });
+    }
 
     emit('added', mediaItemId);
     emit('close');
@@ -239,6 +407,7 @@ async function submitAdd(): Promise<void> {
 
 function clearSelection(): void {
   selected.value = null;
+  existingLibraryIds.value = [];
   if (results.value.length === 0 && searchTerm.value.trim().length >= 2) {
     void runLookup();
   }
@@ -407,6 +576,13 @@ watch(chosenLibraryId, () => {
                 <span v-if="selected.year" class="font-mono text-xs text-muted tabular-nums">
                   {{ selected.year }}
                 </span>
+                <span
+                  v-if="existingLibraryNames.length > 0"
+                  class="inline-flex items-center gap-1 border border-ok/40 bg-ok-soft px-1.5 py-0.5 font-mono text-[10px] text-ok rounded-chip"
+                >
+                  <Check class="h-2.5 w-2.5" />
+                  Already in: {{ existingLibraryNames.join(', ') }}
+                </span>
               </div>
               <p v-if="selected.overview" class="line-clamp-3 text-xs text-muted">
                 {{ selected.overview }}
@@ -427,48 +603,160 @@ watch(chosenLibraryId, () => {
         </div>
 
         <div v-else class="grid gap-3 sm:grid-cols-2">
-          <div class="space-y-1">
-            <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
-              Library
-            </label>
-            <select
-              v-model="chosenLibraryId"
-              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
+          <!-- Matched Routing Rule Badge -->
+          <div
+            v-if="routingEval?.evaluation.matched_rule_name"
+            class="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border rounded-ui text-xs"
+            :class="
+              routingOverridden
+                ? 'border-border bg-bg text-muted'
+                : 'border-accent/40 bg-accent-soft text-accent'
+            "
+          >
+            <div class="flex items-center gap-1.5 min-w-0">
+              <Sparkles class="h-3.5 w-3.5 shrink-0" />
+              <span v-if="routingOverridden">
+                Manual library selection (rule "{{ routingEval.evaluation.matched_rule_name }}" overridden · Pinned)
+              </span>
+              <span v-else class="truncate">
+                Matched routing rule: <strong>{{ routingEval.evaluation.matched_rule_name }}</strong>
+              </span>
+            </div>
+            <button
+              v-if="routingOverridden"
+              type="button"
+              class="underline text-xs text-accent cursor-pointer shrink-0"
+              @click="routingOverridden = false; void runAddRoutingEval()"
             >
-              <option v-for="lib in matchingLibraries" :key="String(lib.id)" :value="String(lib.id)">
-                {{ lib.name }}
-              </option>
-            </select>
+              Apply rule
+            </button>
           </div>
 
-          <div class="space-y-1">
-            <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
-              Root Folder
-            </label>
-            <select
-              v-model="chosenRootFolderId"
-              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
-            >
-              <option v-for="rf in rootFolders" :key="String(rf.id)" :value="String(rf.id)">
-                {{ rf.path }}
-              </option>
-            </select>
+          <!-- Multi-Library Checklist (when 2+ compatible libraries exist) -->
+          <div v-if="isMultiLibrary" class="space-y-2 sm:col-span-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Destination Libraries ({{ selectedLibraryEntries.length }} selected)
+              </span>
+              <span class="font-mono text-[10px] text-subtle">
+                Select one or more to add coexisting versions
+              </span>
+            </div>
+            <div class="space-y-2">
+              <div
+                v-for="lib in matchingLibraries"
+                :key="String(lib.id)"
+                class="border rounded-ui p-2.5 space-y-2 transition-colors"
+                :class="
+                  librarySelections[String(lib.id)]?.selected
+                    ? 'border-accent bg-bg'
+                    : 'border-border bg-card/60'
+                "
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="inline-flex items-center gap-2 text-xs font-semibold text-fg cursor-pointer">
+                    <input
+                      type="checkbox"
+                      :checked="Boolean(librarySelections[String(lib.id)]?.selected)"
+                      class="h-4 w-4 accent-accent"
+                      @change="toggleLibrarySelection(String(lib.id))"
+                    />
+                    <span>{{ lib.name }}</span>
+                  </label>
+                  <div class="flex items-center gap-1.5 font-mono text-[10px] text-muted">
+                    <span
+                      v-if="existingLibraryIds.includes(String(lib.id))"
+                      class="px-1.5 py-0.5 border border-ok/40 bg-ok-soft text-ok rounded-chip"
+                    >
+                      Already in library
+                    </span>
+                    <span v-if="lib.root_folders.length === 1" class="truncate max-w-[180px]">
+                      {{ lib.root_folders[0]?.path }}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  v-if="librarySelections[String(lib.id)]?.selected && librarySelections[String(lib.id)]"
+                  class="grid gap-2 sm:grid-cols-2 pt-1"
+                >
+                  <div v-if="lib.root_folders.length > 1" class="space-y-1">
+                    <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                      Root Folder
+                    </label>
+                    <select
+                      v-model="librarySelections[String(lib.id)]!.rootFolderId"
+                      class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
+                    >
+                      <option v-for="rf in lib.root_folders" :key="String(rf.id)" :value="String(rf.id)">
+                        {{ rf.path }}
+                      </option>
+                    </select>
+                  </div>
+                  <div class="space-y-1" :class="lib.root_folders.length <= 1 ? 'sm:col-span-2' : ''">
+                    <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                      Quality Profile
+                    </label>
+                    <select
+                      v-model="librarySelections[String(lib.id)]!.profileId"
+                      class="h-10 sm:h-8 w-full border border-border bg-card px-2 text-base sm:text-xs text-fg rounded-ui"
+                    >
+                      <option value="">Library Default</option>
+                      <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
+                        {{ p.name }}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div class="space-y-1">
-            <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
-              Quality Profile
-            </label>
-            <select
-              v-model="chosenProfileId"
-              class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
-            >
-              <option value="">Library Default</option>
-              <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
-                {{ p.name }}
-              </option>
-            </select>
-          </div>
+          <!-- Single-Library Selectors -->
+          <template v-else>
+            <div class="space-y-1">
+              <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Library
+              </label>
+              <select
+                v-model="chosenLibraryId"
+                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
+              >
+                <option v-for="lib in matchingLibraries" :key="String(lib.id)" :value="String(lib.id)">
+                  {{ lib.name }}
+                </option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Root Folder
+              </label>
+              <select
+                v-model="chosenRootFolderId"
+                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
+              >
+                <option v-for="rf in rootFolders" :key="String(rf.id)" :value="String(rf.id)">
+                  {{ rf.path }}
+                </option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+                Quality Profile
+              </label>
+              <select
+                v-model="chosenProfileId"
+                class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
+              >
+                <option value="">Library Default</option>
+                <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
+                  {{ p.name }}
+                </option>
+              </select>
+            </div>
+          </template>
 
           <div class="space-y-1">
             <label class="block font-mono text-[10px] uppercase tracking-wider text-muted">
@@ -582,12 +870,16 @@ watch(chosenLibraryId, () => {
         </button>
         <button
           type="button"
-          :disabled="!selected || !chosenRootFolderId || submitting"
+          :disabled="!selected || selectedLibraryEntries.length === 0 || submitting"
           class="inline-flex h-9 items-center gap-1.5 bg-accent px-4 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50"
           @click="submitAdd"
         >
           <Loader2 v-if="submitting" class="h-3.5 w-3.5 animate-spin" />
-          Add to Library
+          {{
+            selectedLibraryEntries.length > 1
+              ? `Add to ${selectedLibraryEntries.length} Libraries`
+              : 'Add to Library'
+          }}
         </button>
       </div>
     </template>

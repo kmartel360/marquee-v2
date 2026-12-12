@@ -8426,6 +8426,556 @@
         ]
       }
     },
+    "/api/v1/routing/evaluate": {
+      "post": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "evaluate_routing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvaluateRoutingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pure routing simulation result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluateRoutingResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/reconcile/apply": {
+      "post": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "apply_reconcile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileApplyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Reconcile apply job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/reconcile/preview": {
+      "get": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "preview_reconcile",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LibraryId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "name": "media_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaType"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dry-run diff of auto targets needing relocation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ReconcileItemPreviewResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/rules": {
+      "get": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "list_routing_rules",
+        "responses": {
+          "200": {
+            "description": "Ordered list of library routing rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoutingRuleResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "create_routing_rule",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoutingRuleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Routing rule created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingRuleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Duplicate rule name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/rules/reorder": {
+      "put": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "reorder_routing_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReorderRoutingRulesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reordered routing rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoutingRuleResponse"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/rules/{id}": {
+      "delete": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "delete_routing_rule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routing rule ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoutingRuleId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Routing rule deleted"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "update_routing_rule",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routing rule ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoutingRuleId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRoutingRuleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Routing rule updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingRuleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/settings": {
+      "get": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "get_routing_settings",
+        "responses": {
+          "200": {
+            "description": "Versions & Multi-Library preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionsSettingsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Routing"
+        ],
+        "operationId": "update_routing_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateVersionsSettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated Versions & Multi-Library preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionsSettingsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/schedules": {
       "get": {
         "tags": [
@@ -10646,6 +11196,78 @@
         ]
       }
     },
+    "/api/v1/targets/{id}/move": {
+      "post": {
+        "tags": [
+          "Targets"
+        ],
+        "operationId": "move_target",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Version target ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveTargetBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Target move job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/targets/{id}/seasons/{season_number}/monitoring": {
       "patch": {
         "tags": [
@@ -12430,6 +13052,45 @@
           }
         }
       },
+      "CollisionAssessment": {
+        "type": "object",
+        "description": "Result of classifying whether placing/moving a target into a destination library collides\nwith existing sibling targets.",
+        "required": [
+          "level",
+          "colliding_target_ids"
+        ],
+        "properties": {
+          "colliding_target_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          },
+          "level": {
+            "$ref": "#/components/schemas/CollisionLevel"
+          },
+          "suggested_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suggested_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CollisionLevel": {
+        "type": "string",
+        "enum": [
+          "none",
+          "library_sibling",
+          "path_or_label_collision"
+        ]
+      },
       "ColonReplacement": {
         "type": "string",
         "enum": [
@@ -12576,6 +13237,61 @@
           }
         }
       },
+      "CreateRoutingRuleBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "media_type",
+          "target_library_id",
+          "target_root_folder_id",
+          "conditions"
+        ],
+        "properties": {
+          "apply_to_unified_arr": {
+            "type": "boolean"
+          },
+          "auto_move_on_retag": {
+            "type": "boolean"
+          },
+          "conditions": {
+            "$ref": "#/components/schemas/RoutingConditions"
+          },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "import_conflict_policy": {
+            "$ref": "#/components/schemas/ImportConflictPolicy"
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "name": {
+            "type": "string"
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "relocate_on_import": {
+            "type": "boolean"
+          },
+          "target_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "target_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          }
+        }
+      },
       "CreateTagBody": {
         "type": "object",
         "required": [
@@ -12634,6 +13350,26 @@
           },
           "root_folder_id": {
             "$ref": "#/components/schemas/RootFolderId"
+          },
+          "routed_by_rule_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingRuleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routing_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "search_on_add": {
             "type": "boolean",
@@ -13579,6 +14315,158 @@
           }
         }
       },
+      "EvaluateRoutingBody": {
+        "type": "object",
+        "required": [
+          "stage",
+          "media_type"
+        ],
+        "properties": {
+          "content_rating": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_hdr_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_resolution": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genre_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreId"
+            }
+          },
+          "has_file": {
+            "type": "boolean"
+          },
+          "media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "moving_target_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VersionTargetId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "original_language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proposed_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proposed_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stage": {
+            "$ref": "#/components/schemas/RoutingStage"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          }
+        }
+      },
+      "EvaluateRoutingResponse": {
+        "type": "object",
+        "required": [
+          "evaluation",
+          "folder_layout",
+          "existing_siblings"
+        ],
+        "properties": {
+          "collision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CollisionAssessment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evaluation": {
+            "$ref": "#/components/schemas/RoutingEvaluationResult"
+          },
+          "existing_siblings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiblingTargetInfo"
+            }
+          },
+          "folder_layout": {
+            "$ref": "#/components/schemas/VersionFolderLayout"
+          },
+          "resolved_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_library_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_root_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "EvaluatedReleaseResponse": {
         "type": "object",
         "required": [
@@ -14265,6 +15153,14 @@
           }
         }
       },
+      "HdrMatchMode": {
+        "type": "string",
+        "enum": [
+          "any",
+          "hdr_only",
+          "sdr_only"
+        ]
+      },
       "HealthCheckResponse": {
         "type": "object",
         "required": [
@@ -14354,6 +15250,14 @@
             ]
           }
         }
+      },
+      "ImportConflictPolicy": {
+        "type": "string",
+        "enum": [
+          "warn_keep_current",
+          "keep_both_disambiguate",
+          "replace_existing"
+        ]
       },
       "ImportExclusionId": {
         "type": "string",
@@ -16069,6 +16973,124 @@
           "none"
         ]
       },
+      "MoveCollisionActionBody": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "fail"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "keep_both"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "replace_target_id",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "replace_existing"
+                ]
+              },
+              "replace_target_id": {
+                "$ref": "#/components/schemas/VersionTargetId"
+              }
+            }
+          }
+        ]
+      },
+      "MoveTargetBody": {
+        "type": "object",
+        "required": [
+          "dest_library_id",
+          "dest_root_folder_id"
+        ],
+        "properties": {
+          "collision_action": {
+            "$ref": "#/components/schemas/MoveCollisionActionBody"
+          },
+          "dest_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dest_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "dest_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "move_files": {
+            "type": "boolean"
+          },
+          "new_edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_tag_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
+          "routed_by_rule_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingRuleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routing_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "MovieDetailsResponse": {
         "type": "object",
         "properties": {
@@ -17301,6 +18323,7 @@
                 "available_episode_count",
                 "missing_monitored_count",
                 "cutoff_met",
+                "routing_mode",
                 "tag_ids",
                 "created_at",
                 "updated_at"
@@ -17383,6 +18406,19 @@
                 },
                 "root_folder_id": {
                   "$ref": "#/components/schemas/RootFolderId"
+                },
+                "routed_by_rule_id": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/RoutingRuleId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "routing_mode": {
+                  "$ref": "#/components/schemas/RoutingMode"
                 },
                 "source_kind": {
                   "$ref": "#/components/schemas/SourceKind"
@@ -18530,6 +19566,205 @@
           }
         }
       },
+      "ReconcileApplyBody": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReconcileApplyItemBody"
+            }
+          }
+        }
+      },
+      "ReconcileApplyItemBody": {
+        "type": "object",
+        "required": [
+          "version_target_id",
+          "dest_library_id",
+          "dest_root_folder_id"
+        ],
+        "properties": {
+          "collision_action": {
+            "$ref": "#/components/schemas/MoveCollisionActionBody"
+          },
+          "dest_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dest_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "dest_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "move_files": {
+            "type": "boolean"
+          },
+          "new_edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_tag_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
+          "routed_by_rule_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingRuleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "ReconcileItemPreviewResponse": {
+        "type": "object",
+        "required": [
+          "version_target_id",
+          "media_item_id",
+          "title",
+          "media_type",
+          "current_library_id",
+          "current_library_name",
+          "current_root_folder_id",
+          "current_root_folder_path",
+          "current_folder_path",
+          "current_label",
+          "matched_rule_id",
+          "matched_rule_name",
+          "dest_library_id",
+          "dest_library_name",
+          "dest_root_folder_id",
+          "dest_root_folder_path",
+          "file_count",
+          "total_size_bytes",
+          "collision",
+          "existing_siblings"
+        ],
+        "properties": {
+          "best_hdr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "best_resolution": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "collision": {
+            "$ref": "#/components/schemas/CollisionAssessment"
+          },
+          "current_folder_path": {
+            "type": "string"
+          },
+          "current_label": {
+            "type": "string"
+          },
+          "current_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "current_library_name": {
+            "type": "string"
+          },
+          "current_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "current_root_folder_path": {
+            "type": "string"
+          },
+          "dest_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "dest_library_name": {
+            "type": "string"
+          },
+          "dest_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "dest_root_folder_path": {
+            "type": "string"
+          },
+          "existing_siblings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiblingTargetInfo"
+            }
+          },
+          "file_count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "matched_rule_id": {
+            "$ref": "#/components/schemas/RoutingRuleId"
+          },
+          "matched_rule_name": {
+            "type": "string"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "suggested_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suggested_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_size_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "RefreshMediaServerBody": {
         "type": "object",
         "properties": {
@@ -18788,6 +20023,20 @@
           }
         }
       },
+      "ReorderRoutingRulesBody": {
+        "type": "object",
+        "required": [
+          "rule_ids"
+        ],
+        "properties": {
+          "rule_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutingRuleId"
+            }
+          }
+        }
+      },
       "RestoreBackupUploadBody": {
         "type": "object",
         "required": [
@@ -18891,6 +20140,340 @@
           },
           "path": {
             "type": "string"
+          }
+        }
+      },
+      "RoutingConditions": {
+        "type": "object",
+        "description": "Scalar/value conditions stored in `library_routing_rules.conditions_json`\nplus normalized reference conditions (`tag_ids`, `genre_ids`, `quality_profile_ids`).",
+        "properties": {
+          "content_ratings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "edition_regex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genre_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreId"
+            }
+          },
+          "hdr_formats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hdr_mode": {
+            "$ref": "#/components/schemas/HdrMatchMode"
+          },
+          "original_languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "quality_profile_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QualityProfileId"
+            }
+          },
+          "resolutions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          }
+        }
+      },
+      "RoutingEvaluationResult": {
+        "type": "object",
+        "description": "Result of evaluating a set of routing rules against a [`RoutingEvalContext`].",
+        "required": [
+          "relocate_on_import",
+          "auto_move_on_retag",
+          "apply_to_unified_arr",
+          "trace"
+        ],
+        "properties": {
+          "apply_to_unified_arr": {
+            "type": "boolean"
+          },
+          "auto_move_on_retag": {
+            "type": "boolean"
+          },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "import_conflict_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportConflictPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matched_rule_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingRuleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matched_rule_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relocate_on_import": {
+            "type": "boolean"
+          },
+          "target_library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_root_folder_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootFolderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trace": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleEvaluationTrace"
+            }
+          }
+        }
+      },
+      "RoutingMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "pinned"
+        ]
+      },
+      "RoutingRuleId": {
+        "type": "string",
+        "example": "1"
+      },
+      "RoutingRuleResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "priority",
+          "enabled",
+          "media_type",
+          "target_library_id",
+          "target_library_name",
+          "target_root_folder_id",
+          "target_root_folder_path",
+          "conditions",
+          "relocate_on_import",
+          "auto_move_on_retag",
+          "import_conflict_policy",
+          "apply_to_unified_arr",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "apply_to_unified_arr": {
+            "type": "boolean"
+          },
+          "auto_move_on_retag": {
+            "type": "boolean"
+          },
+          "conditions": {
+            "$ref": "#/components/schemas/RoutingConditions"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "$ref": "#/components/schemas/RoutingRuleId"
+          },
+          "import_conflict_policy": {
+            "$ref": "#/components/schemas/ImportConflictPolicy"
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "name": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "relocate_on_import": {
+            "type": "boolean"
+          },
+          "target_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "target_library_name": {
+            "type": "string"
+          },
+          "target_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "target_root_folder_path": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RoutingStage": {
+        "type": "string",
+        "enum": [
+          "add",
+          "import",
+          "retag",
+          "reconcile"
+        ]
+      },
+      "RoutingSuggestionResponse": {
+        "type": "object",
+        "required": [
+          "matched_rule_id",
+          "matched_rule_name",
+          "dest_library_id",
+          "dest_library_name",
+          "dest_root_folder_id",
+          "dest_root_folder_path",
+          "collision_level"
+        ],
+        "properties": {
+          "auto_move_job_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "collision_level": {
+            "$ref": "#/components/schemas/CollisionLevel"
+          },
+          "dest_library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "dest_library_name": {
+            "type": "string"
+          },
+          "dest_root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "dest_root_folder_path": {
+            "type": "string"
+          },
+          "matched_rule_id": {
+            "$ref": "#/components/schemas/RoutingRuleId"
+          },
+          "matched_rule_name": {
+            "type": "string"
+          },
+          "suggested_folder_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suggested_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RuleEvaluationTrace": {
+        "type": "object",
+        "description": "Per-rule evaluation trace returned for the Live Simulator and debugging.",
+        "required": [
+          "rule_id",
+          "rule_name",
+          "priority",
+          "enabled",
+          "matched"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "failed_conditions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "matched": {
+            "type": "boolean"
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "rule_id": {
+            "$ref": "#/components/schemas/RoutingRuleId"
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "skipped_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -19778,6 +21361,36 @@
           },
           "username": {
             "type": "string"
+          }
+        }
+      },
+      "SiblingTargetInfo": {
+        "type": "object",
+        "description": "Summary of an existing sibling target in the destination library used for collision checks.",
+        "required": [
+          "version_target_id",
+          "root_folder_id",
+          "folder_path",
+          "label"
+        ],
+        "properties": {
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "folder_path": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "root_folder_id": {
+            "$ref": "#/components/schemas/RootFolderId"
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
           }
         }
       },
@@ -21118,6 +22731,104 @@
           }
         }
       },
+      "UpdateRoutingRuleBody": {
+        "type": "object",
+        "properties": {
+          "apply_to_unified_arr": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_move_on_retag": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "conditions": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingConditions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "default_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "import_conflict_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportConflictPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "relocate_on_import": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "target_library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_root_folder_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootFolderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "UpdateTargetBody": {
         "type": "object",
         "properties": {
@@ -21185,6 +22896,26 @@
               }
             ]
           },
+          "routed_by_rule_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingRuleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routing_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tag_ids": {
             "type": [
               "array",
@@ -21237,6 +22968,20 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateVersionsSettingsBody": {
+        "type": "object",
+        "required": [
+          "folder_layout"
+        ],
+        "properties": {
+          "default_label_from_library": {
+            "type": "boolean"
+          },
+          "folder_layout": {
+            "$ref": "#/components/schemas/VersionFolderLayout"
           }
         }
       },
@@ -21749,6 +23494,13 @@
           }
         }
       },
+      "VersionFolderLayout": {
+        "type": "string",
+        "enum": [
+          "shared_folder",
+          "separate_folders"
+        ]
+      },
       "VersionTargetDetailResponse": {
         "type": "object",
         "required": [
@@ -21768,6 +23520,16 @@
             "items": {
               "$ref": "#/components/schemas/MediaFileResponse"
             }
+          },
+          "routing_suggestion": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingSuggestionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "summary": {
             "$ref": "#/components/schemas/VersionTargetSummaryResponse"
@@ -21798,6 +23560,7 @@
           "available_episode_count",
           "missing_monitored_count",
           "cutoff_met",
+          "routing_mode",
           "tag_ids",
           "created_at",
           "updated_at"
@@ -21881,6 +23644,19 @@
           "root_folder_id": {
             "$ref": "#/components/schemas/RootFolderId"
           },
+          "routed_by_rule_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingRuleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routing_mode": {
+            "$ref": "#/components/schemas/RoutingMode"
+          },
           "source_kind": {
             "$ref": "#/components/schemas/SourceKind"
           },
@@ -21900,6 +23676,21 @@
           },
           "use_season_folders": {
             "type": "boolean"
+          }
+        }
+      },
+      "VersionsSettingsResponse": {
+        "type": "object",
+        "required": [
+          "folder_layout",
+          "default_label_from_library"
+        ],
+        "properties": {
+          "default_label_from_library": {
+            "type": "boolean"
+          },
+          "folder_layout": {
+            "$ref": "#/components/schemas/VersionFolderLayout"
           }
         }
       },
@@ -22211,6 +24002,10 @@
     {
       "name": "Libraries",
       "description": "Libraries, root folders, browse, virtual libraries, and scans"
+    },
+    {
+      "name": "Routing",
+      "description": "Versions, multi-library preferences, routing rules, simulation, and reconciliation"
     },
     {
       "name": "Media",

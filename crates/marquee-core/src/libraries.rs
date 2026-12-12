@@ -565,6 +565,19 @@ impl LibraryService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let rule_count = marquee_db::entities::library_routing_rules::Entity::find()
+                        .filter(
+                            marquee_db::entities::library_routing_rules::Column::TargetRootFolderId
+                                .eq(root_folder_id.as_i64()),
+                        )
+                        .count(tx)
+                        .await?;
+                    if rule_count > 0 {
+                        return Err(CoreError::Conflict(format!(
+                            "Cannot delete root folder that is still referenced by {rule_count} routing rule(s)"
+                        )));
+                    }
+
                     let res = root_folders::Entity::delete_by_id(root_folder_id.as_i64())
                         .exec(tx)
                         .await

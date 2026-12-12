@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use chrono::Utc;
 use marquee_db::DbPools;
 use marquee_db::entities::{
-    activity_history, episodes, media_external_ids, media_file_episodes, media_files, media_items,
-    root_folders, series_details, version_targets,
+    activity_history, episodes, media_external_ids, media_file_episodes, media_files,
+    media_item_genres, media_items, root_folders, series_details, version_target_tags,
+    version_targets,
 };
 use marquee_db::rollups::recompute_target_rollups;
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygienePolicy, HygieneVerdict};
@@ -16,8 +17,9 @@ use marquee_domain::naming::{
     render_movie_filename, render_season_folder,
 };
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, DownloadProtocol, EpisodeId, LibraryId, MediaFileId,
-    MediaItemId, QualityProfileId, TrackedDownloadId, VersionTargetId,
+    ActivityEventType, ActivityHistoryId, CollisionLevel, DownloadProtocol, EpisodeId, GenreId,
+    ImportConflictPolicy, LibraryId, MediaFileId, MediaItemId, MediaType, QualityProfileId,
+    RoutingRuleId, RoutingStage, TagId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
 use sea_orm::{
@@ -43,6 +45,7 @@ use crate::media_fs::{
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::quality::QualityService;
+use crate::routing::{EvaluateRoutingInput, RoutingService};
 use crate::targets::MediaFileView;
 
 pub const JOB_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";
@@ -113,6 +116,17 @@ struct TargetImportContext {
     sibling_target_count: u64,
 }
 
+struct ImportRelocationPlan {
+    new_library_id: i64,
+    new_root_folder_id: i64,
+    new_root_path: PathBuf,
+    new_folder_path: String,
+    new_label: String,
+    rule_id: RoutingRuleId,
+    replace_sibling_id: Option<i64>,
+    replace_sibling_files: Vec<(PathBuf, PathBuf)>,
+}
+
 #[derive(Clone)]
 pub struct ImportService {
     db: DbPools,
@@ -120,6 +134,7 @@ pub struct ImportService {
     quality: QualityService,
     events: EventBus,
     prober: MediaInfoProber,
+    routing: Option<RoutingService>,
 }
 
 impl ImportService {
@@ -136,7 +151,13 @@ impl ImportService {
             quality,
             events,
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
+            routing: None,
         }
+    }
+
+    pub fn with_routing(mut self, routing: RoutingService) -> Self {
+        self.routing = Some(routing);
+        self
     }
 
     pub async fn get_media_management_config(&self) -> Result<MediaManagementConfig, CoreError> {
@@ -338,7 +359,209 @@ impl ImportService {
             ext,
         );
 
-        let root_path = PathBuf::from(&ctx.root_folder.path);
+        let old_root_path = PathBuf::from(&ctx.root_folder.path);
+        let old_folder_path = ctx.target.folder_path.clone();
+
+        // Phase 3: Import-time single-hop relocation for `routing_mode = 'auto'` movies.
+        let relocation: Option<ImportRelocationPlan> = if ctx.target.routing_mode == "auto"
+            && ctx.media_item.media_type == "movie"
+            && let Some(ref routing) = self.routing
+        {
+            let conn = self.db.read().conn();
+            let target_tag_ids: Vec<TagId> = version_target_tags::Entity::find()
+                .filter(version_target_tags::Column::VersionTargetId.eq(ctx.target.id))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|r| TagId::new(r.tag_id))
+                .collect();
+            let genre_ids: Vec<GenreId> = media_item_genres::Entity::find()
+                .filter(media_item_genres::Column::MediaItemId.eq(ctx.media_item.id))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|g| GenreId::new(g.genre_id))
+                .collect();
+            let eval_out = routing
+                .evaluate_for_context(EvaluateRoutingInput {
+                    stage: RoutingStage::Import,
+                    media_type: MediaType::Movie,
+                    media_item_id: Some(MediaItemId::new(ctx.media_item.id)),
+                    moving_target_id: Some(VersionTargetId::new(ctx.target.id)),
+                    tag_ids: target_tag_ids,
+                    genre_ids,
+                    quality_profile_id: ctx.target.quality_profile_id.map(QualityProfileId::new),
+                    has_file: true,
+                    file_resolution: meta.resolution.clone(),
+                    file_hdr_format: meta.hdr_format.clone(),
+                    content_rating: ctx.media_item.content_rating.clone(),
+                    original_language: ctx.media_item.original_language.clone(),
+                    edition: meta.edition.clone().or_else(|| ctx.target.edition.clone()),
+                    proposed_folder_path: Some(ctx.target.folder_path.clone()),
+                    proposed_label: Some(ctx.target.label.clone()),
+                })
+                .await?;
+
+            if eval_out.evaluation.matched_rule_id.is_some()
+                && eval_out.evaluation.relocate_on_import
+                && let (Some(rule_id), Some(dest_lib_id), Some(dest_rf_id), Some(dest_rf_path)) = (
+                    eval_out.evaluation.matched_rule_id,
+                    eval_out.evaluation.target_library_id,
+                    eval_out.evaluation.target_root_folder_id,
+                    eval_out.target_root_folder_path.clone(),
+                )
+                && (dest_lib_id.as_i64() != ctx.target.library_id
+                    || dest_rf_id.as_i64() != ctx.target.root_folder_id)
+            {
+                let remapped_folder = if Path::new(&old_folder_path).is_absolute() {
+                    Path::new(&old_folder_path)
+                        .strip_prefix(&old_root_path)
+                        .ok()
+                        .map(|rel| {
+                            Path::new(&dest_rf_path)
+                                .join(rel)
+                                .to_string_lossy()
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| old_folder_path.clone())
+                } else {
+                    old_folder_path.clone()
+                };
+
+                let collision_level = eval_out
+                    .collision
+                    .as_ref()
+                    .map(|c| c.level)
+                    .unwrap_or(CollisionLevel::None);
+
+                if collision_level == CollisionLevel::None {
+                    Some(ImportRelocationPlan {
+                        new_library_id: dest_lib_id.as_i64(),
+                        new_root_folder_id: dest_rf_id.as_i64(),
+                        new_root_path: PathBuf::from(&dest_rf_path),
+                        new_folder_path: remapped_folder,
+                        new_label: eval_out
+                            .resolved_label
+                            .unwrap_or_else(|| ctx.target.label.clone()),
+                        rule_id,
+                        replace_sibling_id: None,
+                        replace_sibling_files: Vec::new(),
+                    })
+                } else {
+                    match eval_out
+                        .evaluation
+                        .import_conflict_policy
+                        .unwrap_or(ImportConflictPolicy::WarnKeepCurrent)
+                    {
+                        ImportConflictPolicy::WarnKeepCurrent => {
+                            tracing::warn!(
+                                target_id = ctx.target.id,
+                                rule_id = rule_id.as_i64(),
+                                dest_library_id = dest_lib_id.as_i64(),
+                                collision = %collision_level.as_str(),
+                                "Import-time routing matched but destination has a sibling target; keeping current library per warn_keep_current policy"
+                            );
+                            None
+                        }
+                        ImportConflictPolicy::KeepBothDisambiguate => {
+                            let new_label = eval_out
+                                .collision
+                                .as_ref()
+                                .and_then(|c| c.suggested_label.clone())
+                                .or(eval_out.resolved_label)
+                                .unwrap_or_else(|| ctx.target.label.clone());
+                            let new_folder_path = eval_out
+                                .collision
+                                .as_ref()
+                                .and_then(|c| c.suggested_folder_path.clone())
+                                .unwrap_or(remapped_folder);
+                            Some(ImportRelocationPlan {
+                                new_library_id: dest_lib_id.as_i64(),
+                                new_root_folder_id: dest_rf_id.as_i64(),
+                                new_root_path: PathBuf::from(&dest_rf_path),
+                                new_folder_path,
+                                new_label,
+                                rule_id,
+                                replace_sibling_id: None,
+                                replace_sibling_files: Vec::new(),
+                            })
+                        }
+                        ImportConflictPolicy::ReplaceExisting => {
+                            if eval_out.existing_siblings.len() == 1 {
+                                let sib = &eval_out.existing_siblings[0];
+                                let sib_row = version_targets::Entity::find_by_id(
+                                    sib.version_target_id.as_i64(),
+                                )
+                                    .one(conn)
+                                    .await?;
+                                if let Some(sib_model) = sib_row {
+                                    let sib_rf =
+                                        root_folders::Entity::find_by_id(sib_model.root_folder_id)
+                                            .one(conn)
+                                            .await?;
+                                    let sib_files = media_files::Entity::find()
+                                        .filter(
+                                            media_files::Column::VersionTargetId.eq(sib_model.id),
+                                        )
+                                        .all(conn)
+                                        .await?;
+                                    let mut retire_pairs = Vec::new();
+                                    if let Some(srf) = sib_rf {
+                                        let sroot = PathBuf::from(&srf.path);
+                                        if let Ok((sdir, s_standalone)) = resolve_target_base_dir(
+                                            &sroot,
+                                            &sib_model.folder_path,
+                                        ) {
+                                            for sf in sib_files {
+                                                let abs = if s_standalone {
+                                                    sdir.clone()
+                                                } else {
+                                                    sdir.join(&sf.relative_path)
+                                                };
+                                                retire_pairs.push((abs, sroot.clone()));
+                                            }
+                                        }
+                                    }
+                                    Some(ImportRelocationPlan {
+                                        new_library_id: dest_lib_id.as_i64(),
+                                        new_root_folder_id: dest_rf_id.as_i64(),
+                                        new_root_path: PathBuf::from(&dest_rf_path),
+                                        new_folder_path: remapped_folder,
+                                        new_label: ctx.target.label.clone(),
+                                        rule_id,
+                                        replace_sibling_id: Some(sib_model.id),
+                                        replace_sibling_files: retire_pairs,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                tracing::warn!(
+                                    target_id = ctx.target.id,
+                                    rule_id = rule_id.as_i64(),
+                                    sibling_count = eval_out.existing_siblings.len(),
+                                    "Import-time replace_existing skipped because destination has multiple siblings; keeping current library"
+                                );
+                                None
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let root_path = relocation
+            .as_ref()
+            .map(|r| r.new_root_path.clone())
+            .unwrap_or_else(|| old_root_path.clone());
+        let dest_folder_rel = relocation
+            .as_ref()
+            .map(|r| r.new_folder_path.clone())
+            .unwrap_or_else(|| old_folder_path.clone());
         let req_ep_set: HashSet<i64> = ep_ids_raw.iter().copied().collect();
         let superseded_files: Vec<&media_files::Model> = if req.replace_existing {
             if ctx.media_item.media_type == "movie" {
@@ -376,7 +599,9 @@ impl ImportService {
         };
 
         let root_path_clone = root_path.clone();
-        let target_folder_rel = ctx.target.folder_path.clone();
+        let old_root_path_clone = old_root_path.clone();
+        let old_folder_rel_clone = old_folder_path.clone();
+        let target_folder_rel = dest_folder_rel.clone();
         let proposed_rel_clone = proposed_rel.clone();
         let source_path_clone = req.source_path.clone();
         let cfg_clone = cfg.clone();
@@ -384,6 +609,8 @@ impl ImportService {
         let prep_and_transfer = tokio::task::spawn_blocking(move || {
             let (target_dir, is_standalone_file) =
                 resolve_target_base_dir(&root_path_clone, &target_folder_rel)?;
+            let (old_target_dir, _) =
+                resolve_target_base_dir(&old_root_path_clone, &old_folder_rel_clone)?;
             let extra_space_bytes = if transfer_mode == TransferMode::Copy {
                 u64::try_from(size_bytes).unwrap_or(0)
             } else {
@@ -404,7 +631,7 @@ impl ImportService {
 
             for (fid, rel) in superseded_entries {
                 all_superseded_ids.push(fid);
-                if let Ok(abs) = ensure_within_root(&root_path_clone, &target_dir.join(&rel)) {
+                if let Ok(abs) = ensure_within_root(&old_root_path_clone, &old_target_dir.join(&rel)) {
                     let is_same_as_source = source_canon.as_ref().is_some_and(|sc| *sc == abs);
                     if !is_same_as_source {
                         other_superseded_ids.push(fid);
@@ -482,6 +709,25 @@ impl ImportService {
             .to_string_lossy()
             .to_string();
         let refresh_dedup_key = hash_dedup_key("refresh", &dest_parent_str);
+        let old_refresh_path_str = relocation.as_ref().map(|_| {
+            resolve_target_base_dir(&old_root_path, &old_folder_path)
+                .map(|(d, _)| d.to_string_lossy().to_string())
+                .unwrap_or_else(|_| old_root_path.join(&old_folder_path).to_string_lossy().to_string())
+        });
+        let reloc_tx_info = relocation.as_ref().map(|r| {
+            (
+                r.new_library_id,
+                r.new_root_folder_id,
+                r.new_folder_path.clone(),
+                r.new_label.clone(),
+                r.rule_id.as_i64(),
+                r.replace_sibling_id,
+            )
+        });
+        let reloc_replace_files = relocation
+            .as_ref()
+            .map(|r| r.replace_sibling_files.clone())
+            .unwrap_or_default();
 
         let now = Utc::now().fixed_offset();
         let tx_res = self
@@ -489,7 +735,11 @@ impl ImportService {
             .write_tx(|tx| {
                 let target_id = ctx.target.id;
                 let media_item_id = ctx.media_item.id;
-                let library_id = ctx.target.library_id;
+                let old_library_id = ctx.target.library_id;
+                let library_id = reloc_tx_info
+                    .as_ref()
+                    .map(|(lid, ..)| *lid)
+                    .unwrap_or(ctx.target.library_id);
                 let item_title = ctx.media_item.title.clone();
                 let final_rel_path = final_rel_path.clone();
                 let ep_ids_raw = ep_ids_raw.clone();
@@ -498,6 +748,8 @@ impl ImportService {
                 let extra_rel_paths = disk_transfer.extra_rel_paths.clone();
                 let meta = meta.clone();
                 let refresh_dedup_key = refresh_dedup_key.clone();
+                let old_refresh_path_str = old_refresh_path_str.clone();
+                let reloc_tx_info = reloc_tx_info.clone();
                 let dest_parent_str = dest_parent_str.clone();
                 let edition_clean = naming_ctx.edition.clone();
                 let orig_name_clean = clean_opt_len(Some(orig_name.to_string()), 512);
@@ -594,7 +846,35 @@ impl ImportService {
                             .await?;
                     }
 
-                    if let Some(ref new_folder_path) = updated_standalone_folder_path
+                    if let Some((
+                        new_lib_id,
+                        new_rf_id,
+                        ref new_folder_path,
+                        ref new_label,
+                        rule_id,
+                        replace_sib_id,
+                    )) = reloc_tx_info
+                    {
+                        if let Some(rep_id) = replace_sib_id {
+                            version_targets::Entity::delete_by_id(rep_id)
+                                .exec(tx)
+                                .await?;
+                        }
+                        if let Some(target_row) =
+                            version_targets::Entity::find_by_id(target_id).one(tx).await?
+                        {
+                            let mut active: version_targets::ActiveModel = target_row.into();
+                            active.library_id = Set(new_lib_id);
+                            active.root_folder_id = Set(new_rf_id);
+                            active.folder_path = Set(updated_standalone_folder_path
+                                .clone()
+                                .unwrap_or_else(|| new_folder_path.clone()));
+                            active.label = Set(new_label.clone());
+                            active.routed_by_rule_id = Set(Some(rule_id));
+                            active.updated_at = Set(now);
+                            active.update(tx).await?;
+                        }
+                    } else if let Some(ref new_folder_path) = updated_standalone_folder_path
                         && let Some(target_row) =
                             version_targets::Entity::find_by_id(target_id).one(tx).await?
                         && target_row.folder_path != *new_folder_path
@@ -618,14 +898,27 @@ impl ImportService {
                     } else {
                         ActivityEventType::Imported
                     };
-                    let details_json = json!({
+                    let mut details_map = json!({
                         "relative_path": final_rel_path,
                         "transfer_outcome": outcome,
                         "replaced_files": replaced_rel_paths,
                         "extra_files": extra_rel_paths,
                         "size_bytes": size_bytes,
-                    })
-                    .to_string();
+                    });
+                    if let Some((new_lib_id, _, _, _, rule_id, replace_sib_id)) = reloc_tx_info
+                        && let Some(obj) = details_map.as_object_mut()
+                    {
+                        obj.insert(
+                            "relocated_from_library_id".to_string(),
+                            json!(old_library_id),
+                        );
+                        obj.insert("relocated_to_library_id".to_string(), json!(new_lib_id));
+                        obj.insert("routed_by_rule_id".to_string(), json!(rule_id));
+                        if let Some(rep_id) = replace_sib_id {
+                            obj.insert("replaced_target_id".to_string(), json!(rep_id));
+                        }
+                    }
+                    let details_json = details_map.to_string();
 
                     let history_row = activity_history::ActiveModel {
                         event_type: Set(event_type.as_str().to_string()),
@@ -645,6 +938,25 @@ impl ImportService {
                     }
                     .insert(tx)
                     .await?;
+
+                    if let Some(ref old_path_str) = old_refresh_path_str {
+                        let old_dedup = hash_dedup_key("ms_refresh:delete", old_path_str);
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                dedup_key: Some(old_dedup),
+                                payload: json!({
+                                    "event": "delete",
+                                    "library_id": LibraryId::new(old_library_id),
+                                    "media_item_id": MediaItemId::new(media_item_id),
+                                    "version_target_id": VersionTargetId::new(target_id),
+                                    "path": old_path_str,
+                                }),
+                            },
+                        )
+                        .await?;
+                    }
 
                     OutboxDispatcher::enqueue_in_tx(
                         tx,
@@ -760,6 +1072,7 @@ impl ImportService {
         // Post-commit old-file retirement (only after DB transaction succeeded cleanly).
         let cfg_retire = cfg.clone();
         let root_retire = root_path.clone();
+        let old_root_retire = old_root_path.clone();
         let same_path_backup = disk_transfer.same_path_backup;
         let extra_backups: Vec<(PathBuf, PathBuf)> = disk_transfer
             .extras
@@ -796,7 +1109,7 @@ impl ImportService {
                     continue;
                 }
                 if let Some(ref bin) = recycle_bin {
-                    match move_to_recycle_bin(&old_path, &root_retire, bin) {
+                    match move_to_recycle_bin(&old_path, &old_root_retire, bin) {
                         Ok(rec_path) => recycled.push(rec_path),
                         Err(e) => tracing::warn!(
                             error = %e,
@@ -814,7 +1127,33 @@ impl ImportService {
                 if cfg_retire.delete_empty_folders
                     && let Some(parent) = old_path.parent()
                 {
-                    prune_empty_dirs_up_to(parent, &root_retire);
+                    prune_empty_dirs_up_to(parent, &old_root_retire);
+                }
+            }
+            for (sib_abs, sib_root) in reloc_replace_files {
+                if sib_abs == dest_abs_retire || !sib_abs.exists() {
+                    continue;
+                }
+                if let Some(ref bin) = recycle_bin {
+                    match move_to_recycle_bin(&sib_abs, &sib_root, bin) {
+                        Ok(rec_path) => recycled.push(rec_path),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            old_path = %sib_abs.display(),
+                            "Failed moving replaced sibling file to recycle bin"
+                        ),
+                    }
+                } else if let Err(e) = std::fs::remove_file(&sib_abs) {
+                    tracing::warn!(
+                        error = %e,
+                        old_path = %sib_abs.display(),
+                        "Failed deleting replaced sibling file"
+                    );
+                }
+                if cfg_retire.delete_empty_folders
+                    && let Some(parent) = sib_abs.parent()
+                {
+                    prune_empty_dirs_up_to(parent, &sib_root);
                 }
             }
             recycled

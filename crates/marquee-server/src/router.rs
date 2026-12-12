@@ -81,6 +81,7 @@ impl Modify for SecurityAddon {
         (name = "Events", description = "Real-time Server-Sent Events stream"),
         (name = "Tags", description = "First-class entity tags"),
         (name = "Libraries", description = "Libraries, root folders, browse, virtual libraries, and scans"),
+        (name = "Routing", description = "Versions, multi-library preferences, routing rules, simulation, and reconciliation"),
         (name = "Media", description = "Catalog media items, episodes, genres, and anime mappings"),
         (name = "Targets", description = "Multi-version targets and monitoring"),
         (name = "Files", description = "Tracked media files"),
@@ -238,6 +239,7 @@ fn v1_openapi_router(auth_rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<A
         .merge(routes::iam::router())
         .merge(routes::security::router())
         .merge(routes::tags::router())
+        .merge(routes::routing::router())
         .merge(routes::libraries::router())
         .merge(routes::media::router())
         .merge(routes::quality::router())

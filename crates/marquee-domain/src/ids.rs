@@ -176,6 +176,7 @@ define_id!(VirtualLibraryId);
 define_id!(VersionTargetId);
 define_id!(MediaFileId);
 define_id!(ImportExclusionId);
+define_id!(RoutingRuleId);
 
 // Group D — Tags
 define_id!(TagId);

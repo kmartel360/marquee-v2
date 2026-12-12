@@ -2,25 +2,30 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::QualityProfile;
+use marquee_domain::routing::{SiblingTargetInfo, assess_target_collision};
 use marquee_domain::{
-    EpisodeId, ExternalIdProvider, ImportExclusionId, LibraryId, MediaFileId, MediaItemId,
-    MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId, SourceKind,
-    TagId, VersionTargetId,
+    CollisionLevel, EpisodeId, ExternalIdProvider, GenreId, ImportExclusionId, LibraryId,
+    MediaFileId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId,
+    QueueClass, RootFolderId, RoutingMode, RoutingRuleId, RoutingStage, SourceKind, TagId,
+    VersionFolderLayout, VersionTargetId,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use marquee_db::entities::{
-    episodes, import_exclusions, libraries, library_default_tags, media_external_ids,
-    media_file_episodes, media_files, media_items, root_folders, tags, version_target_episodes,
-    version_target_tags, version_targets,
+    activity_history, episodes, import_exclusions, libraries, library_default_tags,
+    media_external_ids, media_file_episodes, media_files, media_item_genres, media_items,
+    root_folders, tags, tracked_downloads, version_target_episodes, version_target_tags,
+    version_targets,
 };
 use marquee_db::rollups::{
     load_domain_quality_profile_in_tx, recompute_target_rollups,
@@ -32,11 +37,18 @@ use crate::catalog::evaluate_monitor_preset;
 use crate::config_store::ConfigStore;
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::{DomainEvent, EventBus};
+use crate::jobs::{EnqueueJobRequest, JobContext, JobEngine, JobHandler};
 use crate::media_fs::{
-    create_dir_all_with_perms, ensure_within_root, load_media_management_config,
-    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_dir,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, TransferMode, atomic_transfer_file,
+    check_minimum_free_space, create_dir_all_with_perms, ensure_within_root, hash_dedup_key,
+    load_media_management_config, move_to_recycle_bin, normalize_rel_path,
+    prune_empty_dirs_up_to, resolve_target_dir,
 };
+use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::quality::QualityService;
+use crate::routing::{EvaluateRoutingInput, RoutingService, RoutingSuggestion};
+
+pub const JOB_TARGET_MOVE: &str = "target_move";
 
 const MAX_BATCH_INPUT: usize = 500;
 const CUTOFF_RECOMPUTE_CHUNK_SIZE: usize = 25;
@@ -64,6 +76,8 @@ pub struct VersionTargetSummary {
     pub best_resolution: Option<String>,
     pub best_hdr: Option<String>,
     pub cutoff_met: bool,
+    pub routing_mode: RoutingMode,
+    pub routed_by_rule_id: Option<RoutingRuleId>,
     pub tag_ids: Vec<TagId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -109,6 +123,8 @@ pub struct VersionTargetDetail {
     pub summary: VersionTargetSummary,
     pub files: Vec<MediaFileView>,
     pub episodes: Vec<TargetEpisodeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_suggestion: Option<RoutingSuggestion>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +157,60 @@ pub struct UpdateVersionTargetInput {
     pub minimum_availability: Option<MinimumAvailability>,
     pub use_season_folders: Option<bool>,
     pub tag_ids: Option<Vec<TagId>>,
+    pub routing_mode: Option<RoutingMode>,
+    pub routed_by_rule_id: Option<Option<RoutingRuleId>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MoveCollisionAction {
+    #[default]
+    Fail,
+    KeepBoth,
+    ReplaceExisting {
+        replace_target_id: VersionTargetId,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveTargetRequest {
+    pub version_target_id: VersionTargetId,
+    pub dest_library_id: LibraryId,
+    pub dest_root_folder_id: RootFolderId,
+    #[serde(default)]
+    pub dest_folder_path: Option<String>,
+    #[serde(default)]
+    pub new_label: Option<String>,
+    #[serde(default)]
+    pub new_edition: Option<Option<String>>,
+    #[serde(default)]
+    pub new_tag_ids: Option<Vec<TagId>>,
+    #[serde(default = "default_true_bool")]
+    pub move_files: bool,
+    #[serde(default)]
+    pub collision_action: MoveCollisionAction,
+    #[serde(default)]
+    pub routing_mode: Option<RoutingMode>,
+    #[serde(default)]
+    pub routed_by_rule_id: Option<Option<RoutingRuleId>>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveTargetResult {
+    pub version_target_id: VersionTargetId,
+    pub old_library_id: LibraryId,
+    pub new_library_id: LibraryId,
+    pub old_root_folder_id: RootFolderId,
+    pub new_root_folder_id: RootFolderId,
+    pub old_folder_path: String,
+    pub new_folder_path: String,
+    pub label: String,
+    pub files_moved: usize,
+    pub replaced_target_id: Option<VersionTargetId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +282,8 @@ pub struct TargetService {
     quality: QualityService,
     config_store: ConfigStore,
     events: EventBus,
+    routing: Option<RoutingService>,
+    jobs: Option<JobEngine>,
 }
 
 impl TargetService {
@@ -226,12 +298,34 @@ impl TargetService {
             quality,
             config_store,
             events,
+            routing: None,
+            jobs: None,
         }
+    }
+
+    pub fn with_routing(mut self, routing: RoutingService) -> Self {
+        self.routing = Some(routing);
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     pub async fn create_target(
         &self,
         input: CreateVersionTargetInput,
+    ) -> Result<VersionTargetDetail, CoreError> {
+        self.create_target_with_routing(input, RoutingMode::Auto, None)
+            .await
+    }
+
+    pub async fn create_target_with_routing(
+        &self,
+        input: CreateVersionTargetInput,
+        routing_mode: RoutingMode,
+        routed_by_rule_id: Option<RoutingRuleId>,
     ) -> Result<VersionTargetDetail, CoreError> {
         let label = validate_label(&input.label)?;
         let folder_path = validate_folder_path(&input.folder_path)?;
@@ -368,6 +462,8 @@ impl TargetService {
                         best_resolution: Set(None),
                         best_hdr: Set(None),
                         cutoff_met: Set(false),
+                        routing_mode: Set(routing_mode.as_str().to_string()),
+                        routed_by_rule_id: Set(routed_by_rule_id.map(RoutingRuleId::as_i64)),
                         created_at: Set(now),
                         updated_at: Set(now),
                         ..Default::default()
@@ -507,6 +603,7 @@ impl TargetService {
             summary,
             files,
             episodes: ep_rows,
+            routing_suggestion: None,
         })
     }
 
@@ -691,6 +788,12 @@ impl TargetService {
                     if let Some(sf) = input.use_season_folders {
                         active.use_season_folders = Set(sf);
                     }
+                    if let Some(rm) = input.routing_mode {
+                        active.routing_mode = Set(rm.as_str().to_string());
+                    }
+                    if let Some(rb) = input.routed_by_rule_id {
+                        active.routed_by_rule_id = Set(rb.map(RoutingRuleId::as_i64));
+                    }
                     active.updated_at = Set(now);
                     active.update(tx).await.map_err(|e| {
                         if is_foreign_key_violation(&e) {
@@ -740,7 +843,133 @@ impl TargetService {
             reason: "target.updated".to_string(),
         });
 
-        self.get_target(id).await
+        let mut detail = self.get_target(id).await?;
+
+        let routing_trigger = clean_tags.is_some()
+            || input.quality_profile_id.is_some()
+            || input.edition.is_some();
+        if routing_trigger
+            && detail.summary.routing_mode == RoutingMode::Auto
+            && let Some(ref routing) = self.routing
+        {
+            let conn = self.db.read().conn();
+            if let Ok(Some(item)) = media_items::Entity::find_by_id(media_item_id.as_i64())
+                .one(conn)
+                .await
+            {
+                let media_type = item
+                    .media_type
+                    .parse::<MediaType>()
+                    .unwrap_or(MediaType::Movie);
+                let genre_ids: Vec<GenreId> = media_item_genres::Entity::find()
+                    .filter(media_item_genres::Column::MediaItemId.eq(item.id))
+                    .all(conn)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|g| GenreId::new(g.genre_id))
+                    .collect();
+                let best_resolution = detail.summary.best_resolution.clone();
+                let best_hdr = detail.summary.best_hdr.clone();
+                let has_file = detail.summary.file_count > 0;
+                if let Ok(eval_out) = routing
+                    .evaluate_for_context(EvaluateRoutingInput {
+                        stage: RoutingStage::Retag,
+                        media_type,
+                        media_item_id: Some(media_item_id),
+                        moving_target_id: Some(id),
+                        tag_ids: detail.summary.tag_ids.clone(),
+                        genre_ids,
+                        quality_profile_id: detail.summary.quality_profile_id,
+                        has_file,
+                        file_resolution: best_resolution,
+                        file_hdr_format: best_hdr,
+                        content_rating: item.content_rating.clone(),
+                        original_language: item.original_language.clone(),
+                        edition: detail.summary.edition.clone(),
+                        proposed_folder_path: Some(detail.summary.folder_path.clone()),
+                        proposed_label: Some(detail.summary.label.clone()),
+                    })
+                    .await
+                    && eval_out.evaluation.matched_rule_id.is_some()
+                    && let (Some(rule_id), Some(rule_name), Some(dest_lib_id), Some(dest_rf_id)) = (
+                        eval_out.evaluation.matched_rule_id,
+                        eval_out.evaluation.matched_rule_name.clone(),
+                        eval_out.evaluation.target_library_id,
+                        eval_out.evaluation.target_root_folder_id,
+                    )
+                    && (dest_lib_id != detail.summary.library_id
+                        || dest_rf_id != detail.summary.root_folder_id)
+                {
+                    let collision_level = eval_out
+                        .collision
+                        .as_ref()
+                        .map(|c| c.level)
+                        .unwrap_or(CollisionLevel::None);
+                    let suggested_label = eval_out
+                        .collision
+                        .as_ref()
+                        .and_then(|c| c.suggested_label.clone())
+                        .or_else(|| eval_out.resolved_label.clone());
+                    let suggested_folder_path = eval_out
+                        .collision
+                        .as_ref()
+                        .and_then(|c| c.suggested_folder_path.clone());
+
+                    let mut auto_move_job_id = None;
+                    let cfg = load_media_management_config(&self.config_store).await?;
+                    if eval_out.evaluation.auto_move_on_retag
+                        && !cfg.read_only_mode
+                        && collision_level == CollisionLevel::None
+                        && let Some(ref jobs) = self.jobs
+                    {
+                        let move_req = MoveTargetRequest {
+                            version_target_id: id,
+                            dest_library_id: dest_lib_id,
+                            dest_root_folder_id: dest_rf_id,
+                            dest_folder_path: None,
+                            new_label: None,
+                            new_edition: None,
+                            new_tag_ids: None,
+                            move_files: true,
+                            collision_action: MoveCollisionAction::Fail,
+                            routing_mode: None,
+                            routed_by_rule_id: Some(Some(rule_id)),
+                        };
+                        if let Ok(payload) = serde_json::to_value(&move_req)
+                            && let Ok(enqueued) = jobs
+                                .enqueue(EnqueueJobRequest {
+                                    kind: JOB_TARGET_MOVE.to_string(),
+                                    queue_class: QueueClass::DiskIo,
+                                    dedup_key: Some(format!("target_move:{}", id.as_i64())),
+                                    priority: 0,
+                                    payload,
+                                    max_attempts: 1,
+                                    created_by_user_id: None,
+                                })
+                                .await
+                        {
+                            auto_move_job_id = Some(enqueued.job_id);
+                        }
+                    }
+
+                    detail.routing_suggestion = Some(RoutingSuggestion {
+                        matched_rule_id: rule_id,
+                        matched_rule_name: rule_name,
+                        dest_library_id: dest_lib_id,
+                        dest_library_name: eval_out.target_library_name.unwrap_or_default(),
+                        dest_root_folder_id: dest_rf_id,
+                        dest_root_folder_path: eval_out.target_root_folder_path.unwrap_or_default(),
+                        suggested_label,
+                        suggested_folder_path,
+                        collision_level,
+                        auto_move_job_id,
+                    });
+                }
+            }
+        }
+
+        Ok(detail)
     }
 
     pub async fn delete_media_item(
@@ -2387,6 +2616,11 @@ fn model_to_target_summary(row: version_targets::Model, tag_ids: Vec<TagId>) -> 
         best_resolution: row.best_resolution,
         best_hdr: row.best_hdr,
         cutoff_met: row.cutoff_met,
+        routing_mode: row
+            .routing_mode
+            .parse::<RoutingMode>()
+            .unwrap_or(RoutingMode::Auto),
+        routed_by_rule_id: row.routed_by_rule_id.map(RoutingRuleId::new),
         tag_ids,
         created_at: row.created_at.with_timezone(&Utc),
         updated_at: row.updated_at.with_timezone(&Utc),
@@ -2429,3 +2663,860 @@ fn model_to_exclusion_view(m: import_exclusions::Model) -> ImportExclusionView {
         created_at: m.created_at.with_timezone(&Utc),
     }
 }
+
+const SIDECAR_EXTENSIONS: &[&str] = &[
+    "srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "nfo", "jpg", "jpeg", "png", "webp",
+];
+
+fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
+    let Some(parent) = media_file.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = media_file.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == media_file || !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !SIDECAR_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let fname_lower = fname.to_ascii_lowercase();
+        if fname_lower == format!("{stem_lower}.{}", ext.to_ascii_lowercase())
+            || fname_lower.starts_with(&format!("{stem_lower}."))
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn disambiguate_dest_file_path(dest: &Path, label: &str) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let ext = dest.extension().and_then(|e| e.to_str());
+    let safe_label: String = label
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+
+    if !safe_label.is_empty() {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} [{safe_label}].{e}"),
+            None => format!("{stem} [{safe_label}]"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    for n in 2..=999 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest.to_path_buf()
+}
+
+fn remap_folder_path_for_dest_root(
+    old_folder_path: &str,
+    old_root_path: &str,
+    dest_root_path: &str,
+) -> String {
+    let p = Path::new(old_folder_path);
+    if !p.is_absolute() {
+        return old_folder_path.to_string();
+    }
+    if let Ok(rel) = p.strip_prefix(Path::new(old_root_path)) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = rel_str.trim_start_matches('/');
+        if !trimmed.is_empty() {
+            return Path::new(dest_root_path)
+                .join(trimmed)
+                .to_string_lossy()
+                .to_string();
+        }
+    }
+    if let Some(leaf) = p.file_name().and_then(|n| n.to_str()) {
+        return Path::new(dest_root_path)
+            .join(leaf)
+            .to_string_lossy()
+            .to_string();
+    }
+    old_folder_path.to_string()
+}
+
+impl TargetService {
+    /// Safely relocate a version target (and optionally its owned media files + sidecars)
+    /// to another library and/or root folder.
+    ///
+    /// Guarantees:
+    /// - Zero filesystem I/O inside any DB write transaction.
+    /// - Automatic disk rollback if transfer or DB commit fails.
+    /// - Post-commit retirement of replaced sibling files (never before commit).
+    /// - Dual outbox media-server refresh events (old dir `delete` + new dir `import`).
+    pub async fn move_target(
+        &self,
+        req: MoveTargetRequest,
+        cancel: CancellationToken,
+    ) -> Result<MoveTargetResult, CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Conflict("Target move cancelled".to_string()));
+        }
+
+        let cfg = load_media_management_config(&self.config_store).await?;
+        let version_layout = match &self.routing {
+            Some(r) => r.get_settings().await?.folder_layout,
+            None => VersionFolderLayout::SharedFolder,
+        };
+
+        // 1. Pre-flight checks via ReadDb.
+        let conn = self.db.read().conn();
+        let target = version_targets::Entity::find_by_id(req.version_target_id.as_i64())
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "Version target {} not found",
+                    req.version_target_id.as_i64()
+                ))
+            })?;
+
+        let item = media_items::Entity::find_by_id(target.media_item_id)
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Media item {} not found", target.media_item_id))
+            })?;
+
+        let old_rf = root_folders::Entity::find_by_id(target.root_folder_id)
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Root folder {} not found", target.root_folder_id))
+            })?;
+
+        let dest_lib = libraries::Entity::find_by_id(req.dest_library_id.as_i64())
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "Library {} not found",
+                    req.dest_library_id.as_i64()
+                ))
+            })?;
+
+        if dest_lib.media_type != item.media_type {
+            return Err(CoreError::validation(
+                format!(
+                    "Destination library media_type '{}' does not match item media_type '{}'",
+                    dest_lib.media_type, item.media_type
+                ),
+                Some("dest_library_id"),
+            ));
+        }
+
+        let dest_rf = root_folders::Entity::find_by_id(req.dest_root_folder_id.as_i64())
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "Root folder {} not found",
+                    req.dest_root_folder_id.as_i64()
+                ))
+            })?;
+
+        if dest_rf.library_id != dest_lib.id {
+            return Err(CoreError::validation(
+                "Destination root folder does not belong to destination library",
+                Some("dest_root_folder_id"),
+            ));
+        }
+
+        // Check for active in-flight downloads on this target.
+        let active_downloads = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::VersionTargetId.eq(target.id))
+            .filter(
+                tracked_downloads::Column::State.is_in([
+                    "queued",
+                    "downloading",
+                    "completed",
+                    "importing",
+                ]),
+            )
+            .count(conn)
+            .await?;
+        if active_downloads > 0 {
+            return Err(CoreError::Conflict(
+                "Cannot move version target while an active download is in progress".to_string(),
+            ));
+        }
+
+        let owned_files = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(target.id))
+            .order_by_asc(media_files::Column::Id)
+            .all(conn)
+            .await?;
+
+        if cfg.read_only_mode && req.move_files && !owned_files.is_empty() {
+            return Err(CoreError::Forbidden(
+                "Cannot move files on disk while read_only_mode is enabled".to_string(),
+            ));
+        }
+
+        let clean_tags = req.new_tag_ids.clone().map(dedup_tag_ids);
+        if clean_tags
+            .as_ref()
+            .is_some_and(|t| t.len() > MAX_BATCH_INPUT)
+        {
+            return Err(CoreError::validation(
+                format!("new_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("new_tag_ids"),
+            ));
+        }
+
+        let mut dest_label = match req.new_label.as_deref() {
+            Some(l) => validate_label(l)?,
+            None => target.label.clone(),
+        };
+        let dest_edition = match &req.new_edition {
+            Some(ed) => clean_opt_len(ed.clone(), 128),
+            None => target.edition.clone(),
+        };
+        let mut dest_folder_path = match req.dest_folder_path.as_deref() {
+            Some(p) => validate_folder_path(p)?,
+            None => remap_folder_path_for_dest_root(
+                &target.folder_path,
+                &old_rf.path,
+                &dest_rf.path,
+            ),
+        };
+        ensure_folder_within_root(&dest_folder_path, &dest_rf.path)?;
+
+        // Check destination siblings & collision policy.
+        let all_dest_siblings = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.eq(target.media_item_id))
+            .filter(version_targets::Column::LibraryId.eq(dest_lib.id))
+            .filter(version_targets::Column::Id.ne(target.id))
+            .all(conn)
+            .await?;
+
+        let mut replaced_target: Option<(version_targets::Model, root_folders::Model, Vec<media_files::Model>)> =
+            None;
+        let effective_siblings: Vec<SiblingTargetInfo> = match &req.collision_action {
+            MoveCollisionAction::ReplaceExisting { replace_target_id } => {
+                if *replace_target_id == req.version_target_id {
+                    return Err(CoreError::validation(
+                        "replace_target_id cannot be the target being moved",
+                        Some("collision_action"),
+                    ));
+                }
+                let Some(rep_model) = all_dest_siblings
+                    .iter()
+                    .find(|s| s.id == replace_target_id.as_i64())
+                    .cloned()
+                else {
+                    return Err(CoreError::NotFound(format!(
+                        "Replacement target {} not found in destination library",
+                        replace_target_id.as_i64()
+                    )));
+                };
+                let rep_rf = root_folders::Entity::find_by_id(rep_model.root_folder_id)
+                    .one(conn)
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Root folder {} for replacement target not found",
+                            rep_model.root_folder_id
+                        ))
+                    })?;
+                let rep_files = media_files::Entity::find()
+                    .filter(media_files::Column::VersionTargetId.eq(rep_model.id))
+                    .all(conn)
+                    .await?;
+                if cfg.read_only_mode && !rep_files.is_empty() {
+                    return Err(CoreError::Forbidden(
+                        "Cannot replace existing target files while read_only_mode is enabled"
+                            .to_string(),
+                    ));
+                }
+                replaced_target = Some((rep_model, rep_rf, rep_files));
+                all_dest_siblings
+                    .iter()
+                    .filter(|s| s.id != replace_target_id.as_i64())
+                    .map(|s| SiblingTargetInfo {
+                        version_target_id: VersionTargetId::new(s.id),
+                        root_folder_id: RootFolderId::new(s.root_folder_id),
+                        label: s.label.clone(),
+                        folder_path: s.folder_path.clone(),
+                        edition: s.edition.clone(),
+                    })
+                    .collect()
+            }
+            _ => all_dest_siblings
+                .iter()
+                .map(|s| SiblingTargetInfo {
+                    version_target_id: VersionTargetId::new(s.id),
+                    root_folder_id: RootFolderId::new(s.root_folder_id),
+                    label: s.label.clone(),
+                    folder_path: s.folder_path.clone(),
+                    edition: s.edition.clone(),
+                })
+                .collect(),
+        };
+
+        let collision = assess_target_collision(
+            &effective_siblings,
+            Some(req.version_target_id),
+            req.dest_root_folder_id,
+            &dest_folder_path,
+            &dest_label,
+            dest_edition.as_deref(),
+            version_layout,
+        );
+        match &req.collision_action {
+            MoveCollisionAction::Fail => {
+                if collision.level != CollisionLevel::None {
+                    return Err(CoreError::Conflict(format!(
+                        "Destination library already has a sibling target for this media item ({})",
+                        collision.level.as_str()
+                    )));
+                }
+            }
+            MoveCollisionAction::KeepBoth => {
+                if collision.level == CollisionLevel::PathOrLabelCollision {
+                    if let Some(suggested_label) = collision.suggested_label
+                        && req.new_label.is_none()
+                    {
+                        dest_label = suggested_label;
+                    }
+                    if let Some(suggested_folder) = collision.suggested_folder_path
+                        && req.dest_folder_path.is_none()
+                    {
+                        dest_folder_path = suggested_folder;
+                    }
+                    // Re-verify after applying suggestions.
+                    let recheck = assess_target_collision(
+                        &effective_siblings,
+                        Some(req.version_target_id),
+                        req.dest_root_folder_id,
+                        &dest_folder_path,
+                        &dest_label,
+                        dest_edition.as_deref(),
+                        version_layout,
+                    );
+                    if recheck.level == CollisionLevel::PathOrLabelCollision {
+                        return Err(CoreError::Conflict(
+                            "Destination label or folder path still collides with an existing sibling target"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            MoveCollisionAction::ReplaceExisting { .. } => {
+                if collision.level == CollisionLevel::PathOrLabelCollision {
+                    return Err(CoreError::Conflict(
+                        "Destination label or folder path collides with another sibling target"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        ensure_folder_within_root(&dest_folder_path, &dest_rf.path)?;
+
+        // Check minimum free space if moving files.
+        let total_file_bytes: u64 = owned_files
+            .iter()
+            .map(|f| u64::try_from(std::cmp::max(f.size_bytes, 0)).unwrap_or(0))
+            .sum();
+        let old_root_pb = PathBuf::from(&old_rf.path);
+        let dest_root_pb = PathBuf::from(&dest_rf.path);
+        let old_target_dir = resolve_target_dir(&old_root_pb, &target.folder_path)?;
+        let dest_target_dir = resolve_target_dir(&dest_root_pb, &dest_folder_path)?;
+
+        if req.move_files && total_file_bytes > 0 {
+            let check_dir = dest_root_pb.clone();
+            let min_free = cfg.minimum_free_space_mb;
+            tokio::task::spawn_blocking(move || {
+                check_minimum_free_space(&check_dir, min_free, total_file_bytes)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("free space task panicked: {e}")))??;
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Conflict("Target move cancelled".to_string()));
+        }
+
+        // 2. Filesystem transfer outside any DB transaction, with rollback tracking.
+        let perms_owned = cfg
+            .set_permissions
+            .then(|| (cfg.chmod_file.clone(), cfg.chmod_folder.clone()));
+        let folder_mode = cfg.set_permissions.then(|| cfg.chmod_folder.clone());
+        let allow_filename_disambig = matches!(req.collision_action, MoveCollisionAction::KeepBoth);
+
+        type MoveFilesOutcome = (Vec<(PathBuf, PathBuf)>, Vec<(i64, String)>, usize);
+
+        let moved_files_result: MoveFilesOutcome =
+            if req.move_files && !owned_files.is_empty() && old_target_dir != dest_target_dir {
+                let files_to_move: Vec<(i64, String)> = owned_files
+                    .iter()
+                    .map(|f| (f.id, f.relative_path.clone()))
+                    .collect();
+                let old_root_c = old_root_pb.clone();
+                let dest_root_c = dest_root_pb.clone();
+                let old_dir_c = old_target_dir.clone();
+                let dest_dir_c = dest_target_dir.clone();
+                let dest_label_c = dest_label.clone();
+                let cancel_c = cancel.clone();
+
+                tokio::task::spawn_blocking(move || {
+                    let mut transferred_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+                    let mut updated_rel_paths: Vec<(i64, String)> = Vec::new();
+                    let mut moved_count: usize = 0;
+
+                    let rollback = |pairs: &[(PathBuf, PathBuf)]| {
+                        for (src, dst) in pairs.iter().rev() {
+                            if dst.exists() && !src.exists() {
+                                let _ = atomic_transfer_file(dst, src, TransferMode::Move, None);
+                            }
+                        }
+                    };
+
+                    let is_standalone = old_dir_c.is_file();
+                    if !is_standalone {
+                        create_dir_all_with_perms(&dest_dir_c, folder_mode.as_deref())?;
+                    } else if let Some(parent) = dest_dir_c.parent() {
+                        create_dir_all_with_perms(parent, folder_mode.as_deref())?;
+                    }
+
+                    let perms_ref = perms_owned
+                        .as_ref()
+                        .map(|(f, d)| (f.as_str(), d.as_str()));
+
+                    for (file_id, rel_path) in files_to_move {
+                        if cancel_c.is_cancelled() {
+                            rollback(&transferred_pairs);
+                            return Err(CoreError::Conflict("Target move cancelled".to_string()));
+                        }
+
+                        let src_abs = if is_standalone {
+                            old_dir_c.clone()
+                        } else {
+                            old_dir_c.join(&rel_path)
+                        };
+                        if !src_abs.exists() {
+                            continue;
+                        }
+                        if let Err(e) = ensure_within_root(&old_root_c, &src_abs) {
+                            rollback(&transferred_pairs);
+                            return Err(e);
+                        }
+
+                        let mut dst_abs = if is_standalone {
+                            dest_dir_c.clone()
+                        } else {
+                            dest_dir_c.join(&rel_path)
+                        };
+                        if allow_filename_disambig
+                            && dst_abs.exists()
+                            && std::fs::canonicalize(&src_abs).ok()
+                                != std::fs::canonicalize(&dst_abs).ok()
+                        {
+                            dst_abs = disambiguate_dest_file_path(&dst_abs, &dest_label_c);
+                        }
+                        if let Err(e) = ensure_within_root(&dest_root_c, &dst_abs) {
+                            rollback(&transferred_pairs);
+                            return Err(e);
+                        }
+
+                        let sidecars = collect_matching_sidecars(&src_abs);
+
+                        if let Some(parent) = dst_abs.parent()
+                            && let Err(e) =
+                                create_dir_all_with_perms(parent, folder_mode.as_deref())
+                        {
+                            rollback(&transferred_pairs);
+                            return Err(e);
+                        }
+
+                        if let Err(e) =
+                            atomic_transfer_file(&src_abs, &dst_abs, TransferMode::Move, perms_ref)
+                        {
+                            rollback(&transferred_pairs);
+                            return Err(e);
+                        }
+                        transferred_pairs.push((src_abs.clone(), dst_abs.clone()));
+                        moved_count += 1;
+
+                        // Move matching sidecars next to the moved media file.
+                        let old_stem = src_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let new_stem = dst_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let dst_parent = dst_abs.parent().unwrap_or(&dest_dir_c);
+                        for sc in sidecars {
+                            let Some(sc_name) = sc.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            let suffix = sc_name
+                                .strip_prefix(old_stem)
+                                .unwrap_or(sc_name);
+                            let sc_dst = dst_parent.join(format!("{new_stem}{suffix}"));
+                            if ensure_within_root(&dest_root_c, &sc_dst).is_ok()
+                                && atomic_transfer_file(
+                                    &sc,
+                                    &sc_dst,
+                                    TransferMode::Move,
+                                    perms_ref,
+                                )
+                                .is_ok()
+                            {
+                                transferred_pairs.push((sc, sc_dst));
+                            }
+                        }
+
+                        if !is_standalone
+                            && let Ok(new_rel) = dst_abs.strip_prefix(&dest_dir_c)
+                            && let Ok(norm) = normalize_rel_path(new_rel)
+                            && norm != rel_path
+                        {
+                            updated_rel_paths.push((file_id, norm));
+                        }
+                    }
+
+                    Ok((transferred_pairs, updated_rel_paths, moved_count))
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("move_target transfer panicked: {e}"))
+                })??
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
+
+        let (transferred_pairs, updated_rel_paths, files_moved) = moved_files_result;
+
+        // 3. Atomic DB commit (rolls back disk moves on failure).
+        let ruleset = self.quality.compiled_ruleset().await?;
+        let now = Utc::now().fixed_offset();
+        let old_library_id = LibraryId::new(target.library_id);
+        let old_root_folder_id = RootFolderId::new(target.root_folder_id);
+        let old_folder_path = target.folder_path.clone();
+        let replaced_id = replaced_target
+            .as_ref()
+            .map(|(m, _, _)| VersionTargetId::new(m.id));
+        let old_abs_dir_str = old_target_dir.to_string_lossy().to_string();
+        let new_abs_dir_str = dest_target_dir.to_string_lossy().to_string();
+
+        let tx_res = self
+            .db
+            .write_tx(|tx| {
+                let target_id = target.id;
+                let item_id = target.media_item_id;
+                let dest_lib_id = dest_lib.id;
+                let dest_rf_id = dest_rf.id;
+                let dest_folder_path = dest_folder_path.clone();
+                let dest_label = dest_label.clone();
+                let dest_edition = dest_edition.clone();
+                let clean_tags = clean_tags.clone();
+                let updated_rel_paths = updated_rel_paths.clone();
+                let routing_mode_override = req.routing_mode;
+                let routed_by_override = req.routed_by_rule_id;
+                let old_abs_dir_str = old_abs_dir_str.clone();
+                let new_abs_dir_str = new_abs_dir_str.clone();
+                let old_folder_path_c = old_folder_path.clone();
+                let ruleset = Arc::clone(&ruleset);
+
+                Box::pin(async move {
+                    if let Some(ref tids) = clean_tags {
+                        verify_tags_exist(tx, tids).await?;
+                    }
+
+                    // Delete replaced sibling target inside the same transaction first.
+                    if let Some(rep_id) = replaced_id {
+                        version_targets::Entity::delete_by_id(rep_id.as_i64())
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    let current = version_targets::Entity::find_by_id(target_id)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("Version target {target_id} not found"))
+                        })?;
+
+                    let effective_pid = current.quality_profile_id.map(QualityProfileId::new);
+                    let profile = match effective_pid {
+                        Some(pid) => load_domain_quality_profile_in_tx(tx, pid).await?,
+                        None => None,
+                    };
+
+                    let mut active: version_targets::ActiveModel = current.into();
+                    active.library_id = Set(dest_lib_id);
+                    active.root_folder_id = Set(dest_rf_id);
+                    active.folder_path = Set(dest_folder_path.clone());
+                    active.label = Set(dest_label.clone());
+                    active.edition = Set(dest_edition);
+                    if let Some(rm) = routing_mode_override {
+                        active.routing_mode = Set(rm.as_str().to_string());
+                    }
+                    if let Some(rb) = routed_by_override {
+                        active.routed_by_rule_id = Set(rb.map(RoutingRuleId::as_i64));
+                    }
+                    active.updated_at = Set(now);
+                    active.update(tx).await?;
+
+                    if let Some(tids) = clean_tags {
+                        version_target_tags::Entity::delete_many()
+                            .filter(version_target_tags::Column::VersionTargetId.eq(target_id))
+                            .exec(tx)
+                            .await?;
+                        if !tids.is_empty() {
+                            let tag_models: Vec<version_target_tags::ActiveModel> = tids
+                                .into_iter()
+                                .map(|tid| version_target_tags::ActiveModel {
+                                    version_target_id: Set(target_id),
+                                    tag_id: Set(tid.as_i64()),
+                                })
+                                .collect();
+                            version_target_tags::Entity::insert_many(tag_models)
+                                .exec(tx)
+                                .await?;
+                        }
+                    }
+
+                    for (file_id, new_rel) in updated_rel_paths {
+                        if let Some(f) = media_files::Entity::find_by_id(file_id).one(tx).await? {
+                            let mut af: media_files::ActiveModel = f.into();
+                            af.relative_path = Set(new_rel);
+                            af.update(tx).await?;
+                        }
+                    }
+
+                    recompute_target_rollups(
+                        tx,
+                        VersionTargetId::new(target_id),
+                        profile.as_ref(),
+                        Some(ruleset.as_ref()),
+                    )
+                    .await?;
+
+                    // Record activity history.
+                    let details = serde_json::json!({
+                        "old_library_id": old_library_id.as_i64(),
+                        "new_library_id": dest_lib_id,
+                        "old_root_folder_id": old_root_folder_id.as_i64(),
+                        "new_root_folder_id": dest_rf_id,
+                        "old_folder_path": old_folder_path_c,
+                        "new_folder_path": dest_folder_path,
+                        "label": dest_label,
+                        "files_moved": files_moved,
+                        "replaced_target_id": replaced_id.map(VersionTargetId::as_i64),
+                        "routed_by_rule_id": routed_by_override.flatten().map(RoutingRuleId::as_i64),
+                    });
+                    activity_history::ActiveModel {
+                        media_item_id: Set(Some(item_id)),
+                        version_target_id: Set(Some(target_id)),
+                        episode_id: Set(None),
+                        event_type: Set("relocated".to_string()),
+                        source_title: Set(dest_label.clone()),
+                        quality: Set(None),
+                        details_json: Set(details.to_string()),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    // Enqueue dual media-server refresh outbox events with distinct dedup keys.
+                    let old_payload = serde_json::json!({
+                        "event": "delete",
+                        "library_id": old_library_id,
+                        "media_item_id": item_id,
+                        "version_target_id": target_id,
+                        "path": old_abs_dir_str,
+                    });
+                    let old_dedup = hash_dedup_key("ms_refresh:delete", &old_abs_dir_str);
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                            dedup_key: Some(old_dedup),
+                            payload: old_payload,
+                        },
+                    )
+                    .await?;
+
+                    let new_payload = serde_json::json!({
+                        "event": "import",
+                        "library_id": LibraryId::new(dest_lib_id),
+                        "media_item_id": item_id,
+                        "version_target_id": target_id,
+                        "path": new_abs_dir_str,
+                    });
+                    let new_dedup = hash_dedup_key("ms_refresh:import", &new_abs_dir_str);
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                            dedup_key: Some(new_dedup),
+                            payload: new_payload,
+                        },
+                    )
+                    .await?;
+
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await;
+
+        if let Err(err) = tx_res {
+            if !transferred_pairs.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (src, dst) in transferred_pairs.iter().rev() {
+                        if dst.exists() && !src.exists() {
+                            let _ = atomic_transfer_file(dst, src, TransferMode::Move, None);
+                        }
+                    }
+                })
+                .await;
+            }
+            return Err(err);
+        }
+
+        // 4. Post-commit cleanup: retire replaced sibling files & prune empty directories.
+        let recycle_bin_opt = cfg
+            .recycle_bin_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let old_dir_cleanup = old_target_dir.clone();
+        let old_root_cleanup = old_root_pb.clone();
+        let moved_any = files_moved > 0;
+
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some((rep_model, rep_rf, rep_files)) = replaced_target {
+                let rep_root = PathBuf::from(&rep_rf.path);
+                if let Ok(rep_dir) = resolve_target_dir(&rep_root, &rep_model.folder_path) {
+                    let rep_standalone = rep_dir.is_file();
+                    for rf in rep_files {
+                        let abs = if rep_standalone {
+                            rep_dir.clone()
+                        } else {
+                            rep_dir.join(&rf.relative_path)
+                        };
+                        if abs.exists() && ensure_within_root(&rep_root, &abs).is_ok() {
+                            let sidecars = collect_matching_sidecars(&abs);
+                            if let Some(ref rb) = recycle_bin_opt {
+                                let _ = move_to_recycle_bin(&abs, &rep_root, rb);
+                                for sc in sidecars {
+                                    let _ = move_to_recycle_bin(&sc, &rep_root, rb);
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&abs);
+                                for sc in sidecars {
+                                    let _ = std::fs::remove_file(&sc);
+                                }
+                            }
+                        }
+                    }
+                    if !rep_standalone {
+                        let _ = prune_empty_dirs_up_to(&rep_dir, &rep_root);
+                    }
+                }
+            }
+            if moved_any && old_dir_cleanup.is_dir() {
+                let _ = prune_empty_dirs_up_to(&old_dir_cleanup, &old_root_cleanup);
+            }
+        })
+        .await;
+
+        self.events.publish(DomainEvent::MediaUpdated {
+            media_item_id: MediaItemId::new(target.media_item_id),
+            reason: "target.relocated".to_string(),
+        });
+
+        Ok(MoveTargetResult {
+            version_target_id: req.version_target_id,
+            old_library_id,
+            new_library_id: req.dest_library_id,
+            old_root_folder_id,
+            new_root_folder_id: req.dest_root_folder_id,
+            old_folder_path,
+            new_folder_path: dest_folder_path,
+            label: dest_label,
+            files_moved,
+            replaced_target_id: replaced_id,
+        })
+    }
+}
+
+pub struct TargetMoveJobHandler;
+
+#[async_trait]
+impl JobHandler for TargetMoveJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<serde_json::Value>, anyhow::Error> {
+        let req: MoveTargetRequest = serde_json::from_value(ctx.payload.clone())
+            .map_err(|e| anyhow::anyhow!("Invalid target_move payload: {e}"))?;
+
+        let _ = ctx
+            .report_progress(
+                0,
+                1,
+                Some(format!(
+                    "Moving version target {}...",
+                    req.version_target_id.as_i64()
+                )),
+            )
+            .await;
+
+        let result = ctx
+            .runtime
+            .targets
+            .move_target(req, ctx.cancel.clone())
+            .await?;
+
+        let _ = ctx
+            .report_progress(
+                1,
+                1,
+                Some(format!(
+                    "Moved version target {} ({} files)",
+                    result.version_target_id.as_i64(),
+                    result.files_moved
+                )),
+            )
+            .await;
+
+        Ok(Some(serde_json::to_value(result)?))
+    }
+}
+

@@ -123,7 +123,7 @@ function setViewMode(mode: ViewMode): void {
 
 function openCard(card: BrowseTargetCardResponse): void {
   if (isDesktopViewport.value) {
-    void router.push(`/media/${card.media_item_id}`);
+    void router.push(`/media/${card.media_item_id}?target=${card.version_target_id}`);
     return;
   }
   inspectedCard.value = card;
@@ -152,6 +152,12 @@ const currentLibrary = computed(() =>
 const profileNames = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {};
   for (const p of profiles.value) map[String(p.id)] = p.name;
+  return map;
+});
+
+const libraryNames = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const l of shell.libraries) map[String(l.id)] = l.name;
   return map;
 });
 
@@ -222,6 +228,12 @@ function cardStatusLabel(c: BrowseTargetCardResponse): string {
 
 function cardVersions(c: BrowseTargetCardResponse): ObiVersionChip[] {
   const chips: ObiVersionChip[] = [];
+  if (!props.libraryId) {
+    const libName = libraryNames.value[String(c.library_id)];
+    if (libName) {
+      chips.push({ label: libName });
+    }
+  }
   if (c.best_resolution) {
     chips.push({
       label: c.best_hdr ? `${c.best_resolution} ${c.best_hdr}` : c.best_resolution,
@@ -230,7 +242,12 @@ function cardVersions(c: BrowseTargetCardResponse): ObiVersionChip[] {
   } else if (c.monitored) {
     chips.push({ label: 'Wanted', tone: 'err' });
   }
-  if (c.label && c.label.toLowerCase() !== 'default') {
+  if (
+    c.label &&
+    c.label.toLowerCase() !== 'default' &&
+    (!libraryNames.value[String(c.library_id)] ||
+      c.label.toLowerCase() !== libraryNames.value[String(c.library_id)]?.toLowerCase())
+  ) {
     chips.push({ label: c.label });
   }
   return chips;
@@ -925,6 +942,12 @@ onMounted(async () => {
               </span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
+              <span
+                v-if="!libraryId && libraryNames[String(card.library_id)]"
+                class="px-1.5 py-0.5 border border-accent/40 bg-accent-soft text-accent rounded-chip truncate max-w-[140px]"
+              >
+                {{ libraryNames[String(card.library_id)] }}
+              </span>
               <span class="px-1.5 py-0.5 border border-border bg-bg rounded-chip uppercase">
                 {{ card.media_type }}
               </span>
@@ -1149,7 +1172,7 @@ onMounted(async () => {
               </td>
               <td class="px-3.5 py-2 text-right" @click.stop>
                 <RouterLink
-                  :to="`/media/${card.media_item_id}`"
+                  :to="`/media/${card.media_item_id}?target=${card.version_target_id}`"
                   class="inline-flex h-7 items-center border border-border bg-bg px-2.5 text-[11px] font-medium text-fg hover:border-border-strong rounded-ui"
                 >
                   Details
@@ -1171,6 +1194,9 @@ onMounted(async () => {
           <div class="min-w-0 flex-1 space-y-0.5">
             <div class="truncate text-xs font-semibold text-fg">{{ card.title }}</div>
             <div class="font-mono text-[10px] text-muted tabular-nums">
+              <template v-if="!libraryId && libraryNames[String(card.library_id)]">
+                {{ libraryNames[String(card.library_id)] }} ·
+              </template>
               {{ card.year || '—' }} · {{ card.best_resolution || cardStatusLabel(card) }} ·
               {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : '0 B' }}
             </div>

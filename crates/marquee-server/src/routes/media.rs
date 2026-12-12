@@ -15,24 +15,26 @@ use marquee_core::{
     AnimeMappingQuery, AnimeMappingView, BulkUpdateTargetsInput, CollectionDetail,
     CollectionPartView, CollectionSummary, CreateVersionTargetInput, EnqueueJobRequest,
     EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, JOB_COLLECTION_SYNC,
-    JOB_LIBRARY_RESCAN, JOB_TARGET_SEARCH, LookupResultView, MediaAliasView, MediaCatalogFilter,
-    MediaFileView, MediaItemDetail, MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView,
-    SeriesDetailsView, TargetEpisodeView, TargetListFilter, UnmatchedFileView, UnmatchedItemView,
-    UnmatchedSummaryView, UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput,
-    UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
-    UpsertSeasonInput, UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
+    JOB_LIBRARY_RESCAN, JOB_TARGET_MOVE, JOB_TARGET_SEARCH, LookupResultView, MediaAliasView,
+    MediaCatalogFilter, MediaFileView, MediaItemDetail, MediaItemSummary, MoveTargetRequest,
+    MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView, TargetEpisodeView,
+    TargetListFilter, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
+    UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput, UpsertCollectionInput,
+    UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,
+    UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
     AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,
     LibraryId, MediaFileId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset,
-    QualityProfileId, QueueClass, RootFolderId, SeasonId, SeriesType, SourceKind, TagId,
-    VersionTargetId,
+    QualityProfileId, QueueClass, RootFolderId, RoutingMode, RoutingRuleId, SeasonId, SeriesType,
+    SourceKind, TagId, VersionTargetId,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
 use crate::routes::jobs::AsyncJobAcceptedResponse;
+use crate::routes::routing::{MoveCollisionActionBody, RoutingSuggestionResponse};
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -417,6 +419,8 @@ pub struct VersionTargetSummaryResponse {
     pub best_resolution: Option<String>,
     pub best_hdr: Option<String>,
     pub cutoff_met: bool,
+    pub routing_mode: RoutingMode,
+    pub routed_by_rule_id: Option<RoutingRuleId>,
     pub tag_ids: Vec<TagId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -446,6 +450,8 @@ impl From<VersionTargetSummary> for VersionTargetSummaryResponse {
             best_resolution: v.best_resolution,
             best_hdr: v.best_hdr,
             cutoff_met: v.cutoff_met,
+            routing_mode: v.routing_mode,
+            routed_by_rule_id: v.routed_by_rule_id,
             tag_ids: v.tag_ids,
             created_at: v.created_at,
             updated_at: v.updated_at,
@@ -534,6 +540,8 @@ pub struct VersionTargetDetailResponse {
     pub summary: VersionTargetSummaryResponse,
     pub files: Vec<MediaFileResponse>,
     pub episodes: Vec<TargetEpisodeResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_suggestion: Option<RoutingSuggestionResponse>,
 }
 
 impl From<VersionTargetDetail> for VersionTargetDetailResponse {
@@ -542,6 +550,7 @@ impl From<VersionTargetDetail> for VersionTargetDetailResponse {
             summary: v.summary.into(),
             files: v.files.into_iter().map(Into::into).collect(),
             episodes: v.episodes.into_iter().map(Into::into).collect(),
+            routing_suggestion: v.routing_suggestion.map(Into::into),
         }
     }
 }
@@ -572,6 +581,10 @@ pub struct CreateTargetBody {
     /// When true and the created target is monitored, enqueues a background `target_search` job.
     #[serde(default)]
     pub search_on_add: bool,
+    #[serde(default)]
+    pub routing_mode: Option<RoutingMode>,
+    #[serde(default)]
+    pub routed_by_rule_id: Option<RoutingRuleId>,
 }
 
 fn default_target_label() -> String {
@@ -603,6 +616,30 @@ pub struct UpdateTargetBody {
     pub minimum_availability: Option<MinimumAvailability>,
     pub use_season_folders: Option<bool>,
     pub tag_ids: Option<Vec<TagId>>,
+    pub routing_mode: Option<RoutingMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<RoutingRuleId>)]
+    pub routed_by_rule_id: Option<Option<RoutingRuleId>>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MoveTargetBody {
+    pub dest_library_id: LibraryId,
+    pub dest_root_folder_id: RootFolderId,
+    pub dest_folder_path: Option<String>,
+    pub new_label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub new_edition: Option<Option<String>>,
+    pub new_tag_ids: Option<Vec<TagId>>,
+    #[serde(default = "default_true")]
+    pub move_files: bool,
+    #[serde(default)]
+    pub collision_action: MoveCollisionActionBody,
+    pub routing_mode: Option<RoutingMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<RoutingRuleId>)]
+    pub routed_by_rule_id: Option<Option<RoutingRuleId>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1281,22 +1318,26 @@ async fn create_target(
     let target = state
         .runtime
         .targets
-        .create_target(CreateVersionTargetInput {
-            media_item_id: MediaItemId::new(id),
-            library_id: body.library_id,
-            root_folder_id: body.root_folder_id,
-            label: body.label,
-            folder_path: body.folder_path,
-            quality_profile_id: body.quality_profile_id,
-            monitored: body.monitored,
-            monitor_preset: body.monitor_preset,
-            edition: body.edition,
-            minimum_availability: body.minimum_availability,
-            use_season_folders: body.use_season_folders,
-            source_kind: body.source_kind,
-            tag_ids: body.tag_ids,
-            inherit_library_defaults: body.inherit_library_defaults,
-        })
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: MediaItemId::new(id),
+                library_id: body.library_id,
+                root_folder_id: body.root_folder_id,
+                label: body.label,
+                folder_path: body.folder_path,
+                quality_profile_id: body.quality_profile_id,
+                monitored: body.monitored,
+                monitor_preset: body.monitor_preset,
+                edition: body.edition,
+                minimum_availability: body.minimum_availability,
+                use_season_folders: body.use_season_folders,
+                source_kind: body.source_kind,
+                tag_ids: body.tag_ids,
+                inherit_library_defaults: body.inherit_library_defaults,
+            },
+            body.routing_mode.unwrap_or(RoutingMode::Auto),
+            body.routed_by_rule_id,
+        )
         .await?;
 
     if body.search_on_add && target.summary.monitored {
@@ -1467,10 +1508,77 @@ async fn update_target(
                 minimum_availability: body.minimum_availability,
                 use_season_folders: body.use_season_folders,
                 tag_ids: body.tag_ids,
+                routing_mode: body.routing_mode,
+                routed_by_rule_id: body.routed_by_rule_id,
             },
         )
         .await?;
     Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/targets/{id}/move",
+    tag = "Targets",
+    params(("id" = VersionTargetId, Path, description = "Version target ID")),
+    request_body = MoveTargetBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 202, description = "Target move job queued", body = AsyncJobAcceptedResponse),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn move_target(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<MoveTargetBody>,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    if matches!(
+        body.collision_action,
+        MoveCollisionActionBody::ReplaceExisting { .. }
+    ) {
+        principal.require_permission("library.delete")?;
+    }
+
+    let target_id = VersionTargetId::new(id);
+    // Ensure the target exists before enqueueing background work.
+    let _ = state.runtime.targets.get_target(target_id).await?;
+
+    let move_req = MoveTargetRequest {
+        version_target_id: target_id,
+        dest_library_id: body.dest_library_id,
+        dest_root_folder_id: body.dest_root_folder_id,
+        dest_folder_path: body.dest_folder_path,
+        new_label: body.new_label,
+        new_edition: body.new_edition,
+        new_tag_ids: body.new_tag_ids,
+        move_files: body.move_files,
+        collision_action: body.collision_action.into(),
+        routing_mode: body.routing_mode,
+        routed_by_rule_id: body.routed_by_rule_id,
+    };
+
+    let payload = serde_json::to_value(&move_req)
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("serialize target_move payload: {e}")))?;
+
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_TARGET_MOVE.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: Some(format!("target_move:{id}")),
+            priority: 10,
+            payload,
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -2058,6 +2166,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(list_targets))
         .routes(routes!(bulk_edit_targets))
         .routes(routes!(get_target, update_target, delete_target))
+        .routes(routes!(move_target))
         .routes(routes!(apply_target_monitor_preset))
         .routes(routes!(set_season_monitoring))
         .routes(routes!(set_episodes_monitoring))

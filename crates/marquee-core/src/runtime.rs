@@ -52,6 +52,9 @@ use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
 };
 use crate::read_models::ReadModelService;
+use crate::routing::{
+    JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
+};
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
     ScannerService,
@@ -61,7 +64,7 @@ use crate::settings::{
 };
 use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
 use crate::tags::TagService;
-use crate::targets::TargetService;
+use crate::targets::{JOB_TARGET_MOVE, TargetMoveJobHandler, TargetService};
 
 struct RecomputeProfileCutoffsHandler;
 
@@ -96,6 +99,7 @@ pub struct AppRuntime {
     pub tags: TagService,
     pub libraries: LibraryService,
     pub quality: QualityService,
+    pub routing: RoutingService,
     pub catalog: CatalogService,
     pub targets: TargetService,
     pub scanner: ScannerService,
@@ -160,13 +164,16 @@ impl AppRuntime {
             .with_config_store(config_store.clone());
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone());
+        let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let catalog = CatalogService::new(db.clone(), events.clone());
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),
             config_store.clone(),
             events.clone(),
-        );
+        )
+        .with_routing(routing.clone())
+        .with_jobs(jobs.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let http_resilience = HttpResilience::new();
@@ -187,7 +194,8 @@ impl AppRuntime {
             quality.clone(),
             events.clone(),
             ffprobe_semaphore.clone(),
-        );
+        )
+        .with_routing(routing.clone());
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -248,6 +256,11 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_CONFIG_BACKUP, Arc::new(ConfigBackupJobHandler));
         jobs.register_handler_sync(JOB_SESSION_CLEANUP, Arc::new(SessionCleanupJobHandler));
         jobs.register_handler_sync(JOB_AUDIT_LOG_PRUNING, Arc::new(AuditLogPruningJobHandler));
+        jobs.register_handler_sync(JOB_TARGET_MOVE, Arc::new(TargetMoveJobHandler));
+        jobs.register_handler_sync(
+            JOB_ROUTING_RECONCILE_APPLY,
+            Arc::new(RoutingReconcileApplyJobHandler),
+        );
 
         Self {
             db,
@@ -257,6 +270,7 @@ impl AppRuntime {
             tags,
             libraries,
             quality,
+            routing,
             catalog,
             targets,
             scanner,

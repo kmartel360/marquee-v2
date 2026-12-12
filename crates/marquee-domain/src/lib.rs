@@ -7,9 +7,16 @@ pub mod naming;
 pub mod parser;
 pub mod permissions;
 pub mod quality;
+pub mod routing;
 
 pub use download_state::{DownloadEvent, DownloadState};
 pub use enums::*;
 pub use error::{DomainError, InvalidTransitionError, ParseEnumError};
 pub use hygiene::{HygienePolicy, HygieneVerdict, default_blocked_extensions, inspect_file_paths, is_archive_extension};
 pub use ids::*;
+pub use routing::{
+    CollisionAssessment, EDITION_REGEX_MAX_LEN, EDITION_REGEX_SIZE_LIMIT, RoutingConditions,
+    RoutingEvalContext, RoutingEvaluationResult, RoutingRuleSpec, RuleEvaluationTrace,
+    SiblingTargetInfo, assess_target_collision, compile_edition_regex, evaluate_routing_rules,
+    normalize_resolution_token, profile_strict_resolutions,
+};

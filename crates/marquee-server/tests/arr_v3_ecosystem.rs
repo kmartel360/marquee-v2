@@ -12,11 +12,15 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use marquee_core::{
-    AppRuntime, CreateLibraryInput, ImportFileRequest, ImportMode, SetupRequest,
-    UpsertEpisodeInput, UpsertSeasonInput,
+    AppRuntime, CreateLibraryInput, CreateRoutingRuleInput, ImportFileRequest, ImportMode,
+    SetupRequest, UpsertEpisodeInput, UpsertSeasonInput,
 };
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::{MediaType, MinimumAvailability, MonitorPreset, ScanProfileMode, VersionTargetId};
+use marquee_domain::routing::RoutingConditions;
+use marquee_domain::{
+    ImportConflictPolicy, MediaType, MinimumAvailability, MonitorPreset, RoutingMode,
+    ScanProfileMode, VersionTargetId,
+};
 
 async fn boot_arr_env() -> (TempDir, Arc<AppRuntime>, axum::Router, String) {
     let (dir, runtime, app) = common::boot_test_env("arr_v3_ecosystem.sqlite").await;
@@ -615,4 +619,203 @@ async fn seerr_bazarr_maintainerr_library_scoped_multi_version_and_commands() {
         let (st, _) = arr_req(&app, Method::GET, endpoint, Some(&api_key), None).await;
         assert_eq!(st, StatusCode::OK, "Expected 200 OK for GET {endpoint}");
     }
+}
+
+#[tokio::test]
+async fn arr_v3_routing_precedence_scoped_vs_unified() {
+    let (dir, runtime, app, api_key) = boot_arr_env().await;
+
+    let std_dir = dir.path().join("movies-std");
+    let uhd_dir = dir.path().join("movies-uhd");
+    std::fs::create_dir_all(&std_dir).unwrap();
+    std::fs::create_dir_all(&uhd_dir).unwrap();
+
+    let std_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Standard Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![std_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let uhd_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "4K Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![uhd_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let uhd_rf = uhd_lib.root_folders[0].id;
+
+    let tag_soft = runtime.tags.create("uhd-soft").await.unwrap();
+    let tag_force = runtime.tags.create("uhd-force").await.unwrap();
+
+    let rule_soft = runtime
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Soft 4K Rule".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_soft.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let rule_force = runtime
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Forced Unified 4K Rule".to_string(),
+            priority: Some(20),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_force.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+
+    // 1. Library-scoped endpoint ALWAYS pins to the scoped library and ignores routing rules.
+    let scoped_url = format!("/arr/library/{}/api/v3/movie", std_lib.id.as_i64());
+    let (st, scoped_body) = arr_req(
+        &app,
+        Method::POST,
+        &scoped_url,
+        Some(&api_key),
+        Some(json!({
+            "title": "Scoped Pin Movie",
+            "year": 2024,
+            "tmdbId": 910001,
+            "monitored": true,
+            "tags": [tag_force.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let scoped_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(scoped_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(scoped_target.summary.library_id, std_lib.id);
+    assert_eq!(scoped_target.summary.routing_mode, RoutingMode::Pinned);
+    assert_eq!(scoped_target.summary.routed_by_rule_id, None);
+
+    // 2. Unified endpoint with explicit rootFolderPath & apply_to_unified_arr = false respects rootFolderPath.
+    let (st, explicit_body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Unified Explicit Root",
+            "year": 2024,
+            "tmdbId": 910002,
+            "monitored": true,
+            "rootFolderPath": std_dir.to_string_lossy(),
+            "tags": [tag_soft.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let explicit_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(explicit_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(explicit_target.summary.library_id, std_lib.id);
+    assert_eq!(explicit_target.summary.routing_mode, RoutingMode::Auto);
+    assert_eq!(explicit_target.summary.routed_by_rule_id, None);
+
+    // 3. Unified endpoint with omitted rootFolderPath routes via matching rule even when apply_to_unified_arr = false.
+    let (st, omitted_body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Unified Omitted Root",
+            "year": 2024,
+            "tmdbId": 910003,
+            "monitored": true,
+            "tags": [tag_soft.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let omitted_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(omitted_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(omitted_target.summary.library_id, uhd_lib.id);
+    assert_eq!(omitted_target.summary.routed_by_rule_id, Some(rule_soft.id));
+    assert_eq!(omitted_target.summary.label, "4K");
+
+    // 4. Unified endpoint with explicit rootFolderPath & apply_to_unified_arr = true overrides to the matched rule.
+    let (st, forced_body) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Unified Forced Override",
+            "year": 2024,
+            "tmdbId": 910004,
+            "monitored": true,
+            "rootFolderPath": std_dir.to_string_lossy(),
+            "tags": [tag_force.id.as_i64()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let forced_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(forced_body["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(forced_target.summary.library_id, uhd_lib.id);
+    assert_eq!(forced_target.summary.routed_by_rule_id, Some(rule_force.id));
+    assert_eq!(forced_target.summary.label, "4K");
 }

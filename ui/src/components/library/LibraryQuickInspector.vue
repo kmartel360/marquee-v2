@@ -20,6 +20,7 @@ import { getTarget, updateTarget, type VersionTargetDetailResponse } from '@/api
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
+import { useShellStore } from '@/stores/shell';
 
 const props = withDefaults(
   defineProps<{
@@ -37,6 +38,7 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
+const shell = useShellStore();
 const loading = ref(false);
 const media = ref<MediaItemDetailResponse | null>(null);
 const target = ref<VersionTargetDetailResponse | null>(null);
@@ -59,6 +61,11 @@ function targetStatusLabel(c: BrowseTargetCardResponse): string {
   if (c.file_count > 0) return 'Upgrade Wanted';
   return 'Missing';
 }
+
+const cardLibraryName = computed(() => {
+  if (!props.card) return null;
+  return shell.libraries.find((l) => String(l.id) === String(props.card?.library_id))?.name ?? null;
+});
 
 const primaryFile = computed(() => target.value?.files?.[0] ?? null);
 
@@ -196,6 +203,7 @@ watch(
         <div class="micro-label">Version Target</div>
         <SignalChainCard
           :label="card.label || 'Default'"
+          :library-name="cardLibraryName"
           :profile-name="card.quality_profile_id ? profileNames[String(card.quality_profile_id)] : null"
           :status="targetTone(card)"
           :status-label="targetStatusLabel(card)"
@@ -292,7 +300,7 @@ watch(
     <template #footer>
       <RouterLink
         v-if="card"
-        :to="`/media/${card.media_item_id}`"
+        :to="`/media/${card.media_item_id}?target=${card.version_target_id}`"
         class="inline-flex h-9 w-full items-center justify-center gap-1.5 bg-accent px-4 text-xs font-semibold text-accent-fg rounded-ui"
       >
         Open Full Details

@@ -1,0 +1,864 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use marquee_core::{
+    AppRuntime, CoreError, CreateLibraryInput, CreateRoutingRuleInput, CreateVersionTargetInput,
+    ImportFileRequest, ImportMode, MoveCollisionAction, MoveTargetRequest,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, ReconcilePreviewFilter, SaveQualityProfileInput, SecretKey,
+    UpdateVersionTargetInput, UpsertMovieInput, VersionsSettings,
+};
+use marquee_db::DbPools;
+use marquee_db::entities::{activity_history, outbox_events};
+use marquee_domain::naming::MediaManagementConfig;
+use marquee_domain::quality::QualityTierConfig;
+use marquee_domain::{
+    CollisionLevel, ExternalIdProvider, HdrMatchMode, ImportConflictPolicy, MediaType,
+    MinimumAvailability, MonitorPreset, ProfileMode, RoutingConditions, RoutingMode,
+    ScanProfileMode, SourceKind, VersionFolderLayout, VirtualMediaType,
+};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+async fn test_runtime() -> (TempDir, Arc<AppRuntime>) {
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("routing_phase3.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let rt = Arc::new(AppRuntime::new(db, key));
+
+    let mut cfg = MediaManagementConfig::preset_trash();
+    cfg.use_ffprobe = false;
+    cfg.use_hardlinks = false;
+    rt.importer
+        .update_media_management_config(cfg)
+        .await
+        .expect("configure media management");
+
+    (dir, rt)
+}
+
+async fn setup_two_movie_libraries(
+    rt: &AppRuntime,
+    dir: &TempDir,
+) -> (
+    marquee_core::LibraryView,
+    marquee_core::RootFolderView,
+    marquee_core::LibraryView,
+    marquee_core::RootFolderView,
+) {
+    let std_dir = dir.path().join("movies");
+    let uhd_dir = dir.path().join("movies-4k");
+    std::fs::create_dir_all(&std_dir).unwrap();
+    std::fs::create_dir_all(&uhd_dir).unwrap();
+
+    let std_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let std_rf = rt
+        .libraries
+        .add_root_folder(std_lib.id, &std_dir.to_string_lossy(), true)
+        .await
+        .unwrap();
+
+    let uhd_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "4K Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let uhd_rf = rt
+        .libraries
+        .add_root_folder(uhd_lib.id, &uhd_dir.to_string_lossy(), true)
+        .await
+        .unwrap();
+
+    (std_lib, std_rf, uhd_lib, uhd_rf)
+}
+
+async fn create_movie_item(rt: &AppRuntime, title: &str, tmdb_id: &str) -> marquee_core::MediaItemDetail {
+    rt.catalog
+        .upsert_movie(UpsertMovieInput {
+            title: title.to_string(),
+            year: Some(2021),
+            overview: None,
+            runtime_mins: Some(155),
+            status: Some("Released".to_string()),
+            content_rating: Some("PG-13".to_string()),
+            original_language: Some("en".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, tmdb_id.to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn routing_rule_crud_reorder_and_settings() {
+    let (dir, rt) = test_runtime().await;
+    let (_std_lib, _std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag_4k = rt.tags.create("4k-route").await.unwrap();
+    let tag_kids = rt.tags.create("kids-route").await.unwrap();
+
+    // Settings default to SharedFolder and persist updates.
+    let initial = rt.routing.get_settings().await.unwrap();
+    assert_eq!(initial.folder_layout, VersionFolderLayout::SharedFolder);
+    let updated_settings = rt
+        .routing
+        .update_settings(VersionsSettings {
+            folder_layout: VersionFolderLayout::SeparateFolders,
+            default_label_from_library: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_settings.folder_layout,
+        VersionFolderLayout::SeparateFolders
+    );
+
+    // Reject empty conditions.
+    let empty_err = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Empty".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: None,
+            conditions: RoutingConditions::default(),
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, CoreError::Validation { .. }));
+
+    // Create two rules and reorder them.
+    let r1 = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Rule A".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_4k.id],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let r2 = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Rule B".to_string(),
+            priority: Some(20),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_kids.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let reordered = rt.routing.reorder_rules(vec![r2.id, r1.id]).await.unwrap();
+    assert_eq!(reordered[0].id, r2.id);
+    assert_eq!(reordered[1].id, r1.id);
+    assert!(reordered[0].priority < reordered[1].priority);
+
+    rt.routing.delete_rule(r1.id).await.unwrap();
+    assert_eq!(rt.routing.list_rules().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn move_target_moves_files_sidecars_and_enqueues_dual_outbox() {
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let movie = create_movie_item(&rt, "Dune", "438631").await;
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Dune (2021)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Seed an owned video file + matching .srt sidecar in the source library.
+    let old_dir = std::path::Path::new(&std_rf.path).join("Dune (2021)");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let old_mkv = old_dir.join("Dune.2021.2160p.WEB-DL.mkv");
+    let old_srt = old_dir.join("Dune.2021.2160p.WEB-DL.en.srt");
+    std::fs::write(&old_mkv, b"fake-4k-video-bytes").unwrap();
+    std::fs::write(&old_srt, b"1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: target.summary.id,
+            relative_path: "Dune.2021.2160p.WEB-DL.mkv".to_string(),
+            size_bytes: 19,
+            part_number: None,
+            resolution: Some("2160p".to_string()),
+            video_codec: Some("x265".to_string()),
+            hdr_format: Some("HDR10".to_string()),
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: Some("WEB-DL".to_string()),
+            quality_tier: Some("WEBDL-2160p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let res = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: Some("4K".to_string()),
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.new_library_id, uhd_lib.id);
+    assert_eq!(res.new_root_folder_id, uhd_rf.id);
+    assert_eq!(res.files_moved, 1);
+
+    let new_dir = std::path::Path::new(&uhd_rf.path).join("Dune (2021)");
+    assert!(new_dir.join("Dune.2021.2160p.WEB-DL.mkv").exists());
+    assert!(new_dir.join("Dune.2021.2160p.WEB-DL.en.srt").exists());
+    assert!(!old_mkv.exists());
+    assert!(!old_dir.exists(), "empty old folder should be pruned");
+
+    // Verify activity_history 'relocated' event and dual outbox_events.
+    let conn = rt.db.read().conn();
+    let hist = activity_history::Entity::find()
+        .filter(activity_history::Column::VersionTargetId.eq(target.summary.id.as_i64()))
+        .filter(activity_history::Column::EventType.eq("relocated"))
+        .all(conn)
+        .await
+        .unwrap();
+    assert_eq!(hist.len(), 1);
+
+    let outbox = outbox_events::Entity::find()
+        .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_MEDIA_SERVER_REFRESH))
+        .all(conn)
+        .await
+        .unwrap();
+    assert_eq!(outbox.len(), 2, "expected distinct delete + import outbox refresh events");
+    let events: Vec<String> = outbox
+        .iter()
+        .filter_map(|e| {
+            serde_json::from_str::<serde_json::Value>(&e.payload_json)
+                .ok()
+                .and_then(|v| v.get("event")?.as_str().map(str::to_string))
+        })
+        .collect();
+    assert!(events.contains(&"delete".to_string()));
+    assert!(events.contains(&"import".to_string()));
+}
+
+#[tokio::test]
+async fn move_target_collision_policies_fail_keep_both_and_replace_existing() {
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let recycle_dir = dir.path().join("recycle");
+    std::fs::create_dir_all(&recycle_dir).unwrap();
+
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.recycle_bin_path = Some(recycle_dir.to_string_lossy().to_string());
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let movie = create_movie_item(&rt, "Blade Runner 2049", "335984").await;
+
+    // Existing sibling in 4K library with its own file.
+    let existing_4k = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: uhd_lib.id,
+            root_folder_id: uhd_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let uhd_movie_dir = std::path::Path::new(&uhd_rf.path).join("Blade Runner 2049 (2017)");
+    std::fs::create_dir_all(&uhd_movie_dir).unwrap();
+    std::fs::write(uhd_movie_dir.join("movie.mkv"), b"existing-4k-copy").unwrap();
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: existing_4k.summary.id,
+            relative_path: "movie.mkv".to_string(),
+            size_bytes: 16,
+            part_number: None,
+            resolution: Some("2160p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Incoming target in Standard library with the same filename.
+    let incoming = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let std_movie_dir = std::path::Path::new(&std_rf.path).join("Blade Runner 2049 (2017)");
+    std::fs::create_dir_all(&std_movie_dir).unwrap();
+    std::fs::write(std_movie_dir.join("movie.mkv"), b"incoming-copy").unwrap();
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: incoming.summary.id,
+            relative_path: "movie.mkv".to_string(),
+            size_bytes: 13,
+            part_number: None,
+            resolution: Some("2160p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. Fail policy rejects collision.
+    let err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: incoming.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+
+    // 2. KeepBoth disambiguates label + filename without clobbering existing sibling's file.
+    let keep_res = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: incoming.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::KeepBoth,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(keep_res.label, "Default");
+    assert_eq!(
+        std::fs::read(uhd_movie_dir.join("movie.mkv")).unwrap(),
+        b"existing-4k-copy"
+    );
+    let moved_detail = rt.targets.get_target(incoming.summary.id).await.unwrap();
+    assert_ne!(moved_detail.files[0].relative_path, "movie.mkv");
+
+    // 3. ReplaceExisting atomically deletes the replaced sibling and recycles its file post-commit.
+    let third = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Remux".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let rep_res = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: third.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: existing_4k.summary.id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_res.replaced_target_id, Some(existing_4k.summary.id));
+    assert!(rt.targets.get_target(existing_4k.summary.id).await.is_err());
+    assert!(
+        !uhd_movie_dir.join("movie.mkv").exists(),
+        "replaced sibling's file should be moved to recycle bin post-commit"
+    );
+}
+
+#[tokio::test]
+async fn update_target_retag_produces_routing_suggestion_and_auto_move() {
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag_4k = rt.tags.create("4k-tag").await.unwrap();
+    let tag_auto = rt.tags.create("auto-move-tag").await.unwrap();
+    let movie = create_movie_item(&rt, "Interstellar", "157336").await;
+
+    let rule_suggest = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Suggest 4K".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_4k.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let _rule_auto = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Auto-move 4K".to_string(),
+            priority: Some(20),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: None,
+            conditions: RoutingConditions {
+                tag_ids: vec![tag_auto.id],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: true,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Interstellar (2014)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Retagging with tag_4k returns a suggestion without auto-moving.
+    let updated = rt
+        .targets
+        .update_target(
+            target.summary.id,
+            UpdateVersionTargetInput {
+                tag_ids: Some(vec![tag_4k.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let suggestion = updated
+        .routing_suggestion
+        .expect("expected routing_suggestion");
+    assert_eq!(suggestion.matched_rule_id, rule_suggest.id);
+    assert_eq!(suggestion.dest_library_id, uhd_lib.id);
+    assert_eq!(suggestion.collision_level, CollisionLevel::None);
+    assert!(suggestion.auto_move_job_id.is_none());
+
+    // Retagging with tag_auto enqueues a JOB_TARGET_MOVE automatically.
+    let updated_auto = rt
+        .targets
+        .update_target(
+            target.summary.id,
+            UpdateVersionTargetInput {
+                tag_ids: Some(vec![tag_auto.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let auto_sug = updated_auto
+        .routing_suggestion
+        .expect("expected auto-move routing_suggestion");
+    assert!(auto_sug.auto_move_job_id.is_some());
+
+    // Pinned targets never receive routing suggestions.
+    let pinned_updated = rt
+        .targets
+        .update_target(
+            target.summary.id,
+            UpdateVersionTargetInput {
+                routing_mode: Some(RoutingMode::Pinned),
+                tag_ids: Some(vec![tag_4k.id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pinned_updated.routing_suggestion.is_none());
+}
+
+#[tokio::test]
+async fn import_file_single_hop_relocation_and_preview_reconcile() {
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let movie = create_movie_item(&rt, "Arrival", "329865").await;
+
+    let prof_any = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Any Movie".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "WEBDL-2160p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    // Create a 4K HDR routing rule with relocate_on_import = true.
+    let uhd_rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "4K HDR -> 4K Movies".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                resolutions: vec!["2160p".to_string()],
+                hdr_mode: HdrMatchMode::HdrOnly,
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    // Target starts in Standard Movies library with routing_mode = Auto.
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Arrival (2016)".to_string(),
+            quality_profile_id: Some(prof_any.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Import a 2160p HDR10 file -> should relocate directly into 4K Movies in one hop.
+    let dl_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let src_file = dl_dir.join("Arrival.2016.2160p.WEB-DL.HDR10.x265-GRP.mkv");
+    std::fs::write(&src_file, b"arrival-4k-hdr10-bytes").unwrap();
+
+    rt.importer
+        .import_file(ImportFileRequest {
+            version_target_id: target.summary.id,
+            source_path: src_file.clone(),
+            source_title: Some("Arrival.2016.2160p.WEB-DL.HDR10.x265-GRP".to_string()),
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    let relocated = rt.targets.get_target(target.summary.id).await.unwrap();
+    assert_eq!(relocated.summary.library_id, uhd_lib.id);
+    assert_eq!(relocated.summary.root_folder_id, uhd_rf.id);
+    assert_eq!(relocated.summary.routed_by_rule_id, Some(uhd_rule.id));
+    assert_eq!(relocated.files.len(), 1);
+    let expected_dest = std::path::Path::new(&uhd_rf.path)
+        .join("Arrival (2016)")
+        .join(&relocated.files[0].relative_path);
+    assert!(expected_dest.exists());
+
+    // Now test preview_reconcile with a drifted second movie in Standard Movies (auto vs pinned).
+    let movie2 = create_movie_item(&rt, "Mad Max Fury Road", "76341").await;
+    let drifted = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie2.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Mad Max Fury Road (2015)".to_string(),
+            quality_profile_id: Some(prof_any.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: drifted.summary.id,
+            relative_path: "madmax.mkv".to_string(),
+            size_bytes: 100,
+            part_number: None,
+            resolution: Some("2160p".to_string()),
+            video_codec: Some("x265".to_string()),
+            hdr_format: Some("DV HDR10".to_string()),
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let preview = rt
+        .routing
+        .preview_reconcile(ReconcilePreviewFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].version_target_id, drifted.summary.id);
+    assert_eq!(preview[0].dest_library_id, uhd_lib.id);
+    assert_eq!(preview[0].collision.level, CollisionLevel::None);
+}

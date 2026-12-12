@@ -210,6 +210,48 @@ define_str_enum!(OutboxState, "outbox_state" {
     Dead => "dead",
 });
 
+define_str_enum!(RoutingMode, "routing_mode" {
+    Auto => "auto",
+    Pinned => "pinned",
+});
+
+define_str_enum!(ImportConflictPolicy, "import_conflict_policy" {
+    WarnKeepCurrent => "warn_keep_current",
+    KeepBothDisambiguate => "keep_both_disambiguate",
+    ReplaceExisting => "replace_existing",
+});
+
+define_str_enum!(RoutingStage, "routing_stage" {
+    Add => "add",
+    Import => "import",
+    Retag => "retag",
+    Reconcile => "reconcile",
+});
+
+define_str_enum!(HdrMatchMode, "hdr_match_mode" {
+    Any => "any",
+    HdrOnly => "hdr_only",
+    SdrOnly => "sdr_only",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for HdrMatchMode {
+    fn default() -> Self {
+        Self::Any
+    }
+}
+
+define_str_enum!(VersionFolderLayout, "version_folder_layout" {
+    SharedFolder => "shared_folder",
+    SeparateFolders => "separate_folders",
+});
+
+define_str_enum!(CollisionLevel, "collision_level" {
+    None => "none",
+    LibrarySibling => "library_sibling",
+    PathOrLabelCollision => "path_or_label_collision",
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

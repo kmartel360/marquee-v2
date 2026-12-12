@@ -1502,3 +1502,279 @@ async fn standalone_movie_organize_and_minimum_free_space_guard() {
     }
 }
 
+#[tokio::test]
+async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() {
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+
+    let movies_root = dir.path().join("movies_shared");
+    let downloads = dir.path().join("downloads_shared");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.use_ffprobe = false;
+    cfg.rename_movies = false;
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Shared Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Inception".to_string(),
+            year: Some(2010),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(148),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "27205".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let vt_1080 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "1080p".to_string(),
+            folder_path: "Inception (2010)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let vt_4k = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "4K HDR".to_string(),
+            folder_path: "Inception (2010)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let src_1080 = downloads.join("Inception.2010.1080p.BluRay.x264-GRP.mkv");
+    let src_4k = downloads.join("Inception.2010.2160p.UHD.BluRay.REMUX.DV.HDR10-GRP.mkv");
+    std::fs::write(&src_1080, b"1080p-bytes").unwrap();
+    std::fs::write(&src_4k, b"4k-hdr-bytes-longer").unwrap();
+
+    let imp_1080 = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_1080,
+            version_target_id: vt_1080.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Move,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    let imp_4k = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_4k,
+            version_target_id: vt_4k.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Move,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    // Rescan both sibling targets sharing "Inception (2010)".
+    let rep_1080 = rt
+        .scanner
+        .scan_target(
+            vt_1080.summary.id,
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let rep_4k = rt
+        .scanner
+        .scan_target(
+            vt_4k.summary.id,
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(rep_1080.files_scanned, 1);
+    assert_eq!(rep_1080.files_added, 0);
+    assert_eq!(rep_4k.files_scanned, 1);
+    assert_eq!(rep_4k.files_added, 0);
+
+    let after_1080 = rt.targets.get_target(vt_1080.summary.id).await.unwrap();
+    let after_4k = rt.targets.get_target(vt_4k.summary.id).await.unwrap();
+    assert_eq!(after_1080.files.len(), 1);
+    assert_eq!(after_1080.files[0].relative_path, imp_1080.relative_path);
+    assert_eq!(after_4k.files.len(), 1);
+    assert_eq!(after_4k.files[0].relative_path, imp_4k.relative_path);
+}
+
+#[tokio::test]
+async fn routing_rule_blocks_standalone_root_folder_delete_and_counts_tag_usage() {
+    use chrono::Utc;
+    use marquee_db::entities::{library_routing_rule_tags, library_routing_rules};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (dir, rt) = test_runtime().await;
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+    let root = dir.path().join("movies_routed");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Routed Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = mov_lib.root_folders[0].id;
+    let tag = rt.tags.create("kids").await.unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let rule_id = rt
+        .db
+        .write_tx(|tx| {
+            let lib_raw = mov_lib.id.as_i64();
+            let rf_raw = rf_id.as_i64();
+            let tag_raw = tag.id.as_i64();
+            Box::pin(async move {
+                let rule = library_routing_rules::ActiveModel {
+                    name: Set("Kids Rule".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    media_type: Set("movie".to_string()),
+                    target_library_id: Set(lib_raw),
+                    target_root_folder_id: Set(rf_raw),
+                    default_label: Set(Some("Kids".to_string())),
+                    conditions_json: Set("{}".to_string()),
+                    relocate_on_import: Set(false),
+                    auto_move_on_retag: Set(false),
+                    import_conflict_policy: Set("warn_keep_current".to_string()),
+                    apply_to_unified_arr: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                library_routing_rule_tags::ActiveModel {
+                    rule_id: Set(rule.id),
+                    tag_id: Set(tag_raw),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(rule.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    // TagService must report routing_rules = 1 in list() and total_usages = 1.
+    let listed = rt.tags.list().await.unwrap();
+    let kids = listed.iter().find(|t| t.id == tag.id).unwrap();
+    assert_eq!(kids.routing_rules, 1);
+    assert_eq!(kids.total_usages, 1);
+
+    // Deleting the standalone root folder while referenced by a routing rule must fail with 409 Conflict.
+    let del_err = rt.libraries.delete_root_folder(rf_id).await;
+    assert!(
+        matches!(del_err, Err(CoreError::Conflict(ref msg)) if msg.contains("routing rule")),
+        "expected Conflict mentioning routing rule, got {del_err:?}"
+    );
+
+    // Deleting the routing rule clears the tag usage and unblocks delete_root_folder.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                library_routing_rules::Entity::delete_by_id(rule_id)
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+
+    let listed_after = rt.tags.list().await.unwrap();
+    let kids_after = listed_after.iter().find(|t| t.id == tag.id).unwrap();
+    assert_eq!(kids_after.routing_rules, 0);
+    assert_eq!(kids_after.total_usages, 0);
+
+    rt.libraries.delete_root_folder(rf_id).await.unwrap();
+}
+

@@ -15,6 +15,11 @@ export type MinimumAvailability = Schema<'MinimumAvailability'>;
 export type SetSeasonMonitoringBody = Schema<'SetSeasonMonitoringBody'>;
 export type SetEpisodesMonitoringBody = Schema<'SetEpisodesMonitoringBody'>;
 export type BulkEditTargetsBody = Schema<'BulkEditTargetsBody'>;
+export type MoveTargetBody = Schema<'MoveTargetBody'>;
+export type MoveCollisionActionBody = Schema<'MoveCollisionActionBody'>;
+export type RoutingSuggestionResponse = Schema<'RoutingSuggestionResponse'>;
+export type RoutingMode = Schema<'RoutingMode'>;
+export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 
 export type TargetListQuery = NonNullable<QueryParams<Operation<'/api/v1/targets', 'get'>>>;
 
@@ -72,4 +77,9 @@ export function setEpisodesMonitoring(body: SetEpisodesMonitoringBody): Promise<
 
 export function bulkEditTargets(body: BulkEditTargetsBody): Promise<VersionTargetSummaryResponse[]> {
   return api.post('/api/v1/targets/bulk-edit', { body });
+}
+
+/** Moves a version target (and optionally its files/sidecars) to another library/root folder via background job. */
+export function moveTarget(id: string, body: MoveTargetBody): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/targets/{id}/move', { path: { id }, body });
 }

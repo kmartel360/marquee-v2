@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { AlertCircle, CheckCircle2, History, Loader2, Search } from 'lucide-vue-next';
+import { AlertCircle, CheckCircle2, History, Loader2, Search, Sparkles } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
 import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
 import MediaHero from '@/components/media/MediaHero.vue';
 import MediaMetadataRail from '@/components/media/MediaMetadataRail.vue';
+import MoveTargetModal from '@/components/media/MoveTargetModal.vue';
 import OrganizeRenameDrawer from '@/components/media/OrganizeRenameDrawer.vue';
 import OwnedFilesLedger from '@/components/media/OwnedFilesLedger.vue';
 import SeasonEpisodeAccordion from '@/components/media/SeasonEpisodeAccordion.vue';
@@ -30,11 +31,13 @@ import {
 } from '@/api/media';
 import { getMediaManagementConfig } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import type { RoutingSuggestionResponse } from '@/api/routing';
 import { listTags, type TagResponse } from '@/api/tags';
 import {
   deleteTarget,
   getTarget,
   listTargets,
+  updateTarget,
   type VersionTargetDetailResponse,
 } from '@/api/targets';
 import { useSseEvent } from '@/composables/useSseEvent';
@@ -89,8 +92,9 @@ const fixMatchError = ref('');
 // Per-item activity history
 const itemHistory = ref<ActivityHistoryResponse[]>([]);
 
-// Delete entire title from library
+// Delete title / library copy
 const deleteMediaOpen = ref(false);
+const deleteMediaScope = ref<'active_target' | 'all_libraries'>('all_libraries');
 const deleteMediaFiles = ref(false);
 const deleteMediaExclusion = ref(false);
 const deletingMedia = ref(false);
@@ -103,7 +107,53 @@ const removingTarget = ref(false);
 const removeError = ref<string | null>(null);
 
 const canManage = computed(() => auth.hasPermission('library.manage'));
+const canDelete = computed(() => auth.hasPermission('library.delete'));
 const effectiveReadOnly = computed(() => auth.readOnlyMode || readOnlyMode.value);
+
+// Move Target modal & non-blocking routing suggestion banner
+const moveModalOpen = ref(false);
+const moveTargetId = ref<string | null>(null);
+const moveInitialSuggestion = ref<RoutingSuggestionResponse | null>(null);
+const pendingSuggestion = ref<{ targetId: string; suggestion: RoutingSuggestionResponse } | null>(null);
+const pinningSuggestion = ref(false);
+
+const moveTargetObj = computed(
+  () => targets.value.find((t) => String(t.summary.id) === moveTargetId.value) ?? null,
+);
+
+function openMoveModal(targetId: string, suggestion: RoutingSuggestionResponse | null = null): void {
+  moveTargetId.value = targetId;
+  moveInitialSuggestion.value = suggestion;
+  moveModalOpen.value = true;
+}
+
+function handleRoutingSuggestion(payload: { targetId: string; suggestion: RoutingSuggestionResponse }): void {
+  pendingSuggestion.value = payload;
+}
+
+async function dismissAndPinSuggestion(): Promise<void> {
+  if (!pendingSuggestion.value) return;
+  const { targetId } = pendingSuggestion.value;
+  pinningSuggestion.value = true;
+  try {
+    await updateTarget(targetId, { routing_mode: 'pinned' });
+    pendingSuggestion.value = null;
+    banner.value = { tone: 'ok', text: 'Target pinned to its current library.' };
+    await loadAll(targetId);
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Failed to pin target.',
+    };
+  } finally {
+    pinningSuggestion.value = false;
+  }
+}
+
+function handleMoveQueued(jobId: string): void {
+  pendingSuggestion.value = null;
+  banner.value = { tone: 'ok', text: `Version move queued (job #${jobId}).` };
+}
 
 const activeTarget = computed(
   () =>
@@ -117,6 +167,10 @@ const sourceLibrary = computed(() => {
   if (!libId) return null;
   return shell.libraries.find((l) => String(l.id) === String(libId)) ?? null;
 });
+
+function libraryNameForId(libraryId: string | number): string {
+  return shell.libraries.find((l) => String(l.id) === String(libraryId))?.name ?? `Library #${libraryId}`;
+}
 
 const lifecycleSummary = computed<{ tone: LifecycleTone; label: string }>(() => {
   if (targets.value.length === 0) return { tone: 'muted', label: 'No Target' };
@@ -207,6 +261,16 @@ watch(
     void loadAuxiliary();
   },
   { immediate: true },
+);
+
+watch(
+  () => route.query.target,
+  (next) => {
+    const q = next ? String(next) : null;
+    if (q && targets.value.some((t) => String(t.summary.id) === q)) {
+      activeTargetId.value = q;
+    }
+  },
 );
 
 watch(sourceLibrary, () => {
@@ -376,9 +440,17 @@ const removingTargetObj = computed(
   () => targets.value.find((t) => String(t.summary.id) === removeTargetId.value) ?? null,
 );
 
+const deleteSelectedFilesCount = computed(() => {
+  if (targets.value.length > 1 && deleteMediaScope.value === 'active_target') {
+    return activeTarget.value?.summary.file_count ?? 0;
+  }
+  return totalMediaFilesCount.value;
+});
+
 function requestDeleteMedia(): void {
   if (!media.value || effectiveReadOnly.value) return;
   deleteMediaOpen.value = true;
+  deleteMediaScope.value = targets.value.length > 1 ? 'active_target' : 'all_libraries';
   deleteMediaFiles.value = false;
   deleteMediaExclusion.value = false;
   deleteMediaError.value = null;
@@ -390,6 +462,15 @@ async function confirmDeleteMedia(): Promise<void> {
   deleteMediaError.value = null;
   const libId = sourceLibrary.value ? String(sourceLibrary.value.id) : null;
   try {
+    if (targets.value.length > 1 && deleteMediaScope.value === 'active_target' && activeTarget.value) {
+      await deleteTarget(String(activeTarget.value.summary.id), {
+        deleteFiles: deleteMediaFiles.value,
+      });
+      deleteMediaOpen.value = false;
+      activeTargetId.value = null;
+      await loadAll();
+      return;
+    }
     await deleteMedia(String(media.value.id), {
       deleteFiles: deleteMediaFiles.value,
       addImportExclusion: deleteMediaExclusion.value,
@@ -500,6 +581,38 @@ const organizeSubtitle = computed(() => {
         </button>
       </div>
 
+      <!-- Non-blocking Routing Suggestion Banner -->
+      <div
+        v-if="pendingSuggestion"
+        class="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 border border-accent/40 bg-accent-soft text-fg rounded-ui text-xs"
+        role="status"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <Sparkles class="h-4 w-4 text-accent shrink-0" />
+          <span class="break-words">
+            Matches routing rule <strong>"{{ pendingSuggestion.suggestion.matched_rule_name }}"</strong>
+            → <strong>{{ pendingSuggestion.suggestion.dest_library_name }}</strong>.
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            @click="openMoveModal(pendingSuggestion.targetId, pendingSuggestion.suggestion)"
+          >
+            Move now
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="pinningSuggestion"
+            @click="dismissAndPinSuggestion"
+          >
+            Dismiss &amp; Pin
+          </button>
+        </div>
+      </div>
+
       <!-- 4.1 Hero Band & Action Bar -->
       <MediaHero
         :media="media"
@@ -542,7 +655,9 @@ const organizeSubtitle = computed(() => {
             @auto-search-target="(tid) => handleAutoSearch({ targetId: tid })"
             @interactive-search-target="(tid) => openInteractiveSearch({ targetId: tid })"
             @organize-target="(tid) => openOrganize(tid)"
+            @move-target="(tid) => openMoveModal(tid)"
             @remove-target="(tid) => requestRemoveTarget(tid)"
+            @routing-suggestion="handleRoutingSuggestion"
           >
             <template #files="{ target }">
               <OwnedFilesLedger
@@ -638,6 +753,20 @@ const organizeSubtitle = computed(() => {
         @applied="loadAll()"
       />
 
+      <!-- Move Version Target Modal -->
+      <MoveTargetModal
+        :open="moveModalOpen"
+        :media-title="media.title"
+        :media-type="media.media_type"
+        :target="moveTargetObj"
+        :all-targets="targets"
+        :libraries="shell.libraries"
+        :can-delete="canDelete"
+        :initial-suggestion="moveInitialSuggestion"
+        @close="moveModalOpen = false"
+        @queued="handleMoveQueued"
+      />
+
       <!-- Edit Media Drawer -->
       <EditMediaDrawer
         :open="editDrawerOpen"
@@ -710,21 +839,96 @@ const organizeSubtitle = computed(() => {
         </div>
       </ArchitecturalModal>
 
-      <!-- Delete Entire Title Confirmation -->
+      <!-- Delete Title / Multi-Library Copy Confirmation -->
       <ConfirmModal
         :open="deleteMediaOpen"
-        :title="`Delete '${media.title}' from Library`"
-        :message="`Remove '${media.title}' and ${targets.length === 1 ? 'its version target' : `all ${targets.length} version targets`} from Marquee?`"
-        confirm-label="Delete Title"
+        :title="
+          targets.length > 1
+            ? `Remove '${media.title}'`
+            : `Delete '${media.title}' from Library`
+        "
+        :message="
+          targets.length > 1
+            ? `'${media.title}' has ${targets.length} version copies. Choose whether to remove only the active copy or delete the title from all libraries.`
+            : `Remove '${media.title}' and its version target from Marquee?`
+        "
+        :confirm-label="
+          targets.length > 1 && deleteMediaScope === 'active_target'
+            ? 'Remove Copy'
+            : 'Delete Title'
+        "
         danger
         :busy="deletingMedia"
         :error="deleteMediaError"
         @close="deleteMediaOpen = false"
         @confirm="confirmDeleteMedia"
       >
-        <div class="space-y-2.5 pt-1">
+        <div class="space-y-3 pt-1">
+          <!-- Multi-Library Scope Selector -->
+          <div v-if="targets.length > 1 && activeTarget" class="space-y-2">
+            <label
+              class="flex items-start gap-2.5 border p-2.5 rounded-ui text-xs cursor-pointer transition-colors"
+              :class="
+                deleteMediaScope === 'active_target'
+                  ? 'border-accent bg-accent-soft text-fg'
+                  : 'border-border bg-bg text-muted'
+              "
+            >
+              <input
+                v-model="deleteMediaScope"
+                type="radio"
+                value="active_target"
+                class="mt-0.5 accent-[var(--accent)]"
+              />
+              <span class="min-w-0 flex-1">
+                <span class="block font-semibold text-fg">
+                  Remove from {{ libraryNameForId(activeTarget.summary.library_id) }} only
+                </span>
+                <span class="block font-mono text-[11px] text-muted">
+                  Version "{{ activeTarget.summary.label }}" ·
+                  {{ activeTarget.summary.file_count }}
+                  {{ activeTarget.summary.file_count === 1 ? 'file' : 'files' }}
+                  <template v-if="activeTarget.summary.total_size_bytes > 0">
+                    · {{ formatBytes(activeTarget.summary.total_size_bytes) }}
+                  </template>
+                </span>
+              </span>
+            </label>
+
+            <label
+              class="flex items-start gap-2.5 border p-2.5 rounded-ui text-xs cursor-pointer transition-colors"
+              :class="
+                deleteMediaScope === 'all_libraries'
+                  ? 'border-err/60 bg-err-soft text-fg'
+                  : 'border-border bg-bg text-muted'
+              "
+            >
+              <input
+                v-model="deleteMediaScope"
+                type="radio"
+                value="all_libraries"
+                class="mt-0.5 accent-[var(--accent)]"
+              />
+              <span class="min-w-0 flex-1">
+                <span class="block font-semibold text-fg">
+                  Delete title from all libraries ({{ targets.length }} versions)
+                </span>
+                <span class="mt-1 block space-y-0.5 font-mono text-[10px] text-muted">
+                  <span
+                    v-for="t in targets"
+                    :key="String(t.summary.id)"
+                    class="block truncate"
+                  >
+                    • {{ libraryNameForId(t.summary.library_id) }} — {{ t.summary.label }}
+                    ({{ t.summary.file_count }} {{ t.summary.file_count === 1 ? 'file' : 'files' }})
+                  </span>
+                </span>
+              </span>
+            </label>
+          </div>
+
           <div
-            v-if="totalMediaFilesCount > 0"
+            v-else-if="totalMediaFilesCount > 0"
             class="border border-border bg-bg px-3 py-2 font-mono text-[11px] text-muted tabular-nums rounded-ui"
           >
             {{ targets.length }} {{ targets.length === 1 ? 'version' : 'versions' }} ·
@@ -737,10 +941,14 @@ const organizeSubtitle = computed(() => {
               v-model="deleteMediaFiles"
               type="checkbox"
               class="mt-0.5 accent-[var(--accent)]"
-              :disabled="effectiveReadOnly || totalMediaFilesCount === 0"
+              :disabled="effectiveReadOnly || deleteSelectedFilesCount === 0"
             />
             <span>
-              Delete all media files from disk
+              {{
+                targets.length > 1 && deleteMediaScope === 'active_target'
+                  ? 'Delete media files for this copy from disk'
+                  : 'Delete all media files from disk'
+              }}
               <span class="block text-[11px] text-muted">
                 {{
                   recycleBinPath
@@ -751,7 +959,10 @@ const organizeSubtitle = computed(() => {
             </span>
           </label>
 
-          <label class="flex items-start gap-2 text-xs text-fg cursor-pointer">
+          <label
+            v-if="targets.length <= 1 || deleteMediaScope === 'all_libraries'"
+            class="flex items-start gap-2 text-xs text-fg cursor-pointer"
+          >
             <input
               v-model="deleteMediaExclusion"
               type="checkbox"

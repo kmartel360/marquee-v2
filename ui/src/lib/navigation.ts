@@ -99,6 +99,15 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         actionPrefixes: ['/settings/libraries'],
       },
       {
+        id: 'versions',
+        to: '/settings/versions',
+        labelKey: 'nav.settingsPages.versions.label',
+        descKey: 'nav.settingsPages.versions.desc',
+        keywords: ['versions', 'routing', 'rules', 'multi-library', 'reconcile', '4k', 'kids', 'folder', 'layout', 'simulator'],
+        permissions: ['system.settings', 'library.manage'],
+        actionPrefixes: ['/settings/versions'],
+      },
+      {
         id: 'media-management',
         to: '/settings/media-management',
         labelKey: 'nav.settingsPages.mediaManagement.label',

@@ -2116,6 +2116,118 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/routing/evaluate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["evaluate_routing"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routing/reconcile/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["apply_reconcile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routing/reconcile/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["preview_reconcile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routing/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_routing_rules"];
+        put?: never;
+        post: operations["create_routing_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routing/rules/reorder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["reorder_routing_rules"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routing/rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_routing_rule"];
+        options?: never;
+        head?: never;
+        patch: operations["update_routing_rule"];
+        trace?: never;
+    };
+    "/api/v1/routing/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_routing_settings"];
+        put: operations["update_routing_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/schedules": {
         parameters: {
             query?: never;
@@ -2708,6 +2820,22 @@ export interface paths {
         patch: operations["apply_target_monitor_preset"];
         trace?: never;
     };
+    "/api/v1/targets/{id}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["move_target"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/targets/{id}/seasons/{season_number}/monitoring": {
         parameters: {
             query?: never;
@@ -3145,6 +3273,18 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /**
+         * @description Result of classifying whether placing/moving a target into a destination library collides
+         *     with existing sibling targets.
+         */
+        CollisionAssessment: {
+            colliding_target_ids: components["schemas"]["VersionTargetId"][];
+            level: components["schemas"]["CollisionLevel"];
+            suggested_folder_path?: string | null;
+            suggested_label?: string | null;
+        };
+        /** @enum {string} */
+        CollisionLevel: "none" | "library_sibling" | "path_or_label_collision";
         /** @enum {string} */
         ColonReplacement: "delete" | "dash" | "space_dash" | "space_dash_space" | "smart";
         CompileWarning: {
@@ -3173,6 +3313,21 @@ export interface components {
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
         };
+        CreateRoutingRuleBody: {
+            apply_to_unified_arr?: boolean;
+            auto_move_on_retag?: boolean;
+            conditions: components["schemas"]["RoutingConditions"];
+            default_label?: string | null;
+            enabled?: boolean;
+            import_conflict_policy?: components["schemas"]["ImportConflictPolicy"];
+            media_type: components["schemas"]["MediaType"];
+            name: string;
+            /** Format: int32 */
+            priority?: number | null;
+            relocate_on_import?: boolean;
+            target_library_id: components["schemas"]["LibraryId"];
+            target_root_folder_id: components["schemas"]["RootFolderId"];
+        };
         CreateTagBody: {
             name: string;
         };
@@ -3187,6 +3342,8 @@ export interface components {
             monitored?: boolean;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id: components["schemas"]["RootFolderId"];
+            routed_by_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+            routing_mode?: components["schemas"]["RoutingMode"] | null;
             /** @description When true and the created target is monitored, enqueues a background `target_search` job. */
             search_on_add?: boolean;
             source_kind?: components["schemas"]["SourceKind"];
@@ -3433,6 +3590,32 @@ export interface components {
             /** Format: int64 */
             size_bytes?: number | null;
         };
+        EvaluateRoutingBody: {
+            content_rating?: string | null;
+            edition?: string | null;
+            file_hdr_format?: string | null;
+            file_resolution?: string | null;
+            genre_ids?: components["schemas"]["GenreId"][];
+            has_file?: boolean;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: components["schemas"]["MediaType"];
+            moving_target_id?: components["schemas"]["VersionTargetId"] | null;
+            original_language?: string | null;
+            proposed_folder_path?: string | null;
+            proposed_label?: string | null;
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            stage: components["schemas"]["RoutingStage"];
+            tag_ids?: components["schemas"]["TagId"][];
+        };
+        EvaluateRoutingResponse: {
+            collision?: components["schemas"]["CollisionAssessment"] | null;
+            evaluation: components["schemas"]["RoutingEvaluationResult"];
+            existing_siblings: components["schemas"]["SiblingTargetInfo"][];
+            folder_layout: components["schemas"]["VersionFolderLayout"];
+            resolved_label?: string | null;
+            target_library_name?: string | null;
+            target_root_folder_path?: string | null;
+        };
         EvaluatedReleaseResponse: {
             accepted: boolean;
             /** Format: double */
@@ -3592,6 +3775,8 @@ export interface components {
             mode: string;
             role?: string | null;
         };
+        /** @enum {string} */
+        HdrMatchMode: "any" | "hdr_only" | "sdr_only";
         HealthCheckResponse: {
             message: string;
             severity: components["schemas"]["HealthSeverityDto"];
@@ -3640,6 +3825,8 @@ export interface components {
              */
             blocked_extensions: string[];
         };
+        /** @enum {string} */
+        ImportConflictPolicy: "warn_keep_current" | "keep_both_disambiguate" | "replace_existing";
         /** @example 1 */
         ImportExclusionId: string;
         ImportExclusionResponse: {
@@ -4103,6 +4290,29 @@ export interface components {
         MinimumAvailability: "announced" | "in_cinemas" | "released";
         /** @enum {string} */
         MonitorPreset: "all" | "future" | "missing" | "existing" | "first_season" | "latest_season" | "pilot" | "none";
+        MoveCollisionActionBody: {
+            /** @enum {string} */
+            action: "fail";
+        } | {
+            /** @enum {string} */
+            action: "keep_both";
+        } | {
+            /** @enum {string} */
+            action: "replace_existing";
+            replace_target_id: components["schemas"]["VersionTargetId"];
+        };
+        MoveTargetBody: {
+            collision_action?: components["schemas"]["MoveCollisionActionBody"];
+            dest_folder_path?: string | null;
+            dest_library_id: components["schemas"]["LibraryId"];
+            dest_root_folder_id: components["schemas"]["RootFolderId"];
+            move_files?: boolean;
+            new_edition?: string | null;
+            new_label?: string | null;
+            new_tag_ids?: components["schemas"]["TagId"][] | null;
+            routed_by_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+            routing_mode?: components["schemas"]["RoutingMode"] | null;
+        };
         MovieDetailsResponse: {
             digital_release_date?: string | null;
             in_cinemas_date?: string | null;
@@ -4426,6 +4636,8 @@ export interface components {
                 monitored_episode_count: number;
                 quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
                 root_folder_id: components["schemas"]["RootFolderId"];
+                routed_by_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+                routing_mode: components["schemas"]["RoutingMode"];
                 source_kind: components["schemas"]["SourceKind"];
                 tag_ids: components["schemas"]["TagId"][];
                 /** Format: int64 */
@@ -4732,6 +4944,51 @@ export interface components {
             status_detail?: string | null;
             title: string;
         };
+        ReconcileApplyBody: {
+            items: components["schemas"]["ReconcileApplyItemBody"][];
+        };
+        ReconcileApplyItemBody: {
+            collision_action?: components["schemas"]["MoveCollisionActionBody"];
+            dest_folder_path?: string | null;
+            dest_library_id: components["schemas"]["LibraryId"];
+            dest_root_folder_id: components["schemas"]["RootFolderId"];
+            move_files?: boolean;
+            new_edition?: string | null;
+            new_label?: string | null;
+            new_tag_ids?: components["schemas"]["TagId"][] | null;
+            routed_by_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+            version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        ReconcileItemPreviewResponse: {
+            best_hdr?: string | null;
+            best_resolution?: string | null;
+            collision: components["schemas"]["CollisionAssessment"];
+            current_folder_path: string;
+            current_label: string;
+            current_library_id: components["schemas"]["LibraryId"];
+            current_library_name: string;
+            current_root_folder_id: components["schemas"]["RootFolderId"];
+            current_root_folder_path: string;
+            dest_library_id: components["schemas"]["LibraryId"];
+            dest_library_name: string;
+            dest_root_folder_id: components["schemas"]["RootFolderId"];
+            dest_root_folder_path: string;
+            existing_siblings: components["schemas"]["SiblingTargetInfo"][];
+            /** Format: int32 */
+            file_count: number;
+            matched_rule_id: components["schemas"]["RoutingRuleId"];
+            matched_rule_name: string;
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: components["schemas"]["MediaType"];
+            suggested_folder_path?: string | null;
+            suggested_label?: string | null;
+            title: string;
+            /** Format: int64 */
+            total_size_bytes: number;
+            version_target_id: components["schemas"]["VersionTargetId"];
+            /** Format: int32 */
+            year?: number | null;
+        };
         RefreshMediaServerBody: {
             event?: components["schemas"]["MediaServerEvent"] | null;
             path?: string | null;
@@ -4804,6 +5061,9 @@ export interface components {
         RenameTagBody: {
             name: string;
         };
+        ReorderRoutingRulesBody: {
+            rule_ids: components["schemas"]["RoutingRuleId"][];
+        };
         RestoreBackupUploadBody: {
             content: string;
             filename: string;
@@ -4834,6 +5094,85 @@ export interface components {
             is_default: boolean;
             library_id: components["schemas"]["LibraryId"];
             path: string;
+        };
+        /**
+         * @description Scalar/value conditions stored in `library_routing_rules.conditions_json`
+         *     plus normalized reference conditions (`tag_ids`, `genre_ids`, `quality_profile_ids`).
+         */
+        RoutingConditions: {
+            content_ratings?: string[];
+            edition_regex?: string | null;
+            genre_ids?: components["schemas"]["GenreId"][];
+            hdr_formats?: string[];
+            hdr_mode?: components["schemas"]["HdrMatchMode"];
+            original_languages?: string[];
+            quality_profile_ids?: components["schemas"]["QualityProfileId"][];
+            resolutions?: string[];
+            tag_ids?: components["schemas"]["TagId"][];
+        };
+        /** @description Result of evaluating a set of routing rules against a [`RoutingEvalContext`]. */
+        RoutingEvaluationResult: {
+            apply_to_unified_arr: boolean;
+            auto_move_on_retag: boolean;
+            default_label?: string | null;
+            import_conflict_policy?: components["schemas"]["ImportConflictPolicy"] | null;
+            matched_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+            matched_rule_name?: string | null;
+            relocate_on_import: boolean;
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+            target_root_folder_id?: components["schemas"]["RootFolderId"] | null;
+            trace: components["schemas"]["RuleEvaluationTrace"][];
+        };
+        /** @enum {string} */
+        RoutingMode: "auto" | "pinned";
+        /** @example 1 */
+        RoutingRuleId: string;
+        RoutingRuleResponse: {
+            apply_to_unified_arr: boolean;
+            auto_move_on_retag: boolean;
+            conditions: components["schemas"]["RoutingConditions"];
+            /** Format: date-time */
+            created_at: string;
+            default_label?: string | null;
+            enabled: boolean;
+            id: components["schemas"]["RoutingRuleId"];
+            import_conflict_policy: components["schemas"]["ImportConflictPolicy"];
+            media_type: components["schemas"]["MediaType"];
+            name: string;
+            /** Format: int32 */
+            priority: number;
+            relocate_on_import: boolean;
+            target_library_id: components["schemas"]["LibraryId"];
+            target_library_name: string;
+            target_root_folder_id: components["schemas"]["RootFolderId"];
+            target_root_folder_path: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @enum {string} */
+        RoutingStage: "add" | "import" | "retag" | "reconcile";
+        RoutingSuggestionResponse: {
+            auto_move_job_id?: components["schemas"]["JobId"] | null;
+            collision_level: components["schemas"]["CollisionLevel"];
+            dest_library_id: components["schemas"]["LibraryId"];
+            dest_library_name: string;
+            dest_root_folder_id: components["schemas"]["RootFolderId"];
+            dest_root_folder_path: string;
+            matched_rule_id: components["schemas"]["RoutingRuleId"];
+            matched_rule_name: string;
+            suggested_folder_path?: string | null;
+            suggested_label?: string | null;
+        };
+        /** @description Per-rule evaluation trace returned for the Live Simulator and debugging. */
+        RuleEvaluationTrace: {
+            enabled: boolean;
+            failed_conditions?: string[];
+            matched: boolean;
+            /** Format: int32 */
+            priority: number;
+            rule_id: components["schemas"]["RoutingRuleId"];
+            rule_name: string;
+            skipped_reason?: string | null;
         };
         SaveCustomFormatBody: {
             conditions?: components["schemas"]["FormatCondition"][];
@@ -5069,6 +5408,14 @@ export interface components {
             email?: string | null;
             password: string;
             username: string;
+        };
+        /** @description Summary of an existing sibling target in the destination library used for collision checks. */
+        SiblingTargetInfo: {
+            edition?: string | null;
+            folder_path: string;
+            label: string;
+            root_folder_id: components["schemas"]["RootFolderId"];
+            version_target_id: components["schemas"]["VersionTargetId"];
         };
         /**
          * @description Plain-English profile preferences used when a QualityProfile runs in Simple Lifecycle Mode
@@ -5407,6 +5754,21 @@ export interface components {
             preferred_mb_per_min?: number | null;
             title?: string | null;
         };
+        UpdateRoutingRuleBody: {
+            apply_to_unified_arr?: boolean | null;
+            auto_move_on_retag?: boolean | null;
+            conditions?: components["schemas"]["RoutingConditions"] | null;
+            default_label?: string | null;
+            enabled?: boolean | null;
+            import_conflict_policy?: components["schemas"]["ImportConflictPolicy"] | null;
+            media_type?: components["schemas"]["MediaType"] | null;
+            name?: string | null;
+            /** Format: int32 */
+            priority?: number | null;
+            relocate_on_import?: boolean | null;
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+            target_root_folder_id?: components["schemas"]["RootFolderId"] | null;
+        };
         UpdateTargetBody: {
             edition?: string | null;
             folder_path?: string | null;
@@ -5416,6 +5778,8 @@ export interface components {
             monitored?: boolean | null;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
+            routed_by_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+            routing_mode?: components["schemas"]["RoutingMode"] | null;
             tag_ids?: components["schemas"]["TagId"][] | null;
             use_season_folders?: boolean | null;
         };
@@ -5425,6 +5789,10 @@ export interface components {
             password?: string | null;
             role_ids?: components["schemas"]["RoleId"][] | null;
             username?: string | null;
+        };
+        UpdateVersionsSettingsBody: {
+            default_label_from_library?: boolean;
+            folder_layout: components["schemas"]["VersionFolderLayout"];
         };
         UpsertCollectionBody: {
             backdrop_url?: string | null;
@@ -5545,9 +5913,12 @@ export interface components {
             updated_at: string;
             username: string;
         };
+        /** @enum {string} */
+        VersionFolderLayout: "shared_folder" | "separate_folders";
         VersionTargetDetailResponse: {
             episodes: components["schemas"]["TargetEpisodeResponse"][];
             files: components["schemas"]["MediaFileResponse"][];
+            routing_suggestion?: components["schemas"]["RoutingSuggestionResponse"] | null;
             summary: components["schemas"]["VersionTargetSummaryResponse"];
         };
         /** @example 1 */
@@ -5577,6 +5948,8 @@ export interface components {
             monitored_episode_count: number;
             quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             root_folder_id: components["schemas"]["RootFolderId"];
+            routed_by_rule_id?: components["schemas"]["RoutingRuleId"] | null;
+            routing_mode: components["schemas"]["RoutingMode"];
             source_kind: components["schemas"]["SourceKind"];
             tag_ids: components["schemas"]["TagId"][];
             /** Format: int64 */
@@ -5584,6 +5957,10 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
             use_season_folders: boolean;
+        };
+        VersionsSettingsResponse: {
+            default_label_from_library: boolean;
+            folder_layout: components["schemas"]["VersionFolderLayout"];
         };
         /** @example 1 */
         VirtualLibraryId: string;
@@ -10442,6 +10819,354 @@ export interface operations {
             };
         };
     };
+    evaluate_routing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvaluateRoutingBody"];
+            };
+        };
+        responses: {
+            /** @description Pure routing simulation result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvaluateRoutingResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    apply_reconcile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileApplyBody"];
+            };
+        };
+        responses: {
+            /** @description Reconcile apply job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    preview_reconcile: {
+        parameters: {
+            query?: {
+                library_id?: components["schemas"]["LibraryId"] | null;
+                media_type?: components["schemas"]["MediaType"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dry-run diff of auto targets needing relocation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconcileItemPreviewResponse"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_routing_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ordered list of library routing rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingRuleResponse"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_routing_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRoutingRuleBody"];
+            };
+        };
+        responses: {
+            /** @description Routing rule created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingRuleResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Duplicate rule name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    reorder_routing_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReorderRoutingRulesBody"];
+            };
+        };
+        responses: {
+            /** @description Reordered routing rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingRuleResponse"][];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_routing_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routing rule ID */
+                id: components["schemas"]["RoutingRuleId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Routing rule deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_routing_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routing rule ID */
+                id: components["schemas"]["RoutingRuleId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRoutingRuleBody"];
+            };
+        };
+        responses: {
+            /** @description Routing rule updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingRuleResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_routing_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versions & Multi-Library preferences */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionsSettingsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_routing_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateVersionsSettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Updated Versions & Multi-Library preferences */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionsSettingsResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_schedules: {
         parameters: {
             query?: never;
@@ -11748,6 +12473,51 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VersionTargetDetailResponse"];
+                };
+            };
+        };
+    };
+    move_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Version target ID */
+                id: components["schemas"]["VersionTargetId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveTargetBody"];
+            };
+        };
+        responses: {
+            /** @description Target move job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

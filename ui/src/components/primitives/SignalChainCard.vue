@@ -7,6 +7,8 @@ import { type LifecycleTone, toneColorVar, toneSoftVar } from './types';
 const props = withDefaults(
   defineProps<{
     label: string;
+    libraryName?: string | null;
+    folderPath?: string | null;
     profileName?: string | null;
     status?: LifecycleTone;
     statusLabel?: string | null;
@@ -16,11 +18,14 @@ const props = withDefaults(
     cfScore?: number | null;
     cfCutoff?: number | null;
     monitored?: boolean;
+    routingMode?: 'auto' | 'pinned' | null;
     active?: boolean;
     clickable?: boolean;
     size?: 'sm' | 'md';
   }>(),
   {
+    libraryName: null,
+    folderPath: null,
     profileName: null,
     status: 'muted',
     statusLabel: null,
@@ -30,6 +35,7 @@ const props = withDefaults(
     cfScore: null,
     cfCutoff: null,
     monitored: true,
+    routingMode: null,
     active: false,
     clickable: false,
     size: 'md',
@@ -92,9 +98,23 @@ const formattedCutoff = computed(() => {
     <!-- Top row: Version Target label + Profile + Size / Status -->
     <div class="flex items-start justify-between gap-2 min-w-0">
       <div class="min-w-0 flex-1">
-        <div class="flex items-center gap-1.5 min-w-0">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <span class="font-mono text-xs font-semibold text-fg truncate">
             {{ label }}
+          </span>
+          <span
+            v-if="libraryName"
+            class="px-1.5 py-0.5 font-mono text-[10px] text-accent border border-accent/40 bg-accent-soft rounded-chip truncate max-w-[140px]"
+            :title="libraryName"
+          >
+            {{ libraryName }}
+          </span>
+          <span
+            v-if="routingMode === 'pinned'"
+            class="px-1.5 py-0.5 font-mono text-[10px] text-muted border border-border bg-obi rounded-chip"
+            title="Pinned to this library (routing rules skipped)"
+          >
+            Pinned
           </span>
           <EyeOff
             v-if="!monitored"
@@ -104,6 +124,13 @@ const formattedCutoff = computed(() => {
         </div>
         <div v-if="profileName" class="text-[11px] text-muted truncate mt-0.5">
           {{ profileName }}
+        </div>
+        <div
+          v-if="folderPath"
+          class="font-mono text-[10px] text-subtle truncate mt-0.5"
+          :title="folderPath"
+        >
+          {{ folderPath }}
         </div>
       </div>
 

@@ -27,6 +27,8 @@ pub struct Model {
     pub best_hdr: Option<String>,
     pub cutoff_met: bool,
     pub last_searched_at: Option<DateTimeWithTimeZone>,
+    pub routing_mode: String,
+    pub routed_by_rule_id: Option<i64>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

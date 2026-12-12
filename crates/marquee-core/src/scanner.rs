@@ -24,7 +24,9 @@ use marquee_domain::{
 use marquee_integrations::mediainfo::{MediaInfoProber, ProbedMediaInfo};
 use marquee_integrations::metadata::TmdbClient;
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -335,7 +337,15 @@ impl ScannerService {
         opts: ScanOptions,
         cancel: CancellationToken,
     ) -> Result<TargetScanReport, CoreError> {
-        let (target, root_folder, media_item, existing_files, file_ep_map, item_episodes) = {
+        let (
+            target,
+            root_folder,
+            media_item,
+            existing_files,
+            file_ep_map,
+            item_episodes,
+            sibling_owned_paths,
+        ) = {
             let conn = self.db.read().conn();
             let target = version_targets::Entity::find_by_id(target_id.as_i64())
                 .one(conn)
@@ -386,6 +396,31 @@ impl ScannerService {
             } else {
                 Vec::new()
             };
+            // Sibling-file ownership safeguard: when multiple version targets share the same
+            // (root_folder_id, folder_path) under shared_folder layout, exclude relative_paths
+            // already owned by sibling targets so scan_target never steals or double-counts them.
+            let sibling_target_ids: Vec<i64> = version_targets::Entity::find()
+                .select_only()
+                .column(version_targets::Column::Id)
+                .filter(version_targets::Column::RootFolderId.eq(target.root_folder_id))
+                .filter(version_targets::Column::FolderPath.eq(&target.folder_path))
+                .filter(version_targets::Column::Id.ne(target.id))
+                .into_tuple()
+                .all(conn)
+                .await?;
+            let mut sibling_owned_paths: HashSet<String> = HashSet::new();
+            if !sibling_target_ids.is_empty() {
+                for chunk in sibling_target_ids.chunks(SCAN_DB_BATCH_CHUNK) {
+                    let paths: Vec<String> = media_files::Entity::find()
+                        .select_only()
+                        .column(media_files::Column::RelativePath)
+                        .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+                        .into_tuple()
+                        .all(conn)
+                        .await?;
+                    sibling_owned_paths.extend(paths);
+                }
+            }
             (
                 target,
                 root_folder,
@@ -393,6 +428,7 @@ impl ScannerService {
                 existing_files,
                 file_ep_map,
                 item_episodes,
+                sibling_owned_paths,
             )
         };
 
@@ -544,6 +580,18 @@ impl ScannerService {
             recycle_bin,
         )
         .await?;
+
+        let discovered: Vec<_> = if sibling_owned_paths.is_empty() {
+            discovered
+        } else {
+            discovered
+                .into_iter()
+                .filter(|f| {
+                    existing_by_path.contains_key(&f.relative_path)
+                        || !sibling_owned_paths.contains(&f.relative_path)
+                })
+                .collect()
+        };
 
         report.files_scanned = discovered.len();
         let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());

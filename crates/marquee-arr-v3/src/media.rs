@@ -11,14 +11,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_MISSING_UPGRADE_SWEEP,
-    LibraryView, MediaFileView, MediaItemDetail, PageRequest, TargetListFilter,
-    UpdateVersionTargetInput, UpsertMovieInput, UpsertSeriesInput, VersionTargetDetail,
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, EvaluateRoutingInput,
+    JOB_MISSING_UPGRADE_SWEEP, LibraryView, MediaFileView, MediaItemDetail, PageRequest,
+    TargetListFilter, UpdateVersionTargetInput, UpsertMovieInput, UpsertSeriesInput,
+    VersionTargetDetail,
 };
 use marquee_domain::{
     EpisodeId, EpisodeOrdering, ExternalIdProvider, LibraryId, MediaFileId, MediaType,
-    MinimumAvailability, MonitorPreset, QualityProfileId, QueueClass, RootFolderId, SeriesType,
-    SourceKind, TagId, VersionTargetId,
+    MinimumAvailability, MonitorPreset, QualityProfileId, QueueClass, RootFolderId, RoutingMode,
+    RoutingRuleId, RoutingStage, SeriesType, SourceKind, TagId, VersionTargetId,
 };
 
 use crate::quality::canonical_quality_id;
@@ -298,6 +299,98 @@ fn series_to_arr_json(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn resolve_routed_target_placement(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    media_type: MediaType,
+    item: &MediaItemDetail,
+    req_root: Option<&str>,
+    folder_name: &str,
+    quality_profile_id: Option<QualityProfileId>,
+    tag_ids: &[TagId],
+) -> Result<
+    (
+        LibraryId,
+        RootFolderId,
+        String,
+        String,
+        RoutingMode,
+        Option<RoutingRuleId>,
+    ),
+    ArrError,
+> {
+    // Library-scoped endpoints (`/arr/library/{id}/api/v3/*`) always honor the explicit library
+    // and pin the target so routing rules never override explicit library-scoped callers.
+    if matches!(scope, ArrScope::Library(_)) {
+        let (lib_id, rf_id, root_path) =
+            resolve_scoped_root_folder(runtime, scope, media_type, req_root).await?;
+        return Ok((
+            lib_id,
+            rf_id,
+            root_path,
+            "Default".to_string(),
+            RoutingMode::Pinned,
+            None,
+        ));
+    }
+
+    let root_omitted = req_root.map(str::trim).is_none_or(str::is_empty);
+    let genre_ids = item.genres.iter().map(|g| g.id).collect();
+    if let Ok(eval_out) = runtime
+        .routing
+        .evaluate_for_context(EvaluateRoutingInput {
+            stage: RoutingStage::Add,
+            media_type,
+            media_item_id: Some(item.id),
+            moving_target_id: None,
+            tag_ids: tag_ids.to_vec(),
+            genre_ids,
+            quality_profile_id,
+            has_file: false,
+            file_resolution: None,
+            file_hdr_format: None,
+            content_rating: item.content_rating.clone(),
+            original_language: item.original_language.clone(),
+            edition: None,
+            proposed_folder_path: Some(folder_name.to_string()),
+            proposed_label: None,
+        })
+        .await
+        && eval_out.evaluation.matched_rule_id.is_some()
+        && (root_omitted || eval_out.evaluation.apply_to_unified_arr)
+        && let (Some(dest_lib_id), Some(dest_rf_id), Some(dest_rf_path)) = (
+            eval_out.evaluation.target_library_id,
+            eval_out.evaluation.target_root_folder_id,
+            eval_out.target_root_folder_path,
+        )
+        && scope.allows_library(dest_lib_id, media_type)
+    {
+        let label = eval_out
+            .resolved_label
+            .unwrap_or_else(|| "Default".to_string());
+        return Ok((
+            dest_lib_id,
+            dest_rf_id,
+            dest_rf_path,
+            label,
+            RoutingMode::Auto,
+            eval_out.evaluation.matched_rule_id,
+        ));
+    }
+
+    let (lib_id, rf_id, root_path) =
+        resolve_scoped_root_folder(runtime, scope, media_type, req_root).await?;
+    Ok((
+        lib_id,
+        rf_id,
+        root_path,
+        "Default".to_string(),
+        RoutingMode::Auto,
+        None,
+    ))
+}
+
 async fn resolve_scoped_root_folder(
     runtime: &AppRuntime,
     scope: ArrScope,
@@ -567,8 +660,6 @@ pub async fn add_movie(
         .await?;
 
     let req_root = body.get("rootFolderPath").and_then(Value::as_str);
-    let (lib_id, rf_id, root_path) =
-        resolve_scoped_root_folder(&runtime, scope, MediaType::Movie, req_root).await?;
 
     let folder_name = body
         .get("folder")
@@ -612,24 +703,41 @@ pub async fn add_movie(
         })
         .unwrap_or_default();
 
+    let (lib_id, rf_id, root_path, target_label, routing_mode, routed_by_rule_id) =
+        resolve_routed_target_placement(
+            &runtime,
+            scope,
+            MediaType::Movie,
+            &item,
+            req_root,
+            &folder_name,
+            quality_profile_id,
+            &tag_ids,
+        )
+        .await?;
+
     let detail = runtime
         .targets
-        .create_target(CreateVersionTargetInput {
-            media_item_id: item.id,
-            library_id: lib_id,
-            root_folder_id: rf_id,
-            label: "Default".to_string(),
-            folder_path: folder_name,
-            quality_profile_id,
-            monitored,
-            monitor_preset: MonitorPreset::All,
-            edition: None,
-            minimum_availability,
-            use_season_folders: false,
-            source_kind: SourceKind::ArrApi,
-            tag_ids,
-            inherit_library_defaults: quality_profile_id.is_none(),
-        })
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib_id,
+                root_folder_id: rf_id,
+                label: target_label,
+                folder_path: folder_name,
+                quality_profile_id,
+                monitored,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability,
+                use_season_folders: false,
+                source_kind: SourceKind::ArrApi,
+                tag_ids,
+                inherit_library_defaults: quality_profile_id.is_none(),
+            },
+            routing_mode,
+            routed_by_rule_id,
+        )
         .await?;
 
     if body
@@ -1170,8 +1278,6 @@ pub async fn add_series(
         .await?;
 
     let req_root = body.get("rootFolderPath").and_then(Value::as_str);
-    let (lib_id, rf_id, root_path) =
-        resolve_scoped_root_folder(&runtime, scope, media_type, req_root).await?;
 
     let folder_name = body
         .get("folder")
@@ -1223,24 +1329,41 @@ pub async fn add_series(
         _ => MonitorPreset::All,
     };
 
+    let (lib_id, rf_id, root_path, target_label, routing_mode, routed_by_rule_id) =
+        resolve_routed_target_placement(
+            &runtime,
+            scope,
+            media_type,
+            &item,
+            req_root,
+            &folder_name,
+            quality_profile_id,
+            &tag_ids,
+        )
+        .await?;
+
     let mut detail = runtime
         .targets
-        .create_target(CreateVersionTargetInput {
-            media_item_id: item.id,
-            library_id: lib_id,
-            root_folder_id: rf_id,
-            label: "Default".to_string(),
-            folder_path: folder_name,
-            quality_profile_id,
-            monitored,
-            monitor_preset,
-            edition: None,
-            minimum_availability: MinimumAvailability::Released,
-            use_season_folders,
-            source_kind: SourceKind::ArrApi,
-            tag_ids,
-            inherit_library_defaults: quality_profile_id.is_none(),
-        })
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib_id,
+                root_folder_id: rf_id,
+                label: target_label,
+                folder_path: folder_name,
+                quality_profile_id,
+                monitored,
+                monitor_preset,
+                edition: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders,
+                source_kind: SourceKind::ArrApi,
+                tag_ids,
+                inherit_library_defaults: quality_profile_id.is_none(),
+            },
+            routing_mode,
+            routed_by_rule_id,
+        )
         .await?;
 
     if let Some(seasons_arr) = body.get("seasons").and_then(Value::as_array) {

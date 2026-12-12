@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use chrono::Utc;
-use marquee_db::entities::{jobs, roles, tags};
+use marquee_db::entities::{
+    jobs, libraries, library_routing_rules, media_items, roles, root_folders, tags, version_targets,
+};
 use marquee_db::pools::DbPools;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, PaginatorTrait, Set, Statement};
 use tempfile::TempDir;
@@ -27,6 +29,10 @@ const EXPECTED_TABLES: &[&str] = &[
     "libraries",
     "root_folders",
     "virtual_libraries",
+    "library_routing_rules",
+    "library_routing_rule_tags",
+    "library_routing_rule_genres",
+    "library_routing_rule_profiles",
     "collections",
     "media_items",
     "collection_parts",
@@ -81,7 +87,7 @@ async fn open_sqlite_temp() -> (TempDir, DbPools) {
 }
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 61);
+    assert_eq!(EXPECTED_TABLES.len(), 65);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.
@@ -306,6 +312,180 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
         h.await.expect("task join");
     }
     assert_eq!(tags::Entity::find().count(pools.read().conn()).await.unwrap(), 20);
+
+    // 7. Routing rules constraints, ON DELETE SET NULL on version_targets.routed_by_rule_id,
+    //    and ON DELETE CASCADE when deleting a library + root folder.
+    let (lib_id, rf_id, item_id, rule_id, vt_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("4K Movies".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("library_default".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(true),
+                    monitor_on_scan: Set(true),
+                    enabled: Set(true),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/mnt/media/4kmovies".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Dune".to_string()),
+                    sort_title: Set("dune".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rule = library_routing_rules::ActiveModel {
+                    name: Set("Route 4K".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    media_type: Set("movie".to_string()),
+                    target_library_id: Set(lib.id),
+                    target_root_folder_id: Set(rf.id),
+                    default_label: Set(Some("4K".to_string())),
+                    conditions_json: Set("{}".to_string()),
+                    relocate_on_import: Set(true),
+                    auto_move_on_retag: Set(false),
+                    import_conflict_policy: Set("warn_keep_current".to_string()),
+                    apply_to_unified_arr: Set(false),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("4K".to_string()),
+                    folder_path: Set("Dune (2021)".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("auto".to_string()),
+                    routed_by_rule_id: Set(Some(rule.id)),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((lib.id, rf.id, item.id, rule.id, vt.id))
+            })
+        })
+        .await
+        .expect("insert routing rule and version target");
+
+    // Invalid routing_mode must be rejected by CHECK constraint.
+    let bad_mode_sql = format!(
+        "UPDATE version_targets SET routing_mode = 'invalid' WHERE id = {vt_id}"
+    );
+    let bad_mode = pools
+        .write_tx(|tx| {
+            let sql = bad_mode_sql.clone();
+            Box::pin(async move { tx.execute_raw(Statement::from_string(backend, sql)).await })
+        })
+        .await;
+    assert!(
+        bad_mode.is_err(),
+        "CHECK constraint must reject invalid version_targets.routing_mode"
+    );
+
+    // Invalid import_conflict_policy must be rejected by CHECK constraint.
+    let bad_policy_sql = format!(
+        "UPDATE library_routing_rules SET import_conflict_policy = 'bogus' WHERE id = {rule_id}"
+    );
+    let bad_policy = pools
+        .write_tx(|tx| {
+            let sql = bad_policy_sql.clone();
+            Box::pin(async move { tx.execute_raw(Statement::from_string(backend, sql)).await })
+        })
+        .await;
+    assert!(
+        bad_policy.is_err(),
+        "CHECK constraint must reject invalid import_conflict_policy"
+    );
+
+    // Deleting the rule must SET NULL on version_targets.routed_by_rule_id.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                library_routing_rules::Entity::delete_by_id(rule_id)
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .expect("delete routing rule");
+    let reloaded_vt = version_targets::Entity::find_by_id(vt_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("version target still exists");
+    assert_eq!(reloaded_vt.routed_by_rule_id, None);
+    assert_eq!(reloaded_vt.routing_mode, "auto");
+
+    // Re-create a rule, delete the version target (to clear RESTRICT on libraries),
+    // then delete the library — CASCADE must cleanly delete both root_folders and library_routing_rules
+    // without a CASCADE + RESTRICT diamond failure.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                library_routing_rules::ActiveModel {
+                    name: Set("Route 4K Cascade".to_string()),
+                    priority: Set(20),
+                    enabled: Set(true),
+                    media_type: Set("movie".to_string()),
+                    target_library_id: Set(lib_id),
+                    target_root_folder_id: Set(rf_id),
+                    default_label: Set(None),
+                    conditions_json: Set("{}".to_string()),
+                    relocate_on_import: Set(false),
+                    auto_move_on_retag: Set(false),
+                    import_conflict_policy: Set("warn_keep_current".to_string()),
+                    apply_to_unified_arr: Set(false),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                version_targets::Entity::delete_by_id(vt_id).exec(tx).await?;
+                media_items::Entity::delete_by_id(item_id).exec(tx).await?;
+                libraries::Entity::delete_by_id(lib_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("deleting library must cleanly cascade to root_folders and library_routing_rules");
+    assert_eq!(
+        library_routing_rules::Entity::find()
+            .count(pools.read().conn())
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

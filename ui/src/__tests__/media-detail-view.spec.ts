@@ -484,4 +484,119 @@ describe('MediaDetailView', () => {
     expect(previewOrganizeMock).toHaveBeenCalledWith('100');
     wrapper.unmount();
   });
+
+  it('supports multi-library ?target= selection, library badges, and multi-library Hero delete modal', async () => {
+    deleteTargetMock.mockClear();
+    deleteMediaMock.mockClear();
+
+    const fourKTarget = {
+      ...sampleTarget,
+      summary: {
+        ...sampleTarget.summary,
+        id: '101',
+        library_id: '2',
+        root_folder_id: '2',
+        label: '4K Movies',
+        folder_path: 'Dune (2021)',
+      },
+      files: [],
+    };
+    listTargetsMock.mockResolvedValueOnce({
+      items: [sampleTarget.summary, fourKTarget.summary],
+      total: 2,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockImplementation((id: string) =>
+      Promise.resolve(id === '101' ? fourKTarget : sampleTarget),
+    );
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/media/:id', component: MediaDetailView, props: true },
+        { path: '/library/:id', component: { template: '<div />' } },
+        { path: '/', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/media/42?target=101');
+    await router.isReady();
+
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u1',
+      username: 'admin',
+      email: null,
+      roles: ['Admin'],
+      permissions: ['library.view', 'library.manage', 'system.settings'],
+    };
+
+    const shell = useShellStore();
+    shell.libraries = [
+      {
+        id: '1',
+        name: 'Movies',
+        media_type: 'movie',
+        enabled: true,
+        item_count: 1,
+        root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/movies', is_default: true, free_space_bytes: null, total_space_bytes: null }],
+        default_tags: [],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+        default_use_season_folders: true,
+        monitor_on_scan: true,
+        scan_quality_profile_mode: 'library_default',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: '2',
+        name: '4K Movies',
+        media_type: 'movie',
+        enabled: true,
+        item_count: 1,
+        root_folders: [{ id: '2', library_id: '2', path: '/mnt/media/4k', is_default: true, free_space_bytes: null, total_space_bytes: null }],
+        default_tags: [],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+        default_use_season_folders: true,
+        monitor_on_scan: true,
+        scan_quality_profile_mode: 'library_default',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const wrapper = mount(MediaDetailView, {
+      props: { id: '42' },
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    // ?target=101 selects 4K Movies copy and updates breadcrumb
+    expect(shell.pageContext).toEqual({ section: '4K Movies', title: 'Dune' });
+    expect(wrapper.text()).toContain('Movies');
+    expect(wrapper.text()).toContain('4K Movies');
+    expect(wrapper.text()).toContain('/mnt/media/4k/Dune (2021)');
+
+    // Hero Delete opens multi-library scope modal defaulting to active copy only
+    const heroDeleteBtn = wrapper.find('button[title="Delete title from library"]');
+    await heroDeleteBtn.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('Remove from 4K Movies only');
+    expect(dialog?.textContent).toContain('Delete title from all libraries (2 versions)');
+
+    const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Remove Copy'),
+    );
+    confirmBtn!.click();
+    await flushPromises();
+
+    expect(deleteTargetMock).toHaveBeenCalledWith('101', { deleteFiles: false });
+    expect(deleteMediaMock).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
 });
