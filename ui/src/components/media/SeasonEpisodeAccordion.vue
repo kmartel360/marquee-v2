@@ -1,23 +1,49 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
+  Bookmark,
+  BookmarkCheck,
+  Calendar,
   ChevronDown,
   ChevronRight,
-  Eye,
-  EyeOff,
+  Link2,
   Loader2,
   Search,
+  Trash2,
   Zap,
 } from 'lucide-vue-next';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { type LifecycleTone, toneColorVar } from '@/components/primitives/types';
-import type { EpisodeResponse, MediaFileResponse, MediaType, SeasonWithEpisodesResponse } from '@/api/media';
 import {
+  assignFileEpisodes,
+  deleteMediaFile,
+  type EpisodeResponse,
+  type MediaFileResponse,
+  type MediaType,
+  type SeasonWithEpisodesResponse,
+} from '@/api/media';
+import {
+  applyMonitorPreset,
   setEpisodesMonitoring,
   setSeasonMonitoring,
+  type MonitorPreset,
   type TargetEpisodeResponse,
   type VersionTargetDetailResponse,
 } from '@/api/targets';
-import { formatDate } from '@/lib/format';
+import { ApiClientError } from '@/lib/api';
+import { formatBytes, formatDateTime } from '@/lib/format';
+
+const MONITOR_PRESET_OPTIONS: Array<{ value: MonitorPreset; label: string }> = [
+  { value: 'all', label: 'All Episodes' },
+  { value: 'future', label: 'Future Episodes' },
+  { value: 'missing', label: 'Missing Episodes' },
+  { value: 'existing', label: 'Existing Episodes' },
+  { value: 'first_season', label: 'First Season' },
+  { value: 'latest_season', label: 'Latest Season' },
+  { value: 'pilot', label: 'Pilot Episode' },
+  { value: 'none', label: 'None' },
+];
 
 const props = withDefaults(
   defineProps<{
@@ -26,9 +52,15 @@ const props = withDefaults(
     targets: VersionTargetDetailResponse[];
     activeTarget: VersionTargetDetailResponse | null;
     canManage: boolean;
+    canDelete?: boolean;
+    readOnlyMode?: boolean;
+    recycleBinPath?: string | null;
     busyAction?: string | null;
   }>(),
   {
+    canDelete: false,
+    readOnlyMode: false,
+    recycleBinPath: null,
     busyAction: null,
   },
 );
@@ -39,10 +71,24 @@ const emit = defineEmits<{
   interactiveSearchScope: [scope: { targetId: string; season?: number; episode?: number; label: string }];
 }>();
 
-const expandedSeasons = ref<Set<number>>(new Set());
+const expandedSeasons = ref<Record<number, boolean>>({});
+const initializedForItem = ref(false);
+const episodeFilter = ref<'all' | 'missing' | 'on_disk'>('all');
 const busyKey = ref<string | null>(null);
+const monitorError = ref('');
 
-// Sort seasons: regular seasons descending or ascending? Standard is Season 1..N with Specials (0) at bottom.
+// Match / reassign file to episode modal state
+const fileToMatch = ref<MediaFileResponse | null>(null);
+const matchEpisodeId = ref('');
+const savingFileMatch = ref(false);
+const fileMatchError = ref('');
+
+// Delete file confirmation state
+const fileToDelete = ref<MediaFileResponse | null>(null);
+const deletingFile = ref(false);
+const deleteFileError = ref<string | null>(null);
+
+// Sort seasons descending (latest regular season first) with Specials (0) at the bottom.
 const orderedSeasons = computed(() => {
   return [...props.seasons].sort((a, b) => {
     if (a.season_number === 0 && b.season_number !== 0) return 1;
@@ -51,23 +97,7 @@ const orderedSeasons = computed(() => {
   });
 });
 
-watch(
-  orderedSeasons,
-  (list) => {
-    if (expandedSeasons.value.size === 0 && list.length > 0) {
-      const firstRegular = list.find((s) => s.season_number > 0) ?? list[0];
-      expandedSeasons.value = new Set([firstRegular.season_number]);
-    }
-  },
-  { immediate: true },
-);
-
-function toggleSeason(seasonNumber: number): void {
-  const next = new Set(expandedSeasons.value);
-  if (next.has(seasonNumber)) next.delete(seasonNumber);
-  else next.add(seasonNumber);
-  expandedSeasons.value = next;
-}
+const hasAnyEpisodes = computed(() => props.seasons.some((s) => s.episodes.length > 0));
 
 // Fast lookup: targetId -> episodeId -> TargetEpisodeResponse
 const targetEpisodeMap = computed(() => {
@@ -102,18 +132,88 @@ function episodeStateForTarget(targetId: string, episodeId: string): TargetEpiso
   return targetEpisodeMap.value.get(targetId)?.get(episodeId) ?? null;
 }
 
-function isUnaired(ep: EpisodeResponse): boolean {
-  const raw = ep.air_timestamp ?? ep.air_date;
-  if (!raw) return true;
-  const ts = Date.parse(raw);
-  return !Number.isNaN(ts) && ts > Date.now();
+function filesForEpisode(episodeId: string | number): MediaFileResponse[] {
+  return activeFilesByEpisode.value.get(String(episodeId)) ?? [];
+}
+
+function episodeHasFile(ep: EpisodeResponse): boolean {
+  if (filesForEpisode(ep.id).length > 0) return true;
+  const activeId = props.activeTarget ? String(props.activeTarget.summary.id) : null;
+  if (!activeId) return false;
+  return episodeStateForTarget(activeId, String(ep.id))?.has_file ?? false;
+}
+
+function episodeMonitored(ep: EpisodeResponse): boolean {
+  const activeId = props.activeTarget ? String(props.activeTarget.summary.id) : null;
+  if (!activeId) return false;
+  return episodeStateForTarget(activeId, String(ep.id))?.monitored ?? false;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function parseLocalAirDate(airDate: string | null | undefined): Date | null {
+  if (!airDate) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(airDate.trim());
+  if (!m) {
+    const parsed = new Date(airDate);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+}
+
+function isEpisodeUpcoming(ep: EpisodeResponse): boolean {
+  if (ep.air_timestamp) {
+    const ts = Date.parse(ep.air_timestamp);
+    if (!Number.isNaN(ts)) return ts > Date.now();
+  }
+  const d = parseLocalAirDate(ep.air_date);
+  if (!d) return false;
+  const now = new Date();
+  const todayNoon = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+  return d.getTime() > todayNoon.getTime();
+}
+
+function formatEpisodeAirDate(airDate: string | null | undefined): string {
+  const d = parseLocalAirDate(airDate);
+  if (!d) return airDate || '';
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    }).format(d);
+  } catch {
+    return airDate || '';
+  }
+}
+
+function formatEpisodeAirRelative(ep: EpisodeResponse): string | null {
+  const d = parseLocalAirDate(ep.air_date);
+  if (!d) return null;
+  const now = new Date();
+  const todayNoon = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+  const diffDays = Math.round((d.getTime() - todayNoon.getTime()) / 86_400_000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Tomorrow';
+  if (diffDays === -1) return 'Yesterday';
+  if (diffDays > 1 && diffDays <= 90) return `In ${diffDays}d`;
+  if (diffDays < -1 && diffDays >= -30) return `${Math.abs(diffDays)}d ago`;
+  if (diffDays < -30 && diffDays >= -330) return `${Math.round(Math.abs(diffDays) / 30)}mo ago`;
+  return null;
+}
+
+function fileQualityLabel(f: MediaFileResponse): string | null {
+  if (f.quality_source && f.resolution) return `${f.quality_source}-${f.resolution}`;
+  return f.quality_tier || f.resolution || f.quality_source || null;
 }
 
 function episodeTone(state: TargetEpisodeResponse | null, ep: EpisodeResponse): LifecycleTone {
   if (!state || !state.monitored) return 'muted';
   if (state.cutoff_met) return 'ok';
   if (state.has_file) return 'warn';
-  if (isUnaired(ep)) return 'muted';
+  if (isEpisodeUpcoming(ep)) return 'muted';
   return 'err';
 }
 
@@ -122,13 +222,11 @@ function seasonStats(season: SeasonWithEpisodesResponse): {
   total: number;
   allMonitored: boolean;
 } {
-  const activeId = props.activeTarget ? String(props.activeTarget.summary.id) : null;
   let owned = 0;
   let monitoredCount = 0;
   for (const ep of season.episodes) {
-    const st = activeId ? episodeStateForTarget(activeId, String(ep.id)) : null;
-    if (st?.has_file) owned += 1;
-    if (st?.monitored) monitoredCount += 1;
+    if (episodeHasFile(ep)) owned += 1;
+    if (episodeMonitored(ep)) monitoredCount += 1;
   }
   return {
     owned,
@@ -137,19 +235,71 @@ function seasonStats(season: SeasonWithEpisodesResponse): {
   };
 }
 
-function fileSpecsSummary(files: MediaFileResponse[]): string | null {
-  const f = files[0];
-  if (!f) return null;
-  const parts = [f.resolution, f.hdr_format, f.video_codec, f.audio_codec, f.release_group].filter(
-    (p): p is string => Boolean(p),
-  );
-  return parts.length ? parts.join(' · ') : f.relative_path;
+function filteredEpisodesForSeason(season: SeasonWithEpisodesResponse): EpisodeResponse[] {
+  if (episodeFilter.value === 'missing') {
+    return season.episodes.filter((e) => !episodeHasFile(e));
+  }
+  if (episodeFilter.value === 'on_disk') {
+    return season.episodes.filter((e) => episodeHasFile(e));
+  }
+  return season.episodes;
 }
 
-const monitorError = ref('');
+function initExpandedSeasons(seasons: SeasonWithEpisodesResponse[]): void {
+  const next: Record<number, boolean> = {};
+  for (const s of seasons) {
+    if (s.season_number === 0) {
+      next[s.season_number] = false;
+    } else {
+      const owned = s.episodes.filter((e) => episodeHasFile(e)).length;
+      next[s.season_number] = s.episodes.length > 0 && owned < s.episodes.length;
+    }
+  }
+  expandedSeasons.value = next;
+  initializedForItem.value = true;
+}
+
+watch(
+  [orderedSeasons, () => props.activeTarget?.summary.id],
+  ([list], [, prevTargetId]) => {
+    if (list.length === 0) {
+      expandedSeasons.value = {};
+      initializedForItem.value = false;
+      return;
+    }
+    const targetChanged =
+      prevTargetId !== undefined && props.activeTarget?.summary.id !== prevTargetId;
+    if (!initializedForItem.value || targetChanged) {
+      initExpandedSeasons(list);
+    }
+  },
+  { immediate: true },
+);
+
+function toggleSeason(seasonNumber: number): void {
+  expandedSeasons.value = {
+    ...expandedSeasons.value,
+    [seasonNumber]: !expandedSeasons.value[seasonNumber],
+  };
+}
+
+async function handlePresetChange(preset: MonitorPreset): Promise<void> {
+  if (!props.activeTarget || !props.canManage || props.readOnlyMode) return;
+  busyKey.value = 'preset';
+  monitorError.value = '';
+  try {
+    await applyMonitorPreset(String(props.activeTarget.summary.id), { preset });
+    emit('changed');
+  } catch (err) {
+    monitorError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to apply monitor preset.';
+  } finally {
+    busyKey.value = null;
+  }
+}
 
 async function toggleSeasonMonitor(season: SeasonWithEpisodesResponse): Promise<void> {
-  if (!props.activeTarget || !props.canManage) return;
+  if (!props.activeTarget || !props.canManage || props.readOnlyMode) return;
   const stats = seasonStats(season);
   const key = `season-${season.season_number}`;
   busyKey.value = key;
@@ -167,7 +317,7 @@ async function toggleSeasonMonitor(season: SeasonWithEpisodesResponse): Promise<
 }
 
 async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
-  if (!props.activeTarget || !props.canManage) return;
+  if (!props.activeTarget || !props.canManage || props.readOnlyMode) return;
   const activeId = String(props.activeTarget.summary.id);
   const current = episodeStateForTarget(activeId, String(ep.id));
   const key = `ep-${ep.id}`;
@@ -187,6 +337,57 @@ async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
   }
 }
 
+function openMatchFile(file: MediaFileResponse): void {
+  if (!props.canManage || props.readOnlyMode) return;
+  fileToMatch.value = file;
+  matchEpisodeId.value = file.episode_ids[0] ? String(file.episode_ids[0]) : '';
+  fileMatchError.value = '';
+}
+
+async function saveFileMatch(): Promise<void> {
+  if (!fileToMatch.value) return;
+  savingFileMatch.value = true;
+  fileMatchError.value = '';
+  try {
+    await assignFileEpisodes(String(fileToMatch.value.id), {
+      episode_ids: matchEpisodeId.value ? [matchEpisodeId.value] : [],
+    });
+    fileToMatch.value = null;
+    emit('changed');
+  } catch (err) {
+    fileMatchError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to reassign file to episode.';
+  } finally {
+    savingFileMatch.value = false;
+  }
+}
+
+function openDeleteFile(file: MediaFileResponse): void {
+  if (!props.canDelete || props.readOnlyMode) return;
+  deleteFileError.value = null;
+  fileToDelete.value = file;
+}
+
+async function confirmDeleteFile(): Promise<void> {
+  if (!fileToDelete.value) return;
+  deletingFile.value = true;
+  deleteFileError.value = null;
+  try {
+    await deleteMediaFile(String(fileToDelete.value.id));
+    fileToDelete.value = null;
+    emit('changed');
+  } catch (err) {
+    deleteFileError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to delete media file.';
+  } finally {
+    deletingFile.value = false;
+  }
+}
+
+function seasonLabel(season: SeasonWithEpisodesResponse): string {
+  return season.name || (season.season_number === 0 ? 'Specials' : `Season ${season.season_number}`);
+}
+
 function seasonYear(season: SeasonWithEpisodesResponse): string | null {
   if (!season.air_date) return null;
   return season.air_date.slice(0, 4);
@@ -202,227 +403,496 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
     >
       {{ monitorError }}
     </div>
-    <div class="flex items-center justify-between gap-2">
-      <span class="micro-label">SEASONS &amp; EPISODES</span>
-      <span class="font-mono text-[11px] tabular-nums text-muted">
-        {{ orderedSeasons.length }} {{ orderedSeasons.length === 1 ? 'season' : 'seasons' }}
-      </span>
+
+    <!-- Section Header: Heading + Monitor Preset + Episode Filter -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h2 class="micro-label">SEASONS &amp; EPISODES</h2>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <select
+          v-if="canManage && activeTarget"
+          :value="activeTarget.summary.monitor_preset || 'all'"
+          :disabled="readOnlyMode || busyKey === 'preset'"
+          class="field h-10 sm:h-8 w-auto max-w-full px-2.5 text-base sm:text-xs"
+          title="Monitor preset"
+          aria-label="Monitor preset"
+          @change="handlePresetChange(($event.target as HTMLSelectElement).value as MonitorPreset)"
+        >
+          <option v-for="opt in MONITOR_PRESET_OPTIONS" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
+        </select>
+
+        <div class="flex items-center gap-1 border border-border bg-card p-0.5 rounded-ui text-xs">
+          <button
+            type="button"
+            class="min-h-9 sm:min-h-7 px-2.5 sm:px-2 py-1 rounded-chip transition-colors cursor-pointer"
+            :class="
+              episodeFilter === 'all'
+                ? 'bg-accent text-accent-fg font-medium'
+                : 'text-muted hover:text-fg'
+            "
+            @click="episodeFilter = 'all'"
+          >
+            All
+          </button>
+          <button
+            type="button"
+            class="min-h-9 sm:min-h-7 px-2.5 sm:px-2 py-1 rounded-chip transition-colors cursor-pointer"
+            :class="
+              episodeFilter === 'missing'
+                ? 'bg-accent text-accent-fg font-medium'
+                : 'text-muted hover:text-fg'
+            "
+            @click="episodeFilter = 'missing'"
+          >
+            Missing
+          </button>
+          <button
+            type="button"
+            class="min-h-9 sm:min-h-7 px-2.5 sm:px-2 py-1 rounded-chip transition-colors cursor-pointer"
+            :class="
+              episodeFilter === 'on_disk'
+                ? 'bg-accent text-accent-fg font-medium'
+                : 'text-muted hover:text-fg'
+            "
+            @click="episodeFilter = 'on_disk'"
+          >
+            On Disk
+          </button>
+        </div>
+      </div>
     </div>
 
+    <!-- Season Cards -->
     <div
       v-for="season in orderedSeasons"
       :key="String(season.id)"
       class="border border-border bg-card rounded-ui overflow-hidden"
     >
-      <!-- Season Accordion Header -->
-      <div class="flex flex-wrap items-center justify-between gap-2 bg-obi px-3.5 py-2.5 border-b border-border">
-        <button
-          type="button"
-          class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
-          @click="toggleSeason(season.season_number)"
-        >
-          <ChevronDown
-            v-if="expandedSeasons.has(season.season_number)"
-            class="h-4 w-4 shrink-0 text-muted"
-          />
-          <ChevronRight v-else class="h-4 w-4 shrink-0 text-muted" />
-          <span class="text-sm font-semibold text-fg truncate">
-            {{ season.name || (season.season_number === 0 ? 'Specials' : `Season ${season.season_number}`) }}
-          </span>
-          <span
-            v-if="seasonYear(season)"
-            class="font-mono text-xs tabular-nums text-muted shrink-0"
-          >
-            {{ seasonYear(season) }}
-          </span>
-          <span
-            class="px-1.5 py-0.5 font-mono text-[11px] tabular-nums border border-border bg-card text-fg rounded-chip shrink-0"
-          >
-            {{ seasonStats(season).owned }} / {{ seasonStats(season).total }}
-          </span>
-        </button>
-
-        <div v-if="canManage && activeTarget" class="flex items-center gap-1.5 shrink-0">
+      <!-- Season Header -->
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 bg-obi px-4 py-3 sm:px-5 sm:py-3"
+        :class="{ 'border-b border-border': expandedSeasons[season.season_number] }"
+      >
+        <div class="flex min-w-0 flex-1 items-center gap-1.5">
           <button
+            v-if="canManage && activeTarget"
             type="button"
-            class="btn btn-sm"
-            :disabled="busyKey === `season-${season.season_number}`"
+            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+            :disabled="readOnlyMode || busyKey === `season-${season.season_number}`"
             :title="seasonStats(season).allMonitored ? 'Unmonitor season' : 'Monitor season'"
-            @click="toggleSeasonMonitor(season)"
+            :aria-label="
+              seasonStats(season).allMonitored
+                ? `Unmonitor ${seasonLabel(season)}`
+                : `Monitor ${seasonLabel(season)}`
+            "
+            @click.stop="toggleSeasonMonitor(season)"
           >
             <Loader2
               v-if="busyKey === `season-${season.season_number}`"
-              class="h-3.5 w-3.5 animate-spin"
+              class="h-4 w-4 animate-spin"
             />
-            <Eye v-else-if="seasonStats(season).allMonitored" class="h-3.5 w-3.5 text-ok" />
-            <EyeOff v-else class="h-3.5 w-3.5 text-subtle" />
+            <BookmarkCheck v-else-if="seasonStats(season).allMonitored" class="h-4 w-4 text-ok" />
+            <Bookmark v-else class="h-4 w-4 opacity-50" />
           </button>
 
           <button
             type="button"
-            class="btn btn-sm"
+            class="flex min-w-0 flex-1 items-center gap-1.5 text-left text-base font-semibold text-fg hover:text-accent transition-colors cursor-pointer"
+            @click="toggleSeason(season.season_number)"
+          >
+            <ChevronDown
+              v-if="expandedSeasons[season.season_number]"
+              class="h-4 w-4 shrink-0 text-muted"
+            />
+            <ChevronRight v-else class="h-4 w-4 shrink-0 text-muted" />
+            <span class="truncate">{{ seasonLabel(season) }}</span>
+            <span
+              v-if="seasonYear(season)"
+              class="font-mono text-xs font-normal tabular-nums text-muted shrink-0"
+            >
+              {{ seasonYear(season) }}
+            </span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <span
+            class="px-2 py-0.5 font-mono text-xs tabular-nums border border-border bg-card text-fg rounded-chip"
+          >
+            {{ seasonStats(season).owned }} / {{ seasonStats(season).total }} on disk
+          </span>
+
+          <button
+            v-if="canManage && activeTarget"
+            type="button"
+            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
             :disabled="Boolean(busyAction)"
-            title="Auto search season"
-            @click="
+            :title="`Auto search ${seasonLabel(season)}`"
+            :aria-label="`Auto search ${seasonLabel(season)}`"
+            @click.stop="
               emit('autoSearchScope', {
                 targetId: String(activeTarget.summary.id),
                 season: season.season_number,
               })
             "
           >
-            <Zap class="h-3.5 w-3.5" />
-            <span class="hidden sm:inline">Auto</span>
+            <Zap class="h-3.5 w-3.5 text-warn" />
           </button>
 
           <button
+            v-if="canManage && activeTarget"
             type="button"
-            class="btn btn-sm"
+            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
             :disabled="Boolean(busyAction)"
-            title="Interactive search season"
-            @click="
+            :title="`Interactive search ${seasonLabel(season)}`"
+            :aria-label="`Interactive search ${seasonLabel(season)}`"
+            @click.stop="
               emit('interactiveSearchScope', {
                 targetId: String(activeTarget.summary.id),
                 season: season.season_number,
-                label: season.season_number === 0 ? 'Specials' : `Season ${season.season_number}`,
+                label: seasonLabel(season),
               })
             "
           >
             <Search class="h-3.5 w-3.5" />
-            <span class="hidden sm:inline">Interactive</span>
           </button>
         </div>
       </div>
 
       <!-- Episode Rows -->
       <div
-        v-if="expandedSeasons.has(season.season_number)"
-        class="divide-y divide-border"
+        v-if="expandedSeasons[season.season_number]"
+        class="divide-y divide-border text-xs"
       >
         <div
-          v-if="season.episodes.length === 0"
+          v-if="filteredEpisodesForSeason(season).length === 0"
           class="px-4 py-4 text-xs text-muted text-center"
         >
-          No episodes listed for this season.
+          {{
+            season.episodes.length === 0
+              ? 'No episodes listed for this season.'
+              : `No ${episodeFilter === 'missing' ? 'missing' : 'on-disk'} episodes in this season.`
+          }}
         </div>
 
         <div
-          v-for="ep in season.episodes"
+          v-for="ep in filteredEpisodesForSeason(season)"
           :key="String(ep.id)"
-          class="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 hover:bg-obi/50 transition-colors"
+          class="border-l-4 px-3.5 py-3 sm:px-5 sm:py-2.5 transition-colors hover:bg-obi/40"
+          :class="
+            episodeHasFile(ep)
+              ? 'border-l-ok'
+              : isEpisodeUpcoming(ep)
+                ? 'border-l-info'
+                : 'border-l-warn'
+          "
         >
-          <div class="flex items-start gap-2.5 min-w-0 flex-1">
-            <!-- Episode Monitor Toggle -->
-            <button
-              v-if="canManage && activeTarget"
-              type="button"
-              class="mt-0.5 flex h-7 w-7 sm:h-6 sm:w-6 shrink-0 items-center justify-center border border-border bg-bg rounded-ui cursor-pointer hover:border-border-strong"
-              :disabled="busyKey === `ep-${ep.id}`"
-              :aria-label="`Toggle monitoring for episode ${ep.episode_number}`"
-              @click="toggleEpisodeMonitor(ep)"
-            >
-              <Loader2 v-if="busyKey === `ep-${ep.id}`" class="h-3 w-3 animate-spin text-muted" />
-              <Eye
-                v-else-if="episodeStateForTarget(String(activeTarget.summary.id), String(ep.id))?.monitored"
-                class="h-3.5 w-3.5 text-ok"
-              />
-              <EyeOff v-else class="h-3.5 w-3.5 text-subtle" />
-            </button>
+          <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <!-- Left: Bookmark + Code + Title + Spec Strip / Status -->
+            <div class="flex min-w-0 flex-1 items-start gap-2">
+              <button
+                v-if="canManage && activeTarget"
+                type="button"
+                class="-ml-1.5 inline-flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+                :disabled="readOnlyMode || busyKey === `ep-${ep.id}`"
+                :aria-label="
+                  episodeMonitored(ep)
+                    ? `Unmonitor S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`
+                    : `Monitor S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`
+                "
+                @click="toggleEpisodeMonitor(ep)"
+              >
+                <Loader2 v-if="busyKey === `ep-${ep.id}`" class="h-3.5 w-3.5 animate-spin" />
+                <BookmarkCheck v-else-if="episodeMonitored(ep)" class="h-4 w-4 text-ok" />
+                <Bookmark v-else class="h-4 w-4 opacity-40" />
+              </button>
 
-            <!-- Episode Number & Title + MediaInfo / Status -->
-            <div class="min-w-0 flex-1 space-y-1">
-              <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
-                <span class="font-mono text-xs font-semibold tabular-nums text-fg shrink-0">
-                  E{{ String(ep.episode_number).padStart(2, '0') }}
-                </span>
-                <span
-                  v-if="mediaType === 'anime' && ep.absolute_number != null"
-                  class="font-mono text-[11px] tabular-nums text-accent shrink-0"
-                >
-                  #{{ ep.absolute_number }}
-                </span>
-                <span class="text-sm text-fg font-medium break-words min-w-0">
-                  {{ ep.title || 'TBA' }}
-                </span>
-              </div>
-
-              <!-- MediaInfo or status line -->
-              <div class="font-mono text-[11px] text-muted break-words">
-                <template v-if="activeFilesByEpisode.get(String(ep.id))?.length">
-                  {{ fileSpecsSummary(activeFilesByEpisode.get(String(ep.id)) ?? []) }}
-                </template>
-                <template v-else-if="isUnaired(ep)">
-                  <span class="text-subtle">Unaired</span>
-                </template>
-                <template v-else>
-                  <span class="text-err">Missing</span>
-                </template>
-              </div>
-
-              <!-- Per-Episode Multi-Version Status Matrix (when > 1 version target) -->
-              <div v-if="targets.length > 1" class="flex flex-wrap items-center gap-1 pt-0.5">
-                <span
-                  v-for="t in targets"
-                  :key="`${ep.id}-${t.summary.id}`"
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg rounded-chip"
-                >
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span class="font-mono text-xs font-semibold text-muted tabular-nums shrink-0">
+                    S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
+                  </span>
                   <span
-                    class="h-1.5 w-1.5 rounded-full shrink-0"
-                    :style="{
-                      backgroundColor: toneColorVar(
-                        episodeTone(episodeStateForTarget(String(t.summary.id), String(ep.id)), ep),
-                      ),
-                    }"
-                  />
-                  <span class="text-muted">{{ t.summary.label }}</span>
-                </span>
+                    v-if="mediaType === 'anime' && ep.absolute_number != null"
+                    class="font-mono text-[11px] tabular-nums text-accent shrink-0"
+                  >
+                    #{{ ep.absolute_number }}
+                  </span>
+                  <span class="font-semibold text-sm sm:text-xs text-fg break-words">
+                    {{ ep.title || `Episode ${ep.episode_number}` }}
+                  </span>
+                  <span
+                    v-if="filesForEpisode(ep.id).length > 1"
+                    class="px-1.5 py-0.5 font-mono text-[10px] border border-warn/40 bg-warn-soft text-warn rounded-chip"
+                  >
+                    {{ filesForEpisode(ep.id).length }} files
+                  </span>
+                </div>
+
+                <!-- Owned episode spec line(s) -->
+                <template v-if="filesForEpisode(ep.id).length > 0">
+                  <div
+                    v-for="f in filesForEpisode(ep.id)"
+                    :key="String(f.id)"
+                    :title="f.relative_path"
+                    class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-muted"
+                  >
+                    <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span v-if="fileQualityLabel(f)" class="font-semibold text-ok">
+                        {{ fileQualityLabel(f) }}
+                      </span>
+                      <template v-if="f.hdr_format">
+                        <span v-if="fileQualityLabel(f)" aria-hidden="true">·</span>
+                        <span class="font-medium text-info">{{ f.hdr_format }}</span>
+                      </template>
+                      <template v-if="f.video_codec">
+                        <span aria-hidden="true">·</span>
+                        <span>{{ f.video_codec }}</span>
+                      </template>
+                      <template v-if="f.audio_codec">
+                        <span aria-hidden="true">·</span>
+                        <span>{{ f.audio_codec }}{{ f.audio_channels ? ` ${f.audio_channels}` : '' }}</span>
+                      </template>
+                      <span aria-hidden="true">·</span>
+                      <span class="font-mono tabular-nums">{{ formatBytes(f.size_bytes) }}</span>
+                      <template v-if="f.release_group">
+                        <span aria-hidden="true">·</span>
+                        <span class="font-mono">-{{ f.release_group }}</span>
+                      </template>
+                      <template v-if="f.custom_format_score != null && f.custom_format_score !== 0">
+                        <span aria-hidden="true">·</span>
+                        <span
+                          class="font-medium tabular-nums"
+                          :class="f.custom_format_score > 0 ? 'text-ok' : 'text-err'"
+                        >
+                          CF {{ f.custom_format_score > 0 ? `+${f.custom_format_score}` : f.custom_format_score }}
+                        </span>
+                      </template>
+                    </div>
+
+                    <div
+                      v-if="filesForEpisode(ep.id).length > 1"
+                      class="flex shrink-0 items-center gap-1"
+                    >
+                      <button
+                        v-if="canManage && hasAnyEpisodes && !readOnlyMode"
+                        type="button"
+                        class="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
+                        aria-label="Reassign file to episode"
+                        title="Reassign file to episode"
+                        @click="openMatchFile(f)"
+                      >
+                        <Link2 class="h-3 w-3" />
+                      </button>
+                      <button
+                        v-if="canDelete && !readOnlyMode"
+                        type="button"
+                        class="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-ui text-err hover:bg-err-soft transition-colors cursor-pointer"
+                        aria-label="Delete file"
+                        title="Delete file"
+                        @click="openDeleteFile(f)"
+                      >
+                        <Trash2 class="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- Unaired or Missing status sub-line -->
+                <div
+                  v-else-if="isEpisodeUpcoming(ep)"
+                  class="text-[11px] font-medium text-info"
+                >
+                  Unaired
+                </div>
+                <div v-else class="text-[11px] font-medium text-warn">
+                  Missing
+                </div>
+
+                <!-- Per-Episode Multi-Version Status Matrix (when > 1 version target) -->
+                <div v-if="targets.length > 1" class="flex flex-wrap items-center gap-1 pt-0.5">
+                  <span
+                    v-for="t in targets"
+                    :key="`${ep.id}-${t.summary.id}`"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg rounded-chip"
+                  >
+                    <span
+                      class="h-1.5 w-1.5 rounded-full shrink-0"
+                      :style="{
+                        backgroundColor: toneColorVar(
+                          episodeTone(episodeStateForTarget(String(t.summary.id), String(ep.id)), ep),
+                        ),
+                      }"
+                    />
+                    <span class="text-muted">{{ t.summary.label }}</span>
+                  </span>
+                </div>
               </div>
             </div>
-          </div>
 
-          <!-- Right: Air Date + Episode Search Triggers -->
-          <div class="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 pl-9 sm:pl-0">
-            <span class="font-mono text-xs tabular-nums text-muted whitespace-nowrap">
-              {{ formatDate(ep.air_date ?? ep.air_timestamp) }}
-            </span>
+            <!-- Right: Dedicated Air Date Pill + Action Icons -->
+            <div class="flex flex-wrap sm:flex-nowrap items-center justify-between sm:justify-end gap-2 shrink-0 pl-7 sm:pl-0">
+              <div
+                v-if="ep.air_date"
+                class="inline-flex items-center justify-between gap-2 border border-border bg-bg/80 px-2.5 py-1 text-[11px] tabular-nums rounded-ui sm:w-44"
+                :title="ep.air_timestamp ? `Airs ${formatDateTime(ep.air_timestamp)}` : undefined"
+              >
+                <span class="inline-flex items-center gap-1.5 text-fg">
+                  <Calendar class="h-3 w-3 shrink-0 text-muted" />
+                  <span>{{ formatEpisodeAirDate(ep.air_date) }}</span>
+                </span>
+                <span
+                  v-if="formatEpisodeAirRelative(ep)"
+                  class="text-[10px] font-medium"
+                  :class="isEpisodeUpcoming(ep) ? 'text-info' : 'text-muted'"
+                >
+                  {{ formatEpisodeAirRelative(ep) }}
+                </span>
+              </div>
 
-            <div v-if="canManage && activeTarget" class="flex items-center gap-1">
-              <button
-                type="button"
-                class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-obi rounded-ui cursor-pointer disabled:opacity-40"
-                :disabled="Boolean(busyAction)"
-                title="Auto search episode"
-                aria-label="Auto search episode"
-                @click="
-                  emit('autoSearchScope', {
-                    targetId: String(activeTarget.summary.id),
-                    season: season.season_number,
-                    episode: ep.episode_number,
-                  })
-                "
-              >
-                <Zap class="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-obi rounded-ui cursor-pointer disabled:opacity-40"
-                :disabled="Boolean(busyAction)"
-                title="Interactive search episode"
-                aria-label="Interactive search episode"
-                @click="
-                  emit('interactiveSearchScope', {
-                    targetId: String(activeTarget.summary.id),
-                    season: season.season_number,
-                    episode: ep.episode_number,
-                    label: `S${String(season.season_number).padStart(2, '0')}E${String(ep.episode_number).padStart(2, '0')}`,
-                  })
-                "
-              >
-                <Search class="h-3.5 w-3.5" />
-              </button>
+              <div class="flex items-center gap-1 shrink-0">
+                <button
+                  v-if="canManage && activeTarget"
+                  type="button"
+                  class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+                  :disabled="Boolean(busyAction)"
+                  title="Auto search episode"
+                  :aria-label="`Auto search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
+                  @click="
+                    emit('autoSearchScope', {
+                      targetId: String(activeTarget.summary.id),
+                      season: season.season_number,
+                      episode: ep.episode_number,
+                    })
+                  "
+                >
+                  <Zap class="h-3.5 w-3.5 text-warn" />
+                </button>
+                <button
+                  v-if="canManage && activeTarget"
+                  type="button"
+                  class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+                  :disabled="Boolean(busyAction)"
+                  title="Interactive search episode"
+                  :aria-label="`Interactive search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
+                  @click="
+                    emit('interactiveSearchScope', {
+                      targetId: String(activeTarget.summary.id),
+                      season: season.season_number,
+                      episode: ep.episode_number,
+                      label: `S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`,
+                    })
+                  "
+                >
+                  <Search class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  v-if="filesForEpisode(ep.id).length === 1 && canManage && hasAnyEpisodes && !readOnlyMode"
+                  type="button"
+                  class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
+                  aria-label="Reassign file to episode"
+                  title="Reassign file to episode"
+                  @click="openMatchFile(filesForEpisode(ep.id)[0]!)"
+                >
+                  <Link2 class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  v-if="filesForEpisode(ep.id).length === 1 && canDelete && !readOnlyMode"
+                  type="button"
+                  class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-err hover:bg-err-soft transition-colors cursor-pointer"
+                  aria-label="Delete file"
+                  title="Delete file"
+                  @click="openDeleteFile(filesForEpisode(ep.id)[0]!)"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </div>
+
+    <!-- Match / Reassign File to Episode Modal -->
+    <ArchitecturalModal
+      :open="Boolean(fileToMatch)"
+      title="Match File to Episode"
+      :subtitle="fileToMatch?.relative_path ?? null"
+      size="sm"
+      @close="fileToMatch = null"
+    >
+      <div class="space-y-4">
+        <div
+          v-if="fileMatchError"
+          role="alert"
+          class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
+        >
+          {{ fileMatchError }}
+        </div>
+
+        <div class="space-y-1.5">
+          <label for="match-episode-select" class="micro-label block">ASSIGN TO EPISODE</label>
+          <select
+            id="match-episode-select"
+            v-model="matchEpisodeId"
+            class="field w-full text-base sm:text-sm"
+          >
+            <option value="">Unmatched (no episode)</option>
+            <optgroup
+              v-for="s in orderedSeasons"
+              :key="String(s.id)"
+              :label="seasonLabel(s)"
+            >
+              <option v-for="ep in s.episodes" :key="String(ep.id)" :value="String(ep.id)">
+                S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }} — {{ ep.title || `Episode ${ep.episode_number}` }}
+              </option>
+            </optgroup>
+          </select>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="savingFileMatch"
+            @click="fileToMatch = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="savingFileMatch"
+            @click="saveFileMatch"
+          >
+            {{ savingFileMatch ? 'Saving…' : 'Save Match' }}
+          </button>
+        </div>
+      </template>
+    </ArchitecturalModal>
+
+    <!-- Delete File Confirmation Modal -->
+    <ConfirmModal
+      :open="Boolean(fileToDelete)"
+      title="Delete Media File"
+      :message="
+        fileToDelete
+          ? recycleBinPath
+            ? `Move ${fileToDelete.relative_path} to the recycle bin (${recycleBinPath})?`
+            : `Permanently delete ${fileToDelete.relative_path} from disk?`
+          : ''
+      "
+      confirm-label="Delete File"
+      :danger="true"
+      :busy="deletingFile"
+      :error="deleteFileError"
+      @close="fileToDelete = null"
+      @confirm="confirmDeleteFile"
+    />
   </section>
 </template>
+

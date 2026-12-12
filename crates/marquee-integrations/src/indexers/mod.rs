@@ -102,6 +102,7 @@ pub struct RawRelease {
     pub protocol: DownloadProtocol,
     pub size_bytes: Option<u64>,
     pub seeders: Option<i32>,
+    pub leechers: Option<i32>,
     pub peers: Option<i32>,
     pub grabs: Option<i32>,
     pub info_hash: Option<String>,

@@ -12,10 +12,12 @@ const props = withDefaults(
     canManage: boolean;
     readOnlyMode?: boolean;
     recycleBinPath?: string | null;
+    heading?: string;
   }>(),
   {
     readOnlyMode: false,
     recycleBinPath: null,
+    heading: 'OWNED FILES',
   },
 );
 
@@ -74,7 +76,7 @@ async function confirmDelete(): Promise<void> {
 <template>
   <div class="space-y-2">
     <div class="flex items-center justify-between gap-2">
-      <span class="micro-label">OWNED FILES</span>
+      <span class="micro-label">{{ heading }}</span>
       <span class="font-mono text-[11px] tabular-nums text-muted">
         {{ files.length }} {{ files.length === 1 ? 'file' : 'files' }}
       </span>

@@ -139,6 +139,8 @@ async fn torznab_caps_and_three_stage_tv_fallback_and_xml_parsing() {
     assert_eq!(rel.title, "[SubsPlease] Frieren - 02 (1080p) & Extended");
     assert_eq!(rel.protocol, DownloadProtocol::Torrent);
     assert_eq!(rel.seeders, Some(42));
+    assert_eq!(rel.leechers, Some(8));
+    assert_eq!(rel.peers, Some(50));
     assert_eq!(rel.grabs, Some(120));
     assert_eq!(
         rel.info_hash.as_deref(),
@@ -383,6 +385,7 @@ async fn indexer_and_prowlarr_regression_hardening() {
     assert_eq!(items[0].title, "Caf&eacute; Anime & Movie");
     assert_eq!(items[0].download_url, "https://idx.local/dl/1.torrent");
     assert_eq!(items[0].peers, Some(50));
+    assert_eq!(items[0].leechers, Some(8));
     assert_eq!(items[0].seeders, None);
     assert_eq!(
         items[0].info_hash.as_deref(),

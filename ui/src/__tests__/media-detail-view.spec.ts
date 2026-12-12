@@ -15,6 +15,8 @@ const deleteTargetMock = vi.fn().mockResolvedValue(undefined);
 const interactiveSearchMock = vi.fn();
 const previewOrganizeMock = vi.fn();
 const applyOrganizeMock = vi.fn().mockResolvedValue({ job_id: '88' });
+const applyMonitorPresetMock = vi.fn().mockResolvedValue({});
+const assignFileEpisodesMock = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
@@ -24,6 +26,7 @@ vi.mock('@/api/media', () => ({
   rematchMediaItem: vi.fn().mockResolvedValue({}),
   rescanMedia: vi.fn().mockResolvedValue({ job_id: '77' }),
   deleteMediaFile: vi.fn().mockResolvedValue({}),
+  assignFileEpisodes: (...args: unknown[]) => assignFileEpisodesMock(...args),
   upsertMovie: vi.fn().mockResolvedValue({}),
   upsertSeries: vi.fn().mockResolvedValue({}),
 }));
@@ -34,6 +37,7 @@ vi.mock('@/api/targets', () => ({
   createTarget: vi.fn(),
   updateTarget: vi.fn(),
   deleteTarget: (...args: unknown[]) => deleteTargetMock(...args),
+  applyMonitorPreset: (...args: unknown[]) => applyMonitorPresetMock(...args),
   setSeasonMonitoring: vi.fn().mockResolvedValue({}),
   setEpisodesMonitoring: vi.fn().mockResolvedValue({}),
 }));
@@ -166,6 +170,7 @@ describe('MediaDetailView', () => {
     interactiveSearchMock.mockReset().mockResolvedValue({
       version_target_id: '100',
       query_used: 'Dune 2021',
+      has_quality_profile: true,
       indexers_queried: 1,
       indexer_errors: [],
       releases: [
@@ -177,7 +182,7 @@ describe('MediaDetailView', () => {
           title: 'Dune.2021.2160p.UHD.BluRay.REMUX.DV-FraMeSToR',
           download_url_redacted: 'https://example.invalid/dl/1',
           quality: 'Remux-2160p',
-          quality_rank: 10,
+          quality_rank: 0,
           custom_format_score: 2500,
           matched_formats: [{ name: 'DV HDR10', score: 1500 }],
           accepted: true,
@@ -190,7 +195,8 @@ describe('MediaDetailView', () => {
           matched_episode_ids: [],
           size_bytes: 65_000_000_000,
           seeders: 42,
-          peers: 3,
+          leechers: 7,
+          peers: 49,
           age_hours: 12,
         },
       ],
@@ -282,6 +288,57 @@ describe('MediaDetailView', () => {
     );
     expect(document.body.textContent).toContain('Dune.2021.2160p.UHD.BluRay.REMUX.DV-FraMeSToR');
     expect(document.body.textContent).toContain('DV HDR10 (+1500)');
+    expect(document.body.textContent).toContain('Seed / Leech');
+    expect(document.body.textContent).toMatch(/42\s*\/\s*7/);
+    wrapper.unmount();
+  });
+
+  it('displays unscored interactive search results when target has no quality profile', async () => {
+    interactiveSearchMock.mockResolvedValueOnce({
+      version_target_id: '100',
+      query_used: 'Dune 2021',
+      has_quality_profile: false,
+      indexers_queried: 1,
+      indexer_errors: [],
+      releases: [
+        {
+          guid: 'rel-unscored',
+          indexer_id: '1',
+          indexer_name: 'BTN',
+          protocol: 'torrent',
+          title: 'Dune.2021.1080p.WEB-DL-GRP',
+          download_url_redacted: 'https://example.invalid/dl/2',
+          quality: 'WEBDL-1080p',
+          quality_rank: null,
+          custom_format_score: 0,
+          matched_formats: [],
+          accepted: true,
+          rejection_reasons: [],
+          flags: [],
+          is_freeleech: false,
+          is_blocklisted: false,
+          is_season_pack: false,
+          is_upgrade: false,
+          matched_episode_ids: [],
+          size_bytes: 8_000_000_000,
+          seeders: 18,
+          leechers: 4,
+          peers: 22,
+          age_hours: 6,
+        },
+      ],
+    });
+
+    const { wrapper } = await mountDetail();
+    const interactiveBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Interactive Search'));
+    await interactiveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('No quality profile · unscored');
+    expect(document.body.textContent).toContain('Dune.2021.1080p.WEB-DL-GRP');
+    expect(document.body.textContent).toMatch(/18\s*\/\s*4/);
     wrapper.unmount();
   });
 
@@ -597,6 +654,148 @@ describe('MediaDetailView', () => {
 
     expect(deleteTargetMock).toHaveBeenCalledWith('101', { deleteFiles: false });
     expect(deleteMediaMock).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('renders v1-style TV season & episode layout with filter, preset, spec strip, and air date pill', async () => {
+    getMediaMock.mockResolvedValueOnce({
+      id: '99',
+      media_type: 'series',
+      title: 'Severance',
+      sort_title: 'severance',
+      original_title: 'Severance',
+      year: 2022,
+      overview: 'Work-life balance taken literally.',
+      status: 'continuing',
+      runtime_minutes: 50,
+      tmdb_id: 95396,
+      imdb_id: 'tt11280740',
+      tvdb_id: 371980,
+      poster_url: null,
+      backdrop_url: null,
+      genres: ['Drama', 'Sci-Fi'],
+      aliases: [],
+      external_ids: [],
+      seasons: [
+        {
+          id: 's1',
+          season_number: 1,
+          name: 'Season 1',
+          air_date: '2022-02-18',
+          episodes: [
+            {
+              id: 'ep1',
+              season_number: 1,
+              episode_number: 1,
+              absolute_number: null,
+              title: 'Good News About Hell',
+              air_date: '2022-02-18',
+              air_timestamp: '2022-02-18T05:00:00Z',
+            },
+            {
+              id: 'ep2',
+              season_number: 1,
+              episode_number: 2,
+              absolute_number: null,
+              title: 'Half Loop',
+              air_date: '2022-02-18',
+              air_timestamp: '2022-02-18T05:00:00Z',
+            },
+          ],
+        },
+      ],
+      created_at: '2025-01-01T00:00:00Z',
+      updated_at: '2025-01-01T00:00:00Z',
+    });
+
+    const seriesTarget = {
+      summary: {
+        id: '200',
+        media_item_id: '99',
+        library_id: '2',
+        root_folder_id: '2',
+        label: 'Default',
+        edition: null,
+        folder_path: '/mnt/tv/Severance (2022)',
+        quality_profile_id: '1',
+        monitored: true,
+        monitor_preset: 'all',
+        minimum_availability: 'released',
+        use_season_folders: true,
+        source_kind: 'manual',
+        file_count: 1,
+        total_size_bytes: 4_500_000_000,
+        owned_episodes: 1,
+        monitored_episodes: 2,
+        cutoff_met: false,
+        tag_ids: [],
+        routing_mode: 'auto',
+      },
+      files: [
+        {
+          id: '501',
+          version_target_id: '200',
+          relative_path: 'Season 01/Severance.S01E01.1080p.WEB-DL.DDP5.1.H.265-NTb.mkv',
+          original_filename: null,
+          size_bytes: 4_500_000_000,
+          quality_tier: 'WEBDL-1080p',
+          resolution: '1080p',
+          quality_source: 'WEBDL',
+          video_codec: 'HEVC',
+          audio_codec: 'DDP',
+          audio_channels: '5.1',
+          hdr_format: 'Dolby Vision',
+          release_group: 'NTb',
+          edition: null,
+          custom_format_score: 250,
+          episode_ids: ['ep1'],
+          discovered_at: '2025-01-02T00:00:00Z',
+        },
+      ],
+      episodes: [
+        { episode_id: 'ep1', monitored: true, has_file: true, cutoff_met: true },
+        { episode_id: 'ep2', monitored: true, has_file: false, cutoff_met: false },
+      ],
+    };
+
+    listTargetsMock.mockResolvedValueOnce({
+      items: [seriesTarget.summary],
+      total: 1,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockResolvedValueOnce(seriesTarget);
+
+    const { wrapper } = await mountDetail();
+
+    // Incomplete Season 1 auto-expands, showing on-disk ratio, S01E01 code, spec strip, and Missing state
+    expect(wrapper.text()).toContain('1 / 2 on disk');
+    expect(wrapper.text()).toContain('S01E01');
+    expect(wrapper.text()).toContain('Good News About Hell');
+    expect(wrapper.text()).toContain('WEBDL-1080p');
+    expect(wrapper.text()).toContain('Dolby Vision');
+    expect(wrapper.text()).toContain('-NTb');
+    expect(wrapper.text()).toContain('CF +250');
+    expect(wrapper.text()).toContain('S01E02');
+    expect(wrapper.text()).toContain('Half Loop');
+    expect(wrapper.text()).toContain('Missing');
+    // Matched episode files are shown inline, not duplicated in an Owned Files ledger above
+    expect(wrapper.text()).not.toContain('OWNED FILES');
+
+    // Filter to Missing hides S01E01
+    const missingBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Missing');
+    await missingBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('Good News About Hell');
+    expect(wrapper.text()).toContain('Half Loop');
+
+    // Monitor preset change calls applyMonitorPreset
+    const presetSelect = wrapper.find('select[aria-label="Monitor preset"]');
+    await presetSelect.setValue('future');
+    await flushPromises();
+    expect(applyMonitorPresetMock).toHaveBeenCalledWith('200', { preset: 'future' });
+
     wrapper.unmount();
   });
 });

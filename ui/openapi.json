@@ -14730,6 +14730,13 @@
           "is_upgrade": {
             "type": "boolean"
           },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
           "matched_episode_ids": {
             "type": "array",
             "items": {
@@ -22038,11 +22045,15 @@
         "required": [
           "version_target_id",
           "query_used",
+          "has_quality_profile",
           "indexers_queried",
           "indexer_errors",
           "releases"
         ],
         "properties": {
+          "has_quality_profile": {
+            "type": "boolean"
+          },
           "indexer_errors": {
             "type": "array",
             "items": {

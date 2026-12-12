@@ -3684,6 +3684,8 @@ export interface components {
             is_freeleech: boolean;
             is_season_pack: boolean;
             is_upgrade: boolean;
+            /** Format: int32 */
+            leechers?: number | null;
             matched_episode_ids: components["schemas"]["EpisodeId"][];
             matched_formats: components["schemas"]["MatchedFormat"][];
             /** Format: int32 */
@@ -5609,6 +5611,7 @@ export interface components {
             season_number: number;
         };
         TargetSearchResponse: {
+            has_quality_profile: boolean;
             indexer_errors: string[];
             indexers_queried: number;
             query_used: string;

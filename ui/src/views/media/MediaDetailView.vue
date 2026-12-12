@@ -661,7 +661,17 @@ const organizeSubtitle = computed(() => {
           >
             <template #files="{ target }">
               <OwnedFilesLedger
+                v-if="media.media_type === 'movie'"
                 :files="target.files"
+                :can-manage="canManage"
+                :read-only-mode="effectiveReadOnly"
+                :recycle-bin-path="recycleBinPath"
+                @deleted="loadAll(String(target.summary.id))"
+              />
+              <OwnedFilesLedger
+                v-else-if="target.files.some((f) => f.episode_ids.length === 0)"
+                :files="target.files.filter((f) => f.episode_ids.length === 0)"
+                heading="UNMATCHED FILES"
                 :can-manage="canManage"
                 :read-only-mode="effectiveReadOnly"
                 :recycle-bin-path="recycleBinPath"
@@ -678,6 +688,9 @@ const organizeSubtitle = computed(() => {
             :targets="targets"
             :active-target="activeTarget"
             :can-manage="canManage"
+            :can-delete="canDelete"
+            :read-only-mode="effectiveReadOnly"
+            :recycle-bin-path="recycleBinPath"
             :busy-action="busyAction"
             @changed="loadAll()"
             @auto-search-scope="(scope) => handleAutoSearch(scope)"

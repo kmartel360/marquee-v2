@@ -774,6 +774,7 @@ struct PendingRssItem {
     info_url: Option<String>,
     size_bytes: Option<u64>,
     seeders: Option<i32>,
+    leechers: Option<i32>,
     peers: Option<i32>,
     grabs: Option<i32>,
     info_hash: Option<String>,
@@ -1005,11 +1006,10 @@ fn handle_item_element_attrs(
                 }
             }
             "leechers" => {
-                if item.peers.is_none()
-                    && let Ok(n) = attr_val.parse::<i32>()
+                if let Ok(n) = attr_val.parse::<i32>()
                     && n >= 0
                 {
-                    item.peers = Some(n);
+                    item.leechers = Some(n);
                 }
             }
             "grabs" => {
@@ -1129,6 +1129,17 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
             .iter()
             .any(|f| f.eq_ignore_ascii_case("G_Freeleech"));
 
+    let leechers = item.leechers.or_else(|| match (item.peers, item.seeders) {
+        (Some(p), Some(s)) => Some((p - s).max(0)),
+        (Some(p), None) => Some(p),
+        _ => None,
+    });
+    let peers = item.peers.or_else(|| match (item.seeders, leechers) {
+        (Some(s), Some(l)) => Some(s.saturating_add(l)),
+        (None, Some(l)) => Some(l),
+        _ => None,
+    });
+
     Some(RawRelease {
         guid,
         title,
@@ -1137,7 +1148,8 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
         protocol,
         size_bytes: item.size_bytes,
         seeders: item.seeders,
-        peers: item.peers,
+        leechers,
+        peers,
         grabs: item.grabs,
         info_hash,
         published_at: item.published_at,

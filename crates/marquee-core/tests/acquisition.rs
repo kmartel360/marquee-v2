@@ -2875,3 +2875,114 @@ async fn indexer_and_download_client_tags_route_search_and_grab() {
         .unwrap();
     assert_eq!(grab_untagged.client_id, untagged_client.id);
 }
+
+#[tokio::test]
+async fn interactive_search_allows_targets_without_quality_profile_and_exposes_leechers() {
+    let (dir, rt) = test_runtime().await;
+
+    let srv = MockServer::start().await;
+    let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.WEB-DL.DDP5.1.H.264-GRP</title>
+      <guid>urn:guid:no-profile-1</guid>
+      <link>https://tracker.local/dl/no-profile-1.torrent</link>
+      <enclosure url="https://tracker.local/dl/no-profile-1.torrent" length="8500000000" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="peers" value="31" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss))
+        .mount(&srv)
+        .await;
+
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Unscored Test Indexer".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: srv.uri(),
+            api_key: Some("k".into()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 10,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let lib_root = dir.path().join("movies-no-profile");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (lib, item, _prof, _default_target) = setup_movie_target(&rt, &lib_root).await;
+
+    let unscored_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Scanned Unscored".into(),
+            edition: None,
+            folder_path: lib_root
+                .join("Inception (2010) [Scanned]")
+                .to_string_lossy()
+                .to_string(),
+            quality_profile_id: None,
+            monitored: false,
+            monitor_preset: MonitorPreset::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Interactive search succeeds without a quality profile and returns unscored releases with leechers
+    let interactive_res = rt
+        .acquisition
+        .search_target(unscored_target.summary.id, None, None, true)
+        .await
+        .expect("interactive search without profile should succeed");
+    assert!(!interactive_res.has_quality_profile);
+    assert_eq!(interactive_res.releases.len(), 1);
+    let rel = &interactive_res.releases[0];
+    assert!(rel.accepted);
+    assert_eq!(rel.quality, "WEBDL-1080p");
+    assert_eq!(rel.quality_rank, None);
+    assert_eq!(rel.custom_format_score, 0);
+    assert_eq!(rel.seeders, Some(25));
+    assert_eq!(rel.leechers, Some(6));
+    assert_eq!(rel.peers, Some(31));
+
+    // Automatic search still requires a quality profile
+    let auto_err = rt
+        .acquisition
+        .search_target(unscored_target.summary.id, None, None, false)
+        .await
+        .expect_err("automatic search without profile should still fail");
+    assert!(auto_err.to_string().contains("quality_profile_id"));
+}
+

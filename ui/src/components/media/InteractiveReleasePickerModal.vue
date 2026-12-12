@@ -98,8 +98,20 @@ watch(
 );
 
 const allReleases = computed(() => response.value?.releases ?? []);
+const hasQualityProfile = computed(() => response.value?.has_quality_profile !== false);
 const acceptedCount = computed(() => allReleases.value.filter((r) => r.accepted).length);
 const rejectedCount = computed(() => allReleases.value.length - acceptedCount.value);
+
+function getLeechers(rel: EvaluatedReleaseResponse): number | null {
+  if (rel.leechers !== null && rel.leechers !== undefined) return rel.leechers;
+  if (rel.peers !== null && rel.peers !== undefined) {
+    if (rel.seeders !== null && rel.seeders !== undefined) {
+      return Math.max(0, rel.peers - rel.seeders);
+    }
+    return rel.peers;
+  }
+  return null;
+}
 
 const filteredReleases = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -117,7 +129,10 @@ const filteredReleases = computed(() => {
   return [...list].sort((a, b) => {
     switch (sortBy.value) {
       case 'quality':
-        return (b.quality_rank ?? -1) - (a.quality_rank ?? -1) || b.custom_format_score - a.custom_format_score;
+        return (
+          (a.quality_rank ?? 999) - (b.quality_rank ?? 999) ||
+          b.custom_format_score - a.custom_format_score
+        );
       case 'size':
         return (b.size_bytes ?? 0) - (a.size_bytes ?? 0);
       case 'seeders':
@@ -127,7 +142,14 @@ const filteredReleases = computed(() => {
       case 'score':
       default:
         if (a.accepted !== b.accepted) return a.accepted ? -1 : 1;
-        return b.custom_format_score - a.custom_format_score || (b.quality_rank ?? -1) - (a.quality_rank ?? -1);
+        if (!hasQualityProfile.value) {
+          return (b.seeders ?? -1) - (a.seeders ?? -1) || (b.size_bytes ?? 0) - (a.size_bytes ?? 0);
+        }
+        return (
+          b.custom_format_score - a.custom_format_score ||
+          (a.quality_rank ?? 999) - (b.quality_rank ?? 999) ||
+          (b.seeders ?? -1) - (a.seeders ?? -1)
+        );
     }
   });
 });
@@ -216,6 +238,12 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
           <span class="tabular-nums">
             Matches: <strong class="text-ok">{{ acceptedCount }}</strong> accepted /
             <strong class="text-fg">{{ allReleases.length }}</strong> total
+          </span>
+          <span
+            v-if="!hasQualityProfile"
+            class="px-1.5 py-0.5 border border-warn/40 bg-warn-soft text-warn rounded-chip text-[10px]"
+          >
+            No quality profile · unscored
           </span>
         </div>
 
@@ -339,7 +367,7 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
                 <th class="px-3 py-2">Age</th>
                 <th class="px-3 py-2">Release</th>
                 <th class="px-3 py-2 text-right">Size</th>
-                <th class="px-3 py-2 text-right">Peers</th>
+                <th class="px-3 py-2 text-right" title="Seeders / Leechers">Seed / Leech</th>
                 <th class="px-3 py-2">Quality</th>
                 <th class="px-3 py-2 text-right">CF</th>
                 <th class="px-3 py-2 text-right">Action</th>
@@ -417,11 +445,17 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
                 <td class="px-3 py-2.5 text-right font-mono tabular-nums text-muted whitespace-nowrap">
                   {{ formatBytes(rel.size_bytes) }}
                 </td>
-                <td class="px-3 py-2.5 text-right font-mono tabular-nums text-muted whitespace-nowrap">
+                <td class="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                   <template v-if="rel.protocol === 'torrent'">
-                    {{ rel.seeders ?? '—' }} / {{ rel.peers ?? '—' }}
+                    <span :class="(rel.seeders ?? 0) > 0 ? 'text-ok font-semibold' : 'text-err'">
+                      {{ rel.seeders ?? '—' }}
+                    </span>
+                    <span class="text-subtle"> / </span>
+                    <span class="text-muted">{{ getLeechers(rel) ?? '—' }}</span>
                   </template>
-                  <template v-else>—</template>
+                  <template v-else>
+                    <span class="text-muted">—</span>
+                  </template>
                 </td>
                 <td class="px-3 py-2.5 font-mono text-[11px] text-fg whitespace-nowrap">
                   {{ rel.quality }}
@@ -429,14 +463,16 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
                 <td
                   class="px-3 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap"
                   :class="
-                    rel.custom_format_score > 0
-                      ? 'text-ok'
-                      : rel.custom_format_score < 0
-                        ? 'text-err'
-                        : 'text-muted'
+                    !hasQualityProfile
+                      ? 'text-muted'
+                      : rel.custom_format_score > 0
+                        ? 'text-ok'
+                        : rel.custom_format_score < 0
+                          ? 'text-err'
+                          : 'text-muted'
                   "
                 >
-                  {{ formatCf(rel.custom_format_score) }}
+                  {{ hasQualityProfile ? formatCf(rel.custom_format_score) : '—' }}
                 </td>
                 <td class="px-3 py-2.5 text-right whitespace-nowrap">
                   <div v-if="grabStatus[rel.guid]" class="inline-flex items-center gap-1 font-mono text-[11px]">
@@ -488,7 +524,15 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
               <span>{{ rel.indexer_name }} ({{ rel.protocol }})</span>
               <span>{{ rel.quality }}</span>
               <span>{{ formatBytes(rel.size_bytes) }}</span>
-              <span>CF {{ formatCf(rel.custom_format_score) }}</span>
+              <span v-if="rel.protocol === 'torrent'">
+                <span :class="(rel.seeders ?? 0) > 0 ? 'text-ok font-semibold' : 'text-err'">
+                  {{ rel.seeders ?? '—' }}
+                </span>
+                <span class="text-subtle">/</span>
+                <span>{{ getLeechers(rel) ?? '—' }}</span>
+                <span class="text-subtle"> S/L</span>
+              </span>
+              <span v-if="hasQualityProfile">CF {{ formatCf(rel.custom_format_score) }}</span>
               <span>{{ formatAge(rel.age_hours) }}</span>
             </div>
 

@@ -363,6 +363,7 @@ pub struct EvaluatedReleaseResponse {
     pub protocol: DownloadProtocol,
     pub size_bytes: Option<u64>,
     pub seeders: Option<i32>,
+    pub leechers: Option<i32>,
     pub peers: Option<i32>,
     pub grabs: Option<i32>,
     pub info_hash: Option<String>,
@@ -394,6 +395,7 @@ impl From<EvaluatedReleaseView> for EvaluatedReleaseResponse {
             protocol: v.protocol,
             size_bytes: v.size_bytes,
             seeders: v.seeders,
+            leechers: v.leechers,
             peers: v.peers,
             grabs: v.grabs,
             info_hash: v.info_hash,
@@ -419,6 +421,7 @@ impl From<EvaluatedReleaseView> for EvaluatedReleaseResponse {
 pub struct TargetSearchResponse {
     pub version_target_id: VersionTargetId,
     pub query_used: String,
+    pub has_quality_profile: bool,
     pub indexers_queried: usize,
     pub indexer_errors: Vec<String>,
     pub releases: Vec<EvaluatedReleaseResponse>,
@@ -429,6 +432,7 @@ impl From<TargetSearchResult> for TargetSearchResponse {
         Self {
             version_target_id: v.version_target_id,
             query_used: v.query_used,
+            has_quality_profile: v.has_quality_profile,
             indexers_queried: v.indexers_queried,
             indexer_errors: v.indexer_errors,
             releases: v.releases.into_iter().map(Into::into).collect(),

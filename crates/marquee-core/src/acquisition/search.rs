@@ -54,6 +54,7 @@ pub struct EvaluatedReleaseView {
     pub protocol: DownloadProtocol,
     pub size_bytes: Option<u64>,
     pub seeders: Option<i32>,
+    pub leechers: Option<i32>,
     pub peers: Option<i32>,
     pub grabs: Option<i32>,
     pub info_hash: Option<String>,
@@ -77,6 +78,7 @@ pub struct EvaluatedReleaseView {
 pub struct TargetSearchResult {
     pub version_target_id: VersionTargetId,
     pub query_used: String,
+    pub has_quality_profile: bool,
     pub indexers_queried: usize,
     pub indexer_errors: Vec<String>,
     pub releases: Vec<EvaluatedReleaseView>,
@@ -249,16 +251,20 @@ impl AcquisitionService {
             )
         };
 
-        let profile_id = target.quality_profile_id.ok_or_else(|| {
-            CoreError::validation(
-                "Target has no quality_profile_id assigned",
-                Some("quality_profile_id"),
-            )
-        })?;
-        let profile = self
-            .quality
-            .get_domain_profile(QualityProfileId::new(profile_id))
-            .await?;
+        let profile = match target.quality_profile_id {
+            Some(profile_id) => Some(
+                self.quality
+                    .get_domain_profile(QualityProfileId::new(profile_id))
+                    .await?,
+            ),
+            None if interactive => None,
+            None => {
+                return Err(CoreError::validation(
+                    "Target has no quality_profile_id assigned",
+                    Some("quality_profile_id"),
+                ));
+            }
+        };
         let ruleset = self.quality.compiled_ruleset().await?;
 
         let mut query_params = SearchQueryParams {
@@ -372,16 +378,36 @@ impl AcquisitionService {
                     .as_deref()
                     .is_some_and(|h| block_hashes.contains(&h.trim().to_ascii_lowercase()));
 
-            let ctx = ScoreContext {
-                size_bytes: rel.size_bytes,
-                runtime_mins: item.runtime_mins,
-                indexer_flags: &rel.flags,
-                original_language: item.original_language.as_deref(),
-                community_bad_groups: &bad_groups,
-                seadex_match: None,
+            let (eval, mut reasons) = if let Some(ref prof) = profile {
+                let ctx = ScoreContext {
+                    size_bytes: rel.size_bytes,
+                    runtime_mins: item.runtime_mins,
+                    indexer_flags: &rel.flags,
+                    original_language: item.original_language.as_deref(),
+                    community_bad_groups: &bad_groups,
+                    seadex_match: None,
+                };
+                let mut e = score_release_with_context(&rel.title, prof, &ruleset, &ctx);
+                let r = std::mem::take(&mut e.rejection_reasons);
+                (e, r)
+            } else {
+                let parsed = parse_release_name(&rel.title);
+                let quality = marquee_domain::quality::resolve_quality_name(&parsed);
+                (
+                    ReleaseEvaluation {
+                        raw_title: rel.title.clone(),
+                        parsed,
+                        quality,
+                        quality_rank: None,
+                        quality_allowed: true,
+                        matched_formats: Vec::new(),
+                        custom_format_score: 0,
+                        accepted: true,
+                        rejection_reasons: Vec::new(),
+                    },
+                    Vec::new(),
+                )
             };
-            let mut eval = score_release_with_context(&rel.title, &profile, &ruleset, &ctx);
-            let mut reasons = std::mem::take(&mut eval.rejection_reasons);
 
             if is_blocklisted {
                 reasons.push("Release is on the download blocklist".to_string());
@@ -456,22 +482,26 @@ impl AcquisitionService {
             };
 
             let (upgrade_ok, is_upgrade_candidate, upgrade_reason) =
-                if item.media_type != "movie" && matched_eps.is_empty() {
-                    (true, false, None)
+                if let Some(ref prof) = profile {
+                    if item.media_type != "movie" && matched_eps.is_empty() {
+                        (true, false, None)
+                    } else {
+                        evaluate_upgrade_over_target(
+                            &eval,
+                            &UpgradeTargetContext {
+                                matched_ep_ids: &matched_eps,
+                                existing_files: &existing_files,
+                                file_ep_map: &file_ep_map,
+                                target_ep_mon: &target_ep_mon,
+                                runtime_mins: item.runtime_mins,
+                                original_language: item.original_language.as_deref(),
+                                profile: prof,
+                                ruleset: &ruleset,
+                            },
+                        )
+                    }
                 } else {
-                    evaluate_upgrade_over_target(
-                        &eval,
-                        &UpgradeTargetContext {
-                            matched_ep_ids: &matched_eps,
-                            existing_files: &existing_files,
-                            file_ep_map: &file_ep_map,
-                            target_ep_mon: &target_ep_mon,
-                            runtime_mins: item.runtime_mins,
-                            original_language: item.original_language.as_deref(),
-                            profile: &profile,
-                            ruleset: &ruleset,
-                        },
-                    )
+                    (true, false, None)
                 };
             if !upgrade_ok && let Some(reason) = upgrade_reason {
                 reasons.push(reason);
@@ -494,6 +524,7 @@ impl AcquisitionService {
                 protocol: rel.protocol,
                 size_bytes: rel.size_bytes,
                 seeders: rel.seeders,
+                leechers: rel.leechers,
                 peers: rel.peers,
                 grabs: rel.grabs,
                 info_hash: rel.info_hash,
@@ -550,6 +581,7 @@ impl AcquisitionService {
         Ok(TargetSearchResult {
             version_target_id: target_id,
             query_used: item.title,
+            has_quality_profile: profile.is_some(),
             indexers_queried: eligible_indexers.len(),
             indexer_errors,
             releases: evaluated,
