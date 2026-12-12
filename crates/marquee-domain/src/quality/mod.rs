@@ -20,7 +20,8 @@ pub use scorer::{
 };
 pub use simple::{
     AnimeSimplePreset, BadGroupsFeed, FALLBACK_BAD_GROUPS, SimpleProfileConfig,
-    anime_simple_presets, evaluate_simple_rules,
+    anime_simple_presets, apply_simple_stage_groups, evaluate_simple_rules,
+    simple_stage_group_for_tier,
 };
 
 /// Canonical quality tiers ordered from highest to lowest priority.
@@ -1205,5 +1206,81 @@ mod tests {
 
         let hdtv = crate::parser::parse_release_name("Show.S01E01.HDTV.x264-GRP");
         assert_eq!(resolve_quality_name(&hdtv), "HDTV-720p");
+    }
+
+    #[test]
+    fn simple_stage_groups_prevent_webrip_cutoff_churn_while_preferring_webdl() {
+        let mut qualities = default_all_tiers(true);
+        apply_simple_stage_groups("movie", &mut qualities);
+
+        let profile = QualityProfile {
+            id: QualityProfileId::new(99),
+            name: "Watch ASAP".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: qualities.clone(),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig::default()),
+        };
+        let ruleset = CompiledRuleset::default();
+
+        let webrip = score_release_with_context(
+            "Movie.2024.1080p.WEBRip.x264-GRP",
+            &profile,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        let webdl = score_release_with_context(
+            "Movie.2024.1080p.WEB-DL.x264-GRP",
+            &profile,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+
+        // Same effective quality rank (grouped under "WEB 1080p")
+        assert_eq!(webrip.quality, "WEBRip-1080p");
+        assert_eq!(webdl.quality, "WEBDL-1080p");
+        assert_eq!(webrip.quality_rank, webdl.quality_rank);
+        assert_eq!(
+            webrip.quality_rank,
+            effective_quality_rank(&profile.qualities, &profile.cutoff_quality)
+        );
+        // Fresh search tie-breaker still prefers untouched WEB-DL over WEBRip
+        assert!(webdl.custom_format_score > webrip.custom_format_score);
+        // Existing 1080p WEBRip meets the 1080p WEB cutoff and does NOT churn to WEB-DL
+        assert!(!is_upgrade(&webrip, &webdl, &profile).should_upgrade);
+
+        // Movie 4K Bluray -> 4K Remux must remain distinct upgrade stages
+        assert_ne!(
+            effective_quality_rank(&qualities, "Bluray-2160p"),
+            effective_quality_rank(&qualities, "Remux-2160p")
+        );
+        // Movie 720p HD bundles HDTV-720p with WEBDL-720p
+        assert_eq!(
+            effective_quality_rank(&qualities, "HDTV-720p"),
+            effective_quality_rank(&qualities, "WEBDL-720p")
+        );
+
+        // TV profiles bundle SD + HDTV-720p, 720p WEB tiers, and 4K Disc tiers
+        let mut tv_qualities = default_all_tiers(true);
+        apply_simple_stage_groups("series", &mut tv_qualities);
+        assert_eq!(
+            effective_quality_rank(&tv_qualities, "SD"),
+            effective_quality_rank(&tv_qualities, "HDTV-720p")
+        );
+        assert_eq!(
+            effective_quality_rank(&tv_qualities, "WEBRip-720p"),
+            effective_quality_rank(&tv_qualities, "WEBDL-720p")
+        );
+        assert_eq!(
+            effective_quality_rank(&tv_qualities, "Bluray-2160p"),
+            effective_quality_rank(&tv_qualities, "Remux-2160p")
+        );
     }
 }

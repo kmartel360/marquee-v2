@@ -187,28 +187,29 @@ interface LifecycleStage {
   hint: string;
   canonical: string;
   tiers: string[];
+  group?: string | null;
 }
 
 const MOVIE_STAGES: LifecycleStage[] = [
   { id: 'cam', label: 'CAM / Workprint', shortLabel: 'CAM / WP', hint: 'Rough theater / workprint rips', canonical: 'CAM', tiers: ['CAM'] },
   { id: 'telesync', label: 'Telesync / Screener', shortLabel: 'TS / Screener', hint: 'TS, TC, DVDSCR early leaks', canonical: 'Telesync', tiers: ['Telesync'] },
   { id: 'sd', label: 'SD / DVD', shortLabel: 'SD / DVD', hint: '480p / DVD releases', canonical: 'SD', tiers: ['SD'] },
-  { id: '720p', label: '720p HD', shortLabel: '720p', hint: '720p WEB / Blu-ray / HDTV', canonical: 'WEBDL-720p', tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p', 'HDTV-720p'] },
-  { id: '1080p_web', label: '1080p WEB-DL', shortLabel: '1080p WEB', hint: 'Streaming release (Netflix, Apple, Amazon)', canonical: 'WEBDL-1080p', tiers: ['WEBDL-1080p', 'WEBRip-1080p'] },
-  { id: '1080p_bluray', label: '1080p Blu-ray', shortLabel: '1080p Disc', hint: 'Physical disc encode', canonical: 'Bluray-1080p', tiers: ['Bluray-1080p', 'Remux-1080p'] },
-  { id: '4k_web', label: '4K WEB-DL', shortLabel: '4K WEB', hint: '4K HDR streaming release', canonical: 'WEBDL-2160p', tiers: ['WEBDL-2160p', 'WEBRip-2160p'] },
+  { id: '720p', label: '720p HD', shortLabel: '720p', hint: '720p WEB / Blu-ray / HDTV', canonical: 'WEBDL-720p', tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p', 'HDTV-720p'], group: '720p HD' },
+  { id: '1080p_web', label: '1080p WEB-DL', shortLabel: '1080p WEB', hint: 'Streaming release (Netflix, Apple, Amazon)', canonical: 'WEBDL-1080p', tiers: ['WEBDL-1080p', 'WEBRip-1080p'], group: 'WEB 1080p' },
+  { id: '1080p_bluray', label: '1080p Blu-ray', shortLabel: '1080p Disc', hint: 'Physical disc encode', canonical: 'Bluray-1080p', tiers: ['Bluray-1080p', 'Remux-1080p'], group: 'Bluray 1080p' },
+  { id: '4k_web', label: '4K WEB-DL', shortLabel: '4K WEB', hint: '4K HDR streaming release', canonical: 'WEBDL-2160p', tiers: ['WEBDL-2160p', 'WEBRip-2160p'], group: 'WEB 2160p' },
   { id: '4k_bluray', label: '4K Blu-ray', shortLabel: '4K Disc', hint: 'UHD Blu-ray encode', canonical: 'Bluray-2160p', tiers: ['Bluray-2160p'] },
   { id: '4k_remux', label: '4K Remux', shortLabel: '4K Remux', hint: 'Lossless untouched UHD disc', canonical: 'Remux-2160p', tiers: ['Remux-2160p'] },
 ];
 
 const TV_STAGES: LifecycleStage[] = [
-  { id: 'sd_tv', label: 'SD / 720p HDTV', shortLabel: 'SD / HDTV', hint: 'Fastest broadcast capture', canonical: 'HDTV-720p', tiers: ['HDTV-720p', 'SD'] },
-  { id: '720p_web', label: '720p WEB-DL', shortLabel: '720p WEB', hint: 'Compact 720p streaming', canonical: 'WEBDL-720p', tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p'] },
+  { id: 'sd_tv', label: 'SD / 720p HDTV', shortLabel: 'SD / HDTV', hint: 'Fastest broadcast capture', canonical: 'HDTV-720p', tiers: ['HDTV-720p', 'SD'], group: 'SD / HDTV' },
+  { id: '720p_web', label: '720p WEB-DL', shortLabel: '720p WEB', hint: 'Compact 720p streaming', canonical: 'WEBDL-720p', tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p'], group: 'WEB 720p' },
   { id: '1080p_hdtv', label: '1080p HDTV', shortLabel: '1080p TV', hint: 'Air-night 1080p broadcast', canonical: 'HDTV-1080p', tiers: ['HDTV-1080p'] },
-  { id: '1080p_web', label: '1080p WEB-DL', shortLabel: '1080p WEB', hint: 'Clean streaming episode (recommended)', canonical: 'WEBDL-1080p', tiers: ['WEBDL-1080p', 'WEBRip-1080p'] },
-  { id: '1080p_bluray', label: '1080p Blu-ray', shortLabel: '1080p Disc', hint: 'Season boxset Blu-ray upgrade', canonical: 'Bluray-1080p', tiers: ['Remux-1080p', 'Bluray-1080p'] },
-  { id: '4k_web', label: '4K WEB-DL', shortLabel: '4K WEB', hint: '4K HDR streaming (Apple TV+, Netflix)', canonical: 'WEBDL-2160p', tiers: ['WEBDL-2160p', 'WEBRip-2160p'] },
-  { id: '4k_bluray', label: '4K Blu-ray', shortLabel: '4K Disc', hint: '4K UHD season boxset', canonical: 'Bluray-2160p', tiers: ['Remux-2160p', 'Bluray-2160p'] },
+  { id: '1080p_web', label: '1080p WEB-DL', shortLabel: '1080p WEB', hint: 'Clean streaming episode (recommended)', canonical: 'WEBDL-1080p', tiers: ['WEBDL-1080p', 'WEBRip-1080p'], group: 'WEB 1080p' },
+  { id: '1080p_bluray', label: '1080p Blu-ray', shortLabel: '1080p Disc', hint: 'Season boxset Blu-ray upgrade', canonical: 'Bluray-1080p', tiers: ['Remux-1080p', 'Bluray-1080p'], group: 'Bluray 1080p' },
+  { id: '4k_web', label: '4K WEB-DL', shortLabel: '4K WEB', hint: '4K HDR streaming (Apple TV+, Netflix)', canonical: 'WEBDL-2160p', tiers: ['WEBDL-2160p', 'WEBRip-2160p'], group: 'WEB 2160p' },
+  { id: '4k_bluray', label: '4K Blu-ray', shortLabel: '4K Disc', hint: '4K UHD season boxset', canonical: 'Bluray-2160p', tiers: ['Remux-2160p', 'Bluray-2160p'], group: 'Bluray 2160p' },
 ];
 
 interface SimplePreset {
@@ -260,14 +261,20 @@ function defaultSimpleConfig(enabled: boolean): SimpleProfileConfig {
   };
 }
 
-function defaultTiers(allowedNames: string[]): QualityTierConfig[] {
+function stageGroupForTier(stages: LifecycleStage[], tierName: string): string | null {
+  const lower = tierName.toLowerCase();
+  const stage = stages.find((s) => s.tiers.some((t) => t.toLowerCase() === lower));
+  return stage?.group ?? null;
+}
+
+function defaultTiers(allowedNames: string[], stages?: LifecycleStage[]): QualityTierConfig[] {
   const allowedSet = new Set(allowedNames.map((n) => n.toLowerCase()));
   return CANONICAL_ORDER.map((name) => ({
     name,
     allowed: allowedSet.has(name.toLowerCase()),
     min_mb_per_min: null,
     max_mb_per_min: null,
-    group: null,
+    group: stages ? stageGroupForTier(stages, name) : null,
   }));
 }
 
@@ -374,6 +381,7 @@ const isTvProfile = computed(() => {
 const activeStages = computed(() => (isTvProfile.value ? TV_STAGES : MOVIE_STAGES));
 
 function toDraft(p: QualityProfileResponse): DraftState {
+  const stages = p.media_type === 'series' || p.media_type === 'anime' ? TV_STAGES : MOVIE_STAGES;
   const existingQualities = p.qualities?.length ? p.qualities.map((q) => ({ ...q })) : [];
   for (const name of CANONICAL_ORDER) {
     if (!existingQualities.some((q) => q.name.toLowerCase() === name.toLowerCase())) {
@@ -382,8 +390,13 @@ function toDraft(p: QualityProfileResponse): DraftState {
         allowed: false,
         min_mb_per_min: null,
         max_mb_per_min: null,
-        group: null,
+        group: p.mode === 'simple' ? stageGroupForTier(stages, name) : null,
       });
+    }
+  }
+  if (p.mode === 'simple') {
+    for (const q of existingQualities) {
+      q.group = stageGroupForTier(stages, q.name);
     }
   }
   const simpleCfg = p.simple_config
@@ -1000,7 +1013,7 @@ async function createNewProfile(): Promise<void> {
       min_format_score: 0,
       cutoff_format_score: isSimple ? 0 : 10000,
       min_upgrade_increment: 1,
-      qualities: defaultTiers(allowed),
+      qualities: defaultTiers(allowed, isSimple ? stages : undefined),
       format_scores: {},
       simple_config: isSimple ? defaultSimpleConfig(true) : null,
     });

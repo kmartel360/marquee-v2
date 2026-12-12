@@ -4,7 +4,52 @@ use utoipa::ToSchema;
 use crate::parser::ParsedRelease;
 
 use super::SeaDexMatch;
+use super::QualityTierConfig;
 use super::scorer::{MatchedFormat, normalize_language_code_or_name};
+
+/// Canonical Quality Group assignment for Simple Lifecycle Mode profiles.
+///
+/// Multi-tier Simple stages (such as `1080p WEB`, `4K WEB`, `720p`, `SD / HDTV`, and `Disc`)
+/// share an equal effective rank so every allowed tier inside a Simple target stage satisfies
+/// that stage's cutoff instead of staying permanently "cutoff unmet".
+///
+/// Note: For `movie` profiles, `Remux-2160p` and `Bluray-2160p` remain ungrouped because Movie
+/// Simple Profiles expose `4K Blu-ray` and `4K Remux` as distinct upgrade stages.
+pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<&'static str> {
+    let is_tv = matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "series" | "tv" | "anime"
+    );
+    let is_movie = media_type.trim().eq_ignore_ascii_case("movie");
+
+    match tier_name.trim().to_ascii_lowercase().as_str() {
+        "remux-2160p" | "bluray-2160p" if is_tv => Some("Bluray 2160p"),
+        "webdl-2160p" | "webrip-2160p" => Some("WEB 2160p"),
+        "remux-1080p" | "bluray-1080p" => Some("Bluray 1080p"),
+        "webdl-1080p" | "webrip-1080p" => Some("WEB 1080p"),
+        "bluray-720p" | "webdl-720p" | "webrip-720p" => {
+            Some(if is_movie { "720p HD" } else { "WEB 720p" })
+        }
+        "hdtv-720p" => {
+            if is_movie {
+                Some("720p HD")
+            } else if is_tv {
+                Some("SD / HDTV")
+            } else {
+                None
+            }
+        }
+        "sd" if is_tv => Some("SD / HDTV"),
+        _ => None,
+    }
+}
+
+/// Apply canonical Simple Lifecycle Mode stage groups to a list of quality tiers.
+pub fn apply_simple_stage_groups(media_type: &str, qualities: &mut [QualityTierConfig]) {
+    for tier in qualities {
+        tier.group = simple_stage_group_for_tier(media_type, &tier.name).map(str::to_string);
+    }
+}
 
 /// Curated offline fallback seed used only before the first live community feed sync.
 pub const FALLBACK_BAD_GROUPS: &[&str] = &[
@@ -456,6 +501,20 @@ pub fn evaluate_simple_rules(
         } else if is_community_bad {
             rejections.push(format!("Blocked low-quality release group ({group})"));
         }
+    }
+
+    // 7b. Prefer untouched WEB-DL over re-encoded WEBRip when both share a WEB quality group.
+    if parsed
+        .quality_source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("WEB-DL"))
+    {
+        score += 50;
+        matched.push(MatchedFormat {
+            id: "simple:webdl".to_string(),
+            name: "WEB-DL".to_string(),
+            score: 50,
+        });
     }
 
     // 8. Anime Simple Lifecycle Presets & Native SeaDex Scoring

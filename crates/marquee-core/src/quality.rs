@@ -8,9 +8,9 @@ use marquee_domain::quality::{
     BadGroupsFeed, CompiledRuleset, CustomFormat, FALLBACK_BAD_GROUPS, FormatCondition,
     GlobalSizeLimits, QualityProfile, QualityTierConfig, ReleaseEvaluation, ReleaseProfileRule,
     ScoreContext, SimpleProfileConfig, SimulationResponse as DomainSimulationResponse,
-    TierSizeLimit, categorize_custom_format, compiled::CompileWarning, effective_quality_rank,
-    preset_size_limits, release_profiles as rp_domain, score_release_with_context,
-    simulate_profile_with_bad_groups,
+    TierSizeLimit, apply_simple_stage_groups, categorize_custom_format, compiled::CompileWarning,
+    effective_quality_rank, preset_size_limits, release_profiles as rp_domain,
+    score_release_with_context, simulate_profile_with_bad_groups,
 };
 use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, JobId, ProfileMode, ProfileSyncSourceId,
@@ -1712,8 +1712,20 @@ impl QualityService {
         );
         let runtime = runtime_mins.unwrap_or(if is_tv { 50 } else { 120 });
 
+        let mut normalized_draft = draft.clone();
+        if normalized_draft
+            .simple_config
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+        {
+            apply_simple_stage_groups(
+                &normalized_draft.media_type,
+                &mut normalized_draft.qualities,
+            );
+        }
+
         Ok(simulate_profile_with_bad_groups(
-            draft,
+            &normalized_draft,
             &formats,
             &global_limits,
             custom_release_title,
@@ -2182,6 +2194,7 @@ fn validate_profile_input(
     }
 
     if input.mode == ProfileMode::Simple {
+        apply_simple_stage_groups(input.media_type.as_str(), &mut input.qualities);
         let cfg = input.simple_config.get_or_insert_with(SimpleProfileConfig::default);
         cfg.enabled = true;
         validate_simple_config(cfg)?;

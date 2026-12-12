@@ -3,8 +3,10 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use marquee_domain::quality::{
-    CANONICAL_QUALITIES, FormatCondition, SimpleProfileConfig, anime_simple_presets,
+    CANONICAL_QUALITIES, CompiledRuleset, FormatCondition, SimpleProfileConfig,
+    anime_simple_presets, simple_stage_group_for_tier,
 };
+use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
     Set, sea_query::OnConflict,
@@ -13,9 +15,10 @@ use sea_orm::{
 use crate::entities::{
     custom_formats, delay_profiles, job_schedules, quality_definitions,
     quality_profile_format_scores, quality_profile_items, quality_profiles, role_permissions,
-    roles, settings,
+    roles, settings, version_targets,
 };
 use crate::pools::DbPools;
+use crate::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
 
 const ALL_PERMISSIONS: &[&str] = &[
     "library.view",
@@ -138,6 +141,7 @@ pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
                 seed_builtin_quality_tx(tx).await?;
+                backfill_simple_profile_groups_tx(tx).await?;
                 seed_job_schedules_tx(tx).await?;
                 Ok::<(), anyhow::Error>(())
             })
@@ -147,6 +151,7 @@ pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
 
 const KEY_BUILTIN_QUALITY_SEEDED: &str = "quality.builtin_defaults_seeded";
 const KEY_ANIME_QUALITY_SEEDED: &str = "quality.anime_defaults_seeded";
+const KEY_SIMPLE_STAGE_GROUPS_BACKFILLED: &str = "quality.simple_stage_groups_backfilled";
 
 async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
     if settings::Entity::find_by_id(KEY_BUILTIN_QUALITY_SEEDED)
@@ -504,18 +509,26 @@ async fn insert_seeded_profile_tx(
     .insert(tx)
     .await?;
 
+    let is_simple = mode.eq_ignore_ascii_case("simple");
     let items: Vec<quality_profile_items::ActiveModel> = CANONICAL_QUALITIES
         .iter()
         .enumerate()
-        .map(|(pos, &qname)| quality_profile_items::ActiveModel {
-            quality_profile_id: Set(inserted.id),
-            position: Set(pos as i32),
-            quality_name: Set(qname.to_string()),
-            group_name: Set(None),
-            allowed: Set(allowed_tiers.contains(&qname)),
-            min_mb_per_min: Set(None),
-            max_mb_per_min: Set(None),
-            ..Default::default()
+        .map(|(pos, &qname)| {
+            let group_name = if is_simple {
+                simple_stage_group_for_tier(media_type, qname).map(str::to_string)
+            } else {
+                None
+            };
+            quality_profile_items::ActiveModel {
+                quality_profile_id: Set(inserted.id),
+                position: Set(pos as i32),
+                quality_name: Set(qname.to_string()),
+                group_name: Set(group_name),
+                allowed: Set(allowed_tiers.contains(&qname)),
+                min_mb_per_min: Set(None),
+                max_mb_per_min: Set(None),
+                ..Default::default()
+            }
         })
         .collect();
     if !items.is_empty() {
@@ -537,6 +550,75 @@ async fn insert_seeded_profile_tx(
             .exec(tx)
             .await?;
     }
+
+    Ok(())
+}
+
+/// One-time idempotent backfill that assigns canonical Simple stage groups (e.g., `"WEB 1080p"`,
+/// `"WEB 2160p"`, `"720p HD"` / `"WEB 720p"`, `"SD / HDTV"`, `"Bluray 1080p"`, `"Bluray 2160p"`)
+/// to any existing `mode = 'simple'` quality profiles and recomputes rollups for their targets.
+async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) -> Result<()> {
+    if settings::Entity::find_by_id(KEY_SIMPLE_STAGE_GROUPS_BACKFILLED)
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let simple_profiles = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Mode.eq("simple"))
+        .all(tx)
+        .await?;
+
+    let empty_ruleset = CompiledRuleset::default();
+    for prof in simple_profiles {
+        let items = quality_profile_items::Entity::find()
+            .filter(quality_profile_items::Column::QualityProfileId.eq(prof.id))
+            .all(tx)
+            .await?;
+        let mut changed = false;
+        for item in items {
+            let expected =
+                simple_stage_group_for_tier(&prof.media_type, &item.quality_name).map(str::to_string);
+            if item.group_name != expected {
+                let mut active: quality_profile_items::ActiveModel = item.into();
+                active.group_name = Set(expected);
+                active.update(tx).await?;
+                changed = true;
+            }
+        }
+
+        if changed
+            && let Some(domain_prof) =
+                load_domain_quality_profile_in_tx(tx, QualityProfileId::new(prof.id)).await?
+        {
+            let targets = version_targets::Entity::find()
+                .filter(version_targets::Column::QualityProfileId.eq(prof.id))
+                .all(tx)
+                .await?;
+            for target in targets {
+                recompute_target_rollups(
+                    tx,
+                    VersionTargetId::new(target.id),
+                    Some(&domain_prof),
+                    Some(&empty_ruleset),
+                )
+                .await?;
+            }
+        }
+    }
+
+    settings::Entity::insert(settings::ActiveModel {
+        key: Set(KEY_SIMPLE_STAGE_GROUPS_BACKFILLED.to_string()),
+        schema_version: Set(1),
+        value_text: Set("true".to_string()),
+        encrypted: Set(false),
+        updated_at: Set(Utc::now().fixed_offset()),
+    })
+    .on_conflict_do_nothing()
+    .exec(tx)
+    .await?;
 
     Ok(())
 }
