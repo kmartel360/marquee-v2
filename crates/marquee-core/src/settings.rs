@@ -528,6 +528,21 @@ impl SettingsService {
             input.public_url = validate_base_url(&input.public_url, "")
                 .map_err(|e| CoreError::validation(e.to_string(), Some("public_url")))?;
         }
+        input.log_level = match input.log_level.trim().to_ascii_lowercase().as_str() {
+            "trace" => "trace".to_string(),
+            "debug" => "debug".to_string(),
+            "info" | "" => "info".to_string(),
+            "warn" | "warning" => "warn".to_string(),
+            "error" => "error".to_string(),
+            other => {
+                return Err(CoreError::validation(
+                    format!(
+                        "Invalid log level '{other}'; expected one of trace, debug, info, warn, error"
+                    ),
+                    Some("log_level"),
+                ));
+            }
+        };
         self.config
             .set_json(CONFIG_KEY_GENERAL, &input, SCHEMA_VERSION)
             .await?;

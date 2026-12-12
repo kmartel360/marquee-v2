@@ -31,18 +31,39 @@ pub fn build_env_filter(level: &str) -> EnvFilter {
         _ => "info",
     };
 
-    // Keep noisy HTTP/TLS/SQL drivers at warn unless user explicitly wants trace.
-    let directive = if normalized == "trace" {
-        "trace".to_string()
-    } else {
-        format!("{normalized},hyper=warn,h2=warn,rustls=warn,sqlx::query=warn,tower_http=info")
+    // Keep noisy HTTP/TLS/SQL drivers clamped at least as quiet as the requested level.
+    let directive = match normalized {
+        "trace" => "trace".to_string(),
+        "error" => {
+            "error,hyper=error,h2=error,rustls=error,sqlx::query=error,tower_http=error".to_string()
+        }
+        "warn" => {
+            "warn,hyper=warn,h2=warn,rustls=warn,sqlx::query=warn,tower_http=warn".to_string()
+        }
+        _ => {
+            format!("{normalized},hyper=warn,h2=warn,rustls=warn,sqlx::query=warn,tower_http=info")
+        }
     };
 
     EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
+/// Returns true if `LOG_FORMAT=json` is configured in the environment.
+pub fn use_json_log_format() -> bool {
+    std::env::var("LOG_FORMAT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"))
+}
+
+/// Returns true if `RUST_LOG` is explicitly set in the environment and should take precedence
+/// over the persisted General Settings `log_level`.
+pub fn is_rust_log_overridden() -> bool {
+    std::env::var_os("RUST_LOG").is_some()
+}
+
 /// Initializes dual stdout + daily-rotating file logging into `log_dir`
 /// (`marquee.YYYY-MM-DD.log`, max 14 files, ANSI stripped for disk files).
+/// Set `LOG_FORMAT=json` to emit structured JSON log lines instead of plain text.
 pub fn init_file_logging(log_dir: &Path, default_level: &str) -> Result<LoggingGuard> {
     std::fs::create_dir_all(log_dir)
         .with_context(|| format!("Failed to create log directory {}", log_dir.display()))?;
@@ -66,22 +87,40 @@ pub fn init_file_logging(log_dir: &Path, default_level: &str) -> Result<LoggingG
         EnvFilter::try_from_default_env().unwrap_or_else(|_| build_env_filter(default_level));
     let (filter_layer, reload_handle) = reload::Layer::new(initial_filter);
 
-    // Disable ANSI on stdout as well so shared `FormattedFields` on spans (e.g. `http_request`)
-    // never leak raw ANSI escape sequences into `marquee.log`.
-    let stdout_layer = fmt::layer().with_ansi(false).with_target(true);
-    let file_layer = fmt::layer()
-        .with_ansi(false)
-        .with_target(true)
-        .with_file(true)
-        .with_line_number(true)
-        .with_writer(non_blocking_file);
+    if use_json_log_format() {
+        let stdout_layer = fmt::layer().json().with_ansi(false).with_target(true);
+        let file_layer = fmt::layer()
+            .json()
+            .with_ansi(false)
+            .with_target(true)
+            .with_file(true)
+            .with_line_number(true)
+            .with_writer(non_blocking_file);
 
-    tracing_subscriber::registry()
-        .with(filter_layer)
-        .with(stdout_layer)
-        .with(file_layer)
-        .try_init()
-        .context("Failed to install global tracing subscriber")?;
+        tracing_subscriber::registry()
+            .with(filter_layer)
+            .with(stdout_layer)
+            .with(file_layer)
+            .try_init()
+            .context("Failed to install global tracing subscriber")?;
+    } else {
+        // Disable ANSI on stdout as well so shared `FormattedFields` on spans (e.g. `http_request`)
+        // never leak raw ANSI escape sequences into `marquee.log`.
+        let stdout_layer = fmt::layer().with_ansi(false).with_target(true);
+        let file_layer = fmt::layer()
+            .with_ansi(false)
+            .with_target(true)
+            .with_file(true)
+            .with_line_number(true)
+            .with_writer(non_blocking_file);
+
+        tracing_subscriber::registry()
+            .with(filter_layer)
+            .with(stdout_layer)
+            .with(file_layer)
+            .try_init()
+            .context("Failed to install global tracing subscriber")?;
+    }
 
     let _ = RELOAD_HANDLE.set(reload_handle);
     install_panic_hook();
@@ -137,11 +176,16 @@ mod tests {
 
     #[test]
     fn build_env_filter_normalizes_levels_and_falls_back_to_info() {
-        let _ = build_env_filter("debug");
-        let _ = build_env_filter("TRACE");
-        let _ = build_env_filter("warn");
-        let _ = build_env_filter("error");
-        let _ = build_env_filter("invalid-level-xyz");
+        assert!(build_env_filter("debug").to_string().contains("tower_http=info"));
+        assert_eq!(build_env_filter("TRACE").to_string(), "trace");
+        let warn_filter = build_env_filter("warn").to_string();
+        assert!(warn_filter.contains("tower_http=warn"), "warn filter: {warn_filter}");
+        assert!(!warn_filter.contains("tower_http=info"), "warn filter: {warn_filter}");
+        let err_filter = build_env_filter("error").to_string();
+        assert!(err_filter.contains("tower_http=error"), "error filter: {err_filter}");
+        assert!(err_filter.contains("hyper=error"), "error filter: {err_filter}");
+        assert!(!err_filter.contains("=warn"), "error filter: {err_filter}");
+        assert!(build_env_filter("invalid-level-xyz").to_string().contains("info"));
     }
 
     #[test]

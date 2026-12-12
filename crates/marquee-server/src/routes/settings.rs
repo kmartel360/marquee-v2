@@ -557,7 +557,14 @@ async fn update_general(
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
     let updated = state.runtime.settings.update_general(body.into()).await?;
-    crate::logging::apply_log_level(&updated.log_level);
+    if !crate::logging::is_rust_log_overridden() {
+        crate::logging::apply_log_level(&updated.log_level);
+    } else {
+        tracing::debug!(
+            log_level = %updated.log_level,
+            "persisted log_level updated, but RUST_LOG environment override remains active"
+        );
+    }
     Ok(Json(updated.into()))
 }
 

@@ -387,6 +387,69 @@ pub fn redact_urls_in_text(raw: &str) -> String {
     out
 }
 
+/// Redact embedded URL secrets as well as common auth headers, bearer/basic tokens,
+/// and Marquee session cookies inside free-form log/error text.
+pub fn redact_secrets_in_text(raw: &str) -> String {
+    let url_redacted = redact_urls_in_text(raw);
+    let mut out = String::with_capacity(url_redacted.len());
+    let bytes = url_redacted.as_bytes();
+    let mut i = 0;
+
+    // Prefixes followed by a secret token value up to whitespace or delimiter.
+    const TOKEN_PREFIXES: &[&str] = &[
+        "bearer ",
+        "basic ",
+        "x-api-key:",
+        "x-plex-token:",
+        "x-emby-token:",
+        "marquee_v2_session=",
+    ];
+
+    while i < bytes.len() {
+        let rest = &url_redacted[i..];
+        let matched_prefix = TOKEN_PREFIXES.iter().find_map(|prefix| {
+            let plen = prefix.len();
+            if rest.len() >= plen
+                && rest.is_char_boundary(plen)
+                && rest[..plen].eq_ignore_ascii_case(prefix)
+            {
+                // Avoid matching mid-identifier (e.g. `my_bearer `).
+                let boundary_ok = i == 0
+                    || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+                boundary_ok.then_some(plen)
+            } else {
+                None
+            }
+        });
+
+        if let Some(plen) = matched_prefix {
+            out.push_str(&rest[..plen]);
+            i += plen;
+            // Preserve optional whitespace after `:` before the token.
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let tok_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b';' | b',' | b')' | b'}' | b']')
+            {
+                i += 1;
+            }
+            if i > tok_start {
+                out.push_str("REDACTED");
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
 /// Read an HTTP response body into bytes with strict `max_bytes` enforcement.
 pub async fn read_limited_bytes(mut res: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     if let Some(len) = res.content_length()
@@ -814,6 +877,16 @@ mod tests {
         assert_eq!(
             redact_urls_in_text("Invalid token for https://discord.com/api/v10/webhooks/1/SECRET!"),
             "Invalid token for https://discord.com/api/v10/webhooks/1/REDACTED!"
+        );
+        assert_eq!(
+            redact_secrets_in_text(
+                "Authorization: Bearer tok_secret_123, X-Api-Key: key_abc, Cookie: marquee_v2_session=sess_xyz; theme=dark"
+            ),
+            "Authorization: Bearer REDACTED, X-Api-Key: REDACTED, Cookie: marquee_v2_session=REDACTED; theme=dark"
+        );
+        assert_eq!(
+            redact_secrets_in_text("failed calling https://idx.local/api?apikey=123 with Basic dXNlcjpwYXNz"),
+            "failed calling https://idx.local/api?apikey=REDACTED with Basic REDACTED"
         );
     }
 }

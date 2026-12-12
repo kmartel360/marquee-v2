@@ -547,6 +547,34 @@ async fn tail_logs(
     Ok(Json(res.into()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/logs/files/{filename}/download",
+    tag = "Logs",
+    params(("filename" = String, Path, description = "Log filename")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Download secret-redacted log file", content_type = "text/plain", body = String),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn download_log_file(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(filename): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    principal.require_permission("system.settings")?;
+    let bytes = state.runtime.system.read_log_file_redacted(&filename).await?;
+    let safe_disp = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, safe_disp),
+        ],
+        bytes,
+    ))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(system_status))
@@ -560,5 +588,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(restore_backup))
         .routes(routes!(delete_backup))
         .routes(routes!(list_log_files))
+        .routes(routes!(download_log_file))
         .routes(routes!(tail_logs))
 }

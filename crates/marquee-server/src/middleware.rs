@@ -84,6 +84,11 @@ pub async fn auth_rate_limit_middleware(
         .and_then(|ctx| ctx.client_ip);
 
     if !limiter.check(client_ip).await {
+        tracing::warn!(
+            client_ip = ?client_ip,
+            path = %req.uri().path(),
+            "authentication rate limit exceeded"
+        );
         return ApiError::TooManyRequests(
             "Too many authentication attempts; please try again later".to_string(),
         )
@@ -218,28 +223,34 @@ pub async fn csrf_guard_middleware(
         .map(str::trim);
 
     if xrw != Some(CSRF_HEADER_VALUE) {
+        tracing::warn!(path, "CSRF guard rejected request: missing or invalid X-Requested-With header");
         return ApiError::Forbidden("Missing or invalid X-Requested-With header".to_string())
             .into_response();
     }
 
     let origin_header = if let Some(origin_val) = req.headers().get(header::ORIGIN) {
         let Ok(raw) = origin_val.to_str() else {
+            tracing::warn!(path, "CSRF guard rejected request: invalid Origin header");
             return ApiError::Forbidden("Invalid Origin header".to_string()).into_response();
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            tracing::warn!(path, "CSRF guard rejected request: empty Origin header");
             return ApiError::Forbidden("Empty Origin header".to_string()).into_response();
         }
         Some(trimmed.to_string())
     } else if let Some(referer_val) = req.headers().get(header::REFERER) {
         let Ok(raw) = referer_val.to_str() else {
+            tracing::warn!(path, "CSRF guard rejected request: invalid Referer header");
             return ApiError::Forbidden("Invalid Referer header".to_string()).into_response();
         };
         let Ok(parsed) = Url::parse(raw.trim()) else {
+            tracing::warn!(path, "CSRF guard rejected request: malformed Referer header");
             return ApiError::Forbidden("Malformed Referer header".to_string()).into_response();
         };
         let origin = parsed.origin().ascii_serialization();
         if origin == "null" {
+            tracing::warn!(path, "CSRF guard rejected request: opaque Referer origin");
             return ApiError::Forbidden("Opaque Referer origin rejected".to_string())
                 .into_response();
         }
@@ -263,6 +274,11 @@ pub async fn csrf_guard_middleware(
             .is_some_and(|e| e.eq_ignore_ascii_case(&origin));
 
         if !matches_public && !matches_effective {
+            tracing::warn!(
+                path,
+                origin = %origin,
+                "CSRF guard rejected cross-origin request"
+            );
             return ApiError::Forbidden(format!("Cross-origin request rejected (origin: {origin})"))
                 .into_response();
         }
@@ -288,8 +304,20 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                 .ok()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ApiError::Unauthorized("Invalid API key".to_string()))?;
-            let principal = state.runtime.auth.authenticate_api_key(raw).await?;
+                .ok_or_else(|| {
+                    tracing::warn!(auth_source = "x-api-key", "rejected empty or invalid API key header");
+                    ApiError::Unauthorized("Invalid API key".to_string())
+                })?;
+            let principal = state
+                .runtime
+                .auth
+                .authenticate_api_key(raw)
+                .await
+                .inspect_err(|_| {
+                    tracing::warn!(auth_source = "x-api-key", "API key authentication failed");
+                })?;
+            tracing::Span::current()
+                .record("user_id", tracing::field::display(&principal.user_id));
             return Ok(Self(principal));
         }
 
@@ -302,9 +330,19 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         {
             let token = trimmed[7..].trim();
             if token.is_empty() {
+                tracing::warn!(auth_source = "bearer", "rejected empty Bearer token");
                 return Err(ApiError::Unauthorized("Invalid Bearer token".to_string()));
             }
-            let principal = state.runtime.auth.authenticate_api_key(token).await?;
+            let principal = state
+                .runtime
+                .auth
+                .authenticate_api_key(token)
+                .await
+                .inspect_err(|_| {
+                    tracing::warn!(auth_source = "bearer", "Bearer token authentication failed");
+                })?;
+            tracing::Span::current()
+                .record("user_id", tracing::field::display(&principal.user_id));
             return Ok(Self(principal));
         }
 
@@ -316,7 +354,12 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
             .runtime
             .auth
             .authenticate_session(cookie.value())
-            .await?;
+            .await
+            .inspect_err(|_| {
+                tracing::debug!(auth_source = "cookie", "session cookie authentication failed");
+            })?;
+        tracing::Span::current()
+            .record("user_id", tracing::field::display(&principal.user_id));
         Ok(Self(principal))
     }
 }

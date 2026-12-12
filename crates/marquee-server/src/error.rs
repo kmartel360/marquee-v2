@@ -92,7 +92,8 @@ impl IntoResponse for ApiError {
                 (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg, None)
             }
             Self::ServiceUnavailable(msg) => {
-                tracing::warn!(error = %msg, "service unavailable");
+                let safe = marquee_core::redact_secrets_in_text(&msg);
+                tracing::warn!(error = %safe, "service unavailable");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "service_unavailable",
@@ -101,7 +102,8 @@ impl IntoResponse for ApiError {
                 )
             }
             Self::Internal(err) => {
-                tracing::error!(error = ?err, "internal server error");
+                let safe = marquee_core::redact_secrets_in_text(&format!("{err:?}"));
+                tracing::error!(error = %safe, "internal server error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",

@@ -15,7 +15,7 @@ use marquee_db::{
     },
 };
 use marquee_domain::{JobState, OutboxState};
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::mediainfo::ffprobe_available;
 
 use crate::config_store::ConfigStore;
@@ -28,6 +28,7 @@ pub const JOB_CONFIG_BACKUP: &str = "config_backup";
 const MAX_LOG_LINES: usize = 2000;
 const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatusView {
@@ -636,6 +637,12 @@ impl SystemService {
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("create_backup join failed: {e}")))??;
 
+        tracing::info!(
+            filename = %filename,
+            size_bytes,
+            "created configuration backup"
+        );
+
         Ok(BackupEntryView {
             filename,
             size_bytes,
@@ -652,15 +659,18 @@ impl SystemService {
             ));
         }
         let dir = self.backup_dir.clone();
+        let safe_for_log = safe.clone();
         tokio::task::spawn_blocking(move || {
             let path = resolve_confined_regular_file(&dir, &safe, "Backup")?;
             std::fs::remove_file(&path).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed deleting backup '{safe}': {e}"))
             })?;
-            Ok(())
+            Ok::<(), CoreError>(())
         })
         .await
-        .map_err(|e| CoreError::Internal(anyhow::anyhow!("delete_backup join failed: {e}")))?
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("delete_backup join failed: {e}")))??;
+        tracing::info!(filename = %safe_for_log, "deleted configuration backup");
+        Ok(())
     }
 
     pub async fn read_backup_bytes(&self, filename: &str) -> Result<Vec<u8>, CoreError> {
@@ -765,6 +775,12 @@ impl SystemService {
             .await?;
 
         self.config.invalidate_all();
+
+        tracing::info!(
+            filename = %filename,
+            settings_restored = count,
+            "restored configuration backup"
+        );
 
         Ok(BackupRestoreSummary {
             filename,
@@ -882,12 +898,12 @@ impl SystemService {
                 .lines()
                 .filter(|line| {
                     if let Some(ref lvl) = level_upper {
-                        line.to_ascii_uppercase().contains(lvl)
+                        line_matches_log_level(line, lvl)
                     } else {
                         true
                     }
                 })
-                .map(redact_urls_in_text)
+                .map(redact_secrets_in_text)
                 .collect();
             let total_matched = matched.len();
             let start = total_matched.saturating_sub(limit);
@@ -900,6 +916,79 @@ impl SystemService {
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("tail_logs join failed: {e}")))?
     }
+
+    /// Reads an entire confined log file (up to `MAX_LOG_DOWNLOAD_BYTES`) and redacts
+    /// embedded URL and auth-header secrets before returning bytes for download.
+    pub async fn read_log_file_redacted(&self, filename: &str) -> Result<Vec<u8>, CoreError> {
+        let safe = Self::validate_safe_filename(filename)?;
+        let dir = self.log_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = resolve_confined_regular_file(&dir, &safe, "Log file")?;
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed stating log '{safe}': {e}"))
+            })?;
+            if meta.len() > MAX_LOG_DOWNLOAD_BYTES {
+                return Err(CoreError::validation(
+                    format!(
+                        "Log file exceeds maximum download size ({MAX_LOG_DOWNLOAD_BYTES} bytes)"
+                    ),
+                    Some("filename"),
+                ));
+            }
+            let raw = std::fs::read(&path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed reading log '{safe}': {e}"))
+            })?;
+            let text = String::from_utf8_lossy(&raw);
+            let mut out = String::with_capacity(text.len());
+            for (idx, line) in text.lines().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&redact_secrets_in_text(line));
+            }
+            if text.ends_with('\n') {
+                out.push('\n');
+            }
+            Ok(out.into_bytes())
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("read_log_file_redacted join failed: {e}"))
+        })?
+    }
+}
+
+/// Matches a log line against an uppercase level filter (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`).
+/// Supports both plain `tracing-subscriber` lines (`2026-...Z  WARN target: ...`),
+/// JSON lines (`{"level":"WARN",...}`), and simple prefixed lines (`[WARN] ...` / `WARN ...`).
+fn line_matches_log_level(line: &str, level_upper: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(lvl) = val.get("level").and_then(Value::as_str)
+        {
+            return lvl.eq_ignore_ascii_case(level_upper);
+        }
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let looks_like_timestamp = first.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && (first.contains('-') || first.contains(':'));
+    if looks_like_timestamp {
+        return parts
+            .next()
+            .map(|tok| tok.trim_matches(|c| matches!(c, '[' | ']' | ':')))
+            .is_some_and(|tok| tok.eq_ignore_ascii_case(level_upper));
+    }
+    first
+        .trim_matches(|c| matches!(c, '[' | ']' | ':'))
+        .eq_ignore_ascii_case(level_upper)
 }
 
 fn resolve_confined_regular_file(
@@ -989,5 +1078,32 @@ impl JobHandler for ConfigBackupJobHandler {
             "size_bytes": entry.size_bytes,
             "created_at": entry.created_at,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_matches_log_level_handles_plain_and_json_without_substring_false_positives() {
+        let info_with_error_word =
+            "2026-12-11T21:55:34.365Z  INFO marquee_server::router: path=/api/v1/logs/tail error_count=0";
+        let error_line =
+            "2026-12-11T21:55:34.365Z ERROR marquee_server::error: internal server error";
+        let info_mediainfo =
+            "2026-12-11T21:55:34.365Z  WARN marquee_core::system: MediaInfoCheck warning";
+        let json_warn =
+            r#"{"timestamp":"2026-12-11T21:55:34Z","level":"WARN","fields":{"message":"error retrying"}}"#;
+        let prefixed = "[TRACE] verbose diagnostic";
+
+        assert!(line_matches_log_level(info_with_error_word, "INFO"));
+        assert!(!line_matches_log_level(info_with_error_word, "ERROR"));
+        assert!(line_matches_log_level(error_line, "ERROR"));
+        assert!(!line_matches_log_level(info_mediainfo, "INFO"));
+        assert!(line_matches_log_level(info_mediainfo, "WARN"));
+        assert!(line_matches_log_level(json_warn, "WARN"));
+        assert!(!line_matches_log_level(json_warn, "ERROR"));
+        assert!(line_matches_log_level(prefixed, "TRACE"));
     }
 }

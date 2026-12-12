@@ -214,7 +214,8 @@ impl From<CoreError> for ArrError {
                 message: msg,
             },
             CoreError::Internal(err) => {
-                tracing::error!(error = ?err, "arr_v3 internal error");
+                let safe = marquee_core::redact_secrets_in_text(&format!("{err:?}"));
+                tracing::error!(error = %safe, "arr_v3 internal error");
                 Self::internal("Internal server error")
             }
         }

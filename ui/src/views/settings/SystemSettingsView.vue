@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
   Archive,
@@ -31,6 +31,7 @@ import {
   listBackups,
   listLogFiles,
   listSchedules,
+  logFileDownloadUrl,
   restoreBackup,
   restoreBackupUpload,
   runSchedule,
@@ -60,11 +61,14 @@ const backups = ref<BackupEntryResponse[]>([]);
 const logFiles = ref<LogFileResponse[]>([]);
 const selectedLogFile = ref('');
 const logLines = ref<string[]>([]);
+const logTotalMatched = ref(0);
 const logLineCount = ref(200);
 const logLevelFilter = ref('');
 const logSearch = ref('');
 const liveLogLevel = ref('info');
 const savingLogLevel = ref(false);
+const autoRefreshLogs = ref(false);
+let logRefreshTimer: ReturnType<typeof setInterval> | null = null;
 
 const uploadInput = ref<HTMLInputElement | null>(null);
 const pendingUpload = ref<{ filename: string; content: string } | null>(null);
@@ -196,6 +200,23 @@ async function loadLogTail(): Promise<void> {
     level: logLevelFilter.value || undefined,
   });
   logLines.value = res.lines;
+  logTotalMatched.value = res.total_matched;
+}
+
+function stopLogAutoRefresh(): void {
+  if (logRefreshTimer !== null) {
+    clearInterval(logRefreshTimer);
+    logRefreshTimer = null;
+  }
+}
+
+function syncLogAutoRefresh(): void {
+  stopLogAutoRefresh();
+  if (autoRefreshLogs.value && activeTab.value === 'logs') {
+    logRefreshTimer = setInterval(() => {
+      void loadLogTail().catch(() => {});
+    }, 5000);
+  }
 }
 
 async function updateLiveLogLevel(): Promise<void> {
@@ -213,21 +234,16 @@ async function updateLiveLogLevel(): Promise<void> {
   }
 }
 
-function downloadLogTail(): void {
-  const blob = new Blob([filteredLogLines.value.join('\n')], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = selectedLogFile.value || 'marquee.log';
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-watch(activeTab, () => void loadTab());
+watch(activeTab, () => {
+  syncLogAutoRefresh();
+  void loadTab();
+});
+watch(autoRefreshLogs, syncLogAutoRefresh);
 watch([selectedLogFile, logLineCount, logLevelFilter], () => {
   if (activeTab.value === 'logs') void loadLogTail();
 });
 onMounted(() => void loadTab());
+onUnmounted(stopLogAutoRefresh);
 </script>
 
 <template>
@@ -457,6 +473,7 @@ onMounted(() => void loadTab());
             <option value="WARN">WARN</option>
             <option value="INFO">INFO</option>
             <option value="DEBUG">DEBUG</option>
+            <option value="TRACE">TRACE</option>
           </select>
         </div>
 
@@ -465,7 +482,8 @@ onMounted(() => void loadTab());
             <span class="micro-label">LIVE LEVEL</span>
             <select
               v-model="liveLogLevel"
-              class="field w-auto font-mono text-xs"
+              class="field w-auto font-mono text-base sm:text-sm"
+              aria-label="Live log level"
               :disabled="savingLogLevel"
               @change="updateLiveLogLevel"
             >
@@ -476,24 +494,40 @@ onMounted(() => void loadTab());
               <option value="trace">trace</option>
             </select>
           </div>
+          <label class="inline-flex items-center gap-1.5 text-xs font-mono text-muted cursor-pointer select-none">
+            <input v-model="autoRefreshLogs" type="checkbox" class="accent-accent" />
+            <span>Auto</span>
+          </label>
           <button type="button" class="btn btn-sm" @click="loadLogTail">
             <RefreshCw class="h-3.5 w-3.5" />
             <span>Refresh</span>
           </button>
-          <button type="button" class="btn btn-sm" @click="downloadLogTail">
+          <a
+            v-if="selectedLogFile"
+            :href="logFileDownloadUrl(selectedLogFile)"
+            :download="selectedLogFile"
+            class="btn btn-sm"
+            aria-label="Download full log file"
+            title="Download full secret-redacted log file"
+          >
             <Download class="h-3.5 w-3.5" />
-          </button>
+          </a>
         </div>
       </div>
 
-      <div class="relative max-w-sm">
-        <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-        <input
-          v-model="logSearch"
-          type="search"
-          class="field pl-8 text-base sm:text-sm"
-          placeholder="Search log lines…"
-        />
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="relative max-w-sm flex-1 min-w-[200px]">
+          <Search class="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            v-model="logSearch"
+            type="search"
+            class="field pl-8 text-base sm:text-sm"
+            placeholder="Search log lines…"
+          />
+        </div>
+        <span class="text-[11px] font-mono text-muted tabular-nums">
+          Showing {{ filteredLogLines.length }} of {{ logTotalMatched }} matched line(s)
+        </span>
       </div>
 
       <pre

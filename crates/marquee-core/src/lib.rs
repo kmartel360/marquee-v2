@@ -25,6 +25,9 @@ pub mod tags;
 pub mod targets;
 
 pub use marquee_db::{PageRequest, Paginated};
+pub use marquee_integrations::http::{
+    redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
+};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
     AutoSearchOutcome, BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary,
