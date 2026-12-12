@@ -28,8 +28,8 @@ use marquee_db::DbEngine;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
-    AuthRateLimiter, MAX_SSE_CONNECTIONS, SESSION_COOKIE_NAME, ServerState, csrf_guard_middleware,
-    security_headers_middleware,
+    AuthRateLimiter, MAX_SSE_CONNECTIONS, SESSION_COOKIE_NAME, SecurityAuditLimiter, ServerState,
+    csrf_guard_middleware, security_audit_middleware, security_headers_middleware,
 };
 use crate::proxy::{ProxyConfig, proxy_context_middleware};
 use crate::routes;
@@ -231,11 +231,14 @@ async fn error_request_id_middleware(
     Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
-fn v1_openapi_router(auth_rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerState>> {
+fn v1_openapi_router(
+    auth_rate_limiter: Arc<AuthRateLimiter>,
+    audit_state: Option<Arc<ServerState>>,
+) -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(api_health))
         .merge(routes::dashboard::router())
-        .merge(routes::auth::router(auth_rate_limiter))
+        .merge(routes::auth::router(auth_rate_limiter, audit_state))
         .merge(routes::iam::router())
         .merge(routes::security::router())
         .merge(routes::tags::router())
@@ -264,7 +267,7 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let (_, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest(
             "/api/v1",
-            v1_openapi_router(limiter).merge(v1_sse_openapi_router()),
+            v1_openapi_router(limiter, None).merge(v1_sse_openapi_router()),
         )
         .split_for_parts();
     openapi
@@ -279,13 +282,15 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
         sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
+        security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
     });
 
     // Generate the OpenAPI document nested under `/api/v1` so spec paths include `/api/v1/...`.
     let openapi = openapi_document();
     let openapi_bytes = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_else(|_| b"{}".to_vec()));
 
-    let (v1_timed_router, _) = v1_openapi_router(auth_rate_limiter.clone()).split_for_parts();
+    let (v1_timed_router, _) =
+        v1_openapi_router(auth_rate_limiter.clone(), Some(state.clone())).split_for_parts();
     let (v1_sse_router, _) = v1_sse_openapi_router().split_for_parts();
 
     let api_v1_timed = v1_timed_router
@@ -302,17 +307,25 @@ pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
             }),
         )
         .fallback(api_not_found)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_audit_middleware,
+        ))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(120),
         ))
         .layer(middleware::from_fn_with_state(
-            proxy_arc.clone(),
+            state.clone(),
             csrf_guard_middleware,
         ));
 
     // Mount SSE outside the 120-second HTTP request timeout layer.
     let api_v1 = v1_sse_router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_audit_middleware,
+        ))
         .merge(api_v1_timed)
         .layer(middleware::from_fn(error_request_id_middleware));
 

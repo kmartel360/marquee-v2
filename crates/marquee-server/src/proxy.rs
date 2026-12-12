@@ -189,6 +189,10 @@ impl RequestContext {
         self.client_ip.map(|ip| ip.to_string())
     }
 
+    pub fn audit_context(&self) -> marquee_core::AuditContext {
+        marquee_core::AuditContext::new(self.client_ip_string(), self.user_agent.clone())
+    }
+
     pub fn effective_origin(&self) -> Option<String> {
         self.effective_host.as_ref().and_then(|host| {
             let candidate = format!("{}://{host}", self.effective_scheme);

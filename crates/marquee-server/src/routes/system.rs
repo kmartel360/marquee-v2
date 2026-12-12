@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
@@ -21,6 +21,7 @@ use marquee_domain::QueueClass;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -386,6 +387,7 @@ async fn list_backups(
 )]
 async fn trigger_backup(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     body: Option<Json<Option<CreateBackupBody>>>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
@@ -404,6 +406,15 @@ async fn trigger_backup(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.backup_created",
+            None,
+            &ctx,
+            json!({ "job_id": enqueued.job_id.as_i64(), "label": label }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
@@ -420,11 +431,21 @@ async fn trigger_backup(
 )]
 async fn restore_backup(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(filename): Path<String>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let res = state.runtime.system.restore_backup(&filename).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.backup_restored",
+            None,
+            &ctx,
+            json!({ "filename": filename }),
+        )
+        .await;
     Ok(Json(res.into()))
 }
 
@@ -475,15 +496,26 @@ async fn download_backup(
 )]
 async fn restore_backup_upload(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<RestoreBackupUploadBody>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    let size_bytes = body.content.len();
     let res = state
         .runtime
         .system
         .restore_backup_bytes(&body.filename, body.content.as_bytes())
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.backup_restored",
+            None,
+            &ctx,
+            json!({ "filename": body.filename, "source": "upload", "size_bytes": size_bytes }),
+        )
+        .await;
     Ok(Json(res.into()))
 }
 
@@ -497,11 +529,21 @@ async fn restore_backup_upload(
 )]
 async fn delete_backup(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(filename): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;
     state.runtime.system.delete_backup(&filename).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.backup_deleted",
+            None,
+            &ctx,
+            json!({ "filename": filename }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1020,6 +1020,35 @@ impl AuthService {
         Ok(affected)
     }
 
+    pub async fn record_audit(
+        &self,
+        user_id: Option<UserId>,
+        event_type: &str,
+        provider: Option<&str>,
+        ctx: AuditContext,
+        details: Option<serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        let user_id_str = user_id.map(|u| u.to_string());
+        let event_type = event_type.to_string();
+        let provider = provider.map(str::to_string);
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    record_audit_tx(
+                        tx,
+                        user_id_str.as_deref(),
+                        &event_type,
+                        provider.as_deref(),
+                        ctx.ip_address.as_deref(),
+                        ctx.user_agent.as_deref(),
+                        details,
+                    )
+                    .await
+                })
+            })
+            .await
+    }
+
     pub async fn prune_audit_logs(&self, older_than_days: i64) -> Result<u64, CoreError> {
         let cutoff = (Utc::now() - chrono::Duration::days(older_than_days)).fixed_offset();
         let affected = self
@@ -1260,6 +1289,22 @@ pub(crate) async fn load_principal_conn<C: ConnectionTrait>(
         permissions,
         auth_method: AuthMethod::Session,
     })
+}
+
+/// Request metadata (client IP and User-Agent) attached to security audit entries.
+#[derive(Debug, Clone, Default)]
+pub struct AuditContext {
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl AuditContext {
+    pub fn new(ip_address: Option<String>, user_agent: Option<String>) -> Self {
+        Self {
+            ip_address,
+            user_agent,
+        }
+    }
 }
 
 pub(crate) async fn record_audit_tx(

@@ -551,6 +551,8 @@ impl ExternalAuthService {
                 claims.email.as_deref(),
                 cfg.oidc.auto_provision,
                 &cfg.oidc.default_role,
+                ip.as_deref(),
+                ua.as_deref(),
             )
             .await?;
 
@@ -795,6 +797,8 @@ impl ExternalAuthService {
                 plex_user.email.as_deref(),
                 cfg.plex.auto_provision,
                 &cfg.plex.default_role,
+                ip.as_deref(),
+                ua.as_deref(),
             )
             .await?;
 
@@ -901,6 +905,8 @@ impl ExternalAuthService {
                 None,
                 cfg.jellyfin.auto_provision,
                 &cfg.jellyfin.default_role,
+                ip.as_deref(),
+                ua.as_deref(),
             )
             .await?;
 
@@ -947,6 +953,8 @@ impl ExternalAuthService {
                 remote_email.map(str::trim).filter(|s| !s.is_empty()),
                 cfg.forward_auth.auto_provision,
                 &cfg.forward_auth.default_role,
+                ip.as_deref(),
+                ua.as_deref(),
             )
             .await?;
 
@@ -1568,6 +1576,7 @@ impl ExternalAuthService {
     // Shared Identity Resolution & Auto-Provisioning
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_or_provision_identity(
         &self,
         provider: &str,
@@ -1576,12 +1585,16 @@ impl ExternalAuthService {
         email: Option<&str>,
         auto_provision: bool,
         default_role: &str,
+        ip: Option<&str>,
+        ua: Option<&str>,
     ) -> Result<UserId, CoreError> {
         let provider_owned = provider.to_string();
         let subject_owned = subject.to_string();
         let uname_hint = username_hint.trim().to_string();
         let email_owned = email.map(str::to_string);
         let default_role_owned = default_role.to_string();
+        let ip_owned = ip.map(str::to_string);
+        let ua_owned = ua.map(str::to_string);
 
         self.db
             .write_tx(|tx| {
@@ -1590,6 +1603,8 @@ impl ExternalAuthService {
                 let uname_hint = uname_hint.clone();
                 let email = email_owned.clone();
                 let default_role = default_role_owned.clone();
+                let ip = ip_owned.clone();
+                let ua = ua_owned.clone();
                 Box::pin(async move {
                     if let Some(existing_id) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(&provider))
@@ -1692,8 +1707,8 @@ impl ExternalAuthService {
                         Some(&new_uid.to_string()),
                         "auth.auto_provisioned",
                         Some(&provider),
-                        None,
-                        None,
+                        ip.as_deref(),
+                        ua.as_deref(),
                         Some(json!({ "username": candidate, "role": default_role })),
                     )
                     .await?;

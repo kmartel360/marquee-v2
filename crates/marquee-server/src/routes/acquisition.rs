@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -32,6 +32,7 @@ use marquee_integrations::{ClientTestResult, IndexerCapabilities, QueueItem};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 use crate::routes::media_management::ImportFileResultResponse;
 
@@ -742,11 +743,26 @@ async fn list_indexers(
 )]
 async fn create_indexer(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<SaveIndexerBody>,
 ) -> Result<(StatusCode, Json<IndexerResponse>), ApiError> {
     principal.require_permission("system.settings")?;
     let saved = state.runtime.acquisition.create_indexer(body.into()).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.indexer_created",
+            None,
+            &ctx,
+            json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "protocol": saved.protocol,
+                "base_url": saved.base_url,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -786,6 +802,7 @@ async fn get_indexer(
 )]
 async fn update_indexer(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<SaveIndexerBody>,
@@ -796,6 +813,21 @@ async fn update_indexer(
         .acquisition
         .update_indexer(IndexerId::new(id), body.into())
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.indexer_updated",
+            None,
+            &ctx,
+            json!({
+                "id": updated.id.as_i64(),
+                "name": updated.name,
+                "protocol": updated.protocol,
+                "base_url": updated.base_url,
+                "enabled": updated.enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -809,6 +841,7 @@ async fn update_indexer(
 )]
 async fn delete_indexer(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -818,6 +851,15 @@ async fn delete_indexer(
         .acquisition
         .delete_indexer(IndexerId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.indexer_deleted",
+            None,
+            &ctx,
+            json!({ "id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -964,6 +1006,7 @@ async fn list_download_clients(
 )]
 async fn create_download_client(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<SaveDownloadClientBody>,
 ) -> Result<(StatusCode, Json<DownloadClientResponse>), ApiError> {
@@ -973,6 +1016,20 @@ async fn create_download_client(
         .acquisition
         .create_download_client(body.into())
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.download_client_created",
+            None,
+            &ctx,
+            json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "client_type": saved.client_type,
+                "base_url": saved.base_url,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -1009,6 +1066,7 @@ async fn get_download_client(
 )]
 async fn update_download_client(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<SaveDownloadClientBody>,
@@ -1019,6 +1077,21 @@ async fn update_download_client(
         .acquisition
         .update_download_client(DownloadClientId::new(id), body.into())
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.download_client_updated",
+            None,
+            &ctx,
+            json!({
+                "id": updated.id.as_i64(),
+                "name": updated.name,
+                "client_type": updated.client_type,
+                "base_url": updated.base_url,
+                "enabled": updated.enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -1032,6 +1105,7 @@ async fn update_download_client(
 )]
 async fn delete_download_client(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -1041,6 +1115,15 @@ async fn delete_download_client(
         .acquisition
         .delete_download_client(DownloadClientId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.download_client_deleted",
+            None,
+            &ctx,
+            json!({ "id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1726,10 +1809,12 @@ async fn get_prowlarr_config(
 )]
 async fn save_prowlarr_config(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<SaveProwlarrConfigBody>,
 ) -> Result<Json<ProwlarrConfigResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    let api_key_updated = body.api_key.is_some();
     let cfg = state
         .runtime
         .acquisition
@@ -1741,6 +1826,20 @@ async fn save_prowlarr_config(
             tag_filter: body.tag_filter,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.prowlarr_updated",
+            None,
+            &ctx,
+            json!({
+                "base_url": cfg.base_url,
+                "api_key_updated": api_key_updated,
+                "sync_indexers": cfg.sync_indexers,
+                "sync_download_clients": cfg.sync_download_clients,
+            }),
+        )
+        .await;
     Ok(Json(cfg.into()))
 }
 

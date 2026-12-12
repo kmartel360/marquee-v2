@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -26,6 +27,7 @@ use marquee_integrations::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 
 fn default_true() -> bool {
     true
@@ -300,6 +302,7 @@ async fn list_media_servers(
 )]
 async fn create_media_server(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<(StatusCode, Json<MediaServerResponse>), ApiError> {
@@ -310,6 +313,20 @@ async fn create_media_server(
         .media_servers
         .create(body.into(), Some(&uid))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.media_server_created",
+            None,
+            &ctx,
+            json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "server_type": saved.server_type,
+                "base_url": saved.base_url,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -349,6 +366,7 @@ async fn get_media_server(
 )]
 async fn update_media_server(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<SaveMediaServerBody>,
@@ -360,6 +378,21 @@ async fn update_media_server(
         .media_servers
         .update(MediaServerId::new(id), body.into(), Some(&uid))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.media_server_updated",
+            None,
+            &ctx,
+            json!({
+                "id": updated.id.as_i64(),
+                "name": updated.name,
+                "server_type": updated.server_type,
+                "base_url": updated.base_url,
+                "enabled": updated.enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -373,6 +406,7 @@ async fn update_media_server(
 )]
 async fn delete_media_server(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -382,6 +416,15 @@ async fn delete_media_server(
         .media_servers
         .delete(MediaServerId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.media_server_deleted",
+            None,
+            &ctx,
+            json!({ "id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -554,11 +597,26 @@ async fn list_notifications(
 )]
 async fn create_notification(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<(StatusCode, Json<NotificationChannelResponse>), ApiError> {
     principal.require_permission("system.settings")?;
     let saved = state.runtime.notifications.create(body.into()).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_created",
+            None,
+            &ctx,
+            json!({
+                "id": saved.id.as_i64(),
+                "name": saved.name,
+                "channel_type": saved.channel_type,
+                "enabled": saved.enabled,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(saved.into())))
 }
 
@@ -595,6 +653,7 @@ async fn get_notification(
 )]
 async fn update_notification(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<SaveNotificationChannelBody>,
@@ -605,6 +664,20 @@ async fn update_notification(
         .notifications
         .update(NotificationChannelId::new(id), body.into())
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_updated",
+            None,
+            &ctx,
+            json!({
+                "id": updated.id.as_i64(),
+                "name": updated.name,
+                "channel_type": updated.channel_type,
+                "enabled": updated.enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -618,6 +691,7 @@ async fn update_notification(
 )]
 async fn delete_notification(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -627,6 +701,15 @@ async fn delete_notification(
         .notifications
         .delete(NotificationChannelId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "integration.notification_deleted",
+            None,
+            &ctx,
+            json!({ "id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

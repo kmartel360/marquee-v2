@@ -552,12 +552,28 @@ async fn get_general(
 )]
 async fn update_general(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<GeneralSettingsDto>,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
     let updated = state.runtime.settings.update_general(body.into()).await?;
     crate::logging::apply_log_level(&updated.log_level);
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.general_updated",
+            None,
+            &ctx,
+            json!({
+                "instance_name": updated.instance_name,
+                "log_level": updated.log_level,
+                "public_url": updated.public_url,
+                "trusted_proxies": updated.trusted_proxies,
+                "frame_ancestors": updated.frame_ancestors,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -587,10 +603,12 @@ async fn get_auth(
 )]
 async fn update_auth(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    let oidc_secret_updated = body.oidc_client_secret.is_some();
     let updated = state
         .runtime
         .settings
@@ -606,6 +624,23 @@ async fn update_auth(
             oidc_client_secret: body.oidc_client_secret,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.auth_updated",
+            None,
+            &ctx,
+            json!({
+                "local_auth_enabled": updated.settings.local_auth_enabled,
+                "session_lifetime_days": updated.settings.session_lifetime_days,
+                "oidc_enabled": updated.settings.oidc.enabled,
+                "oidc_secret_updated": oidc_secret_updated,
+                "plex_enabled": updated.settings.plex.enabled,
+                "jellyfin_enabled": updated.settings.jellyfin.enabled,
+                "forward_auth_enabled": updated.settings.forward_auth.enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -780,10 +815,14 @@ async fn get_metadata(
 )]
 async fn update_metadata(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<UpdateMetadataSettingsBody>,
 ) -> Result<Json<MetadataSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    let tmdb_key_updated = body.tmdb_api_key.is_some();
+    let tvdb_key_updated = body.tvdb_api_key.is_some();
+    let tvdb_pin_updated = body.tvdb_pin.is_some();
     let updated = state
         .runtime
         .settings
@@ -804,6 +843,20 @@ async fn update_metadata(
             tvdb_pin: body.tvdb_pin,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.metadata_updated",
+            None,
+            &ctx,
+            json!({
+                "tmdb_key_updated": tmdb_key_updated,
+                "tvdb_key_updated": tvdb_key_updated,
+                "tvdb_pin_updated": tvdb_pin_updated,
+                "tvmaze_enabled": updated.settings.tvmaze_enabled,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 

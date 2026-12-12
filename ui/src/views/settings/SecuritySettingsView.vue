@@ -31,7 +31,17 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { formatDateTime, formatRelative } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
 
-type AuditCategory = '' | 'auth.' | 'iam.' | 'security.' | 'settings.';
+type AuditCategory =
+  | ''
+  | 'auth.'
+  | 'api_key.'
+  | 'iam.'
+  | 'security.'
+  | 'settings.'
+  | 'integration.'
+  | 'library.'
+  | 'media.'
+  | 'system.';
 
 const ALL_SCOPES = [
   'library.view',
@@ -75,9 +85,14 @@ const API_KEY_PRESETS = [
 const AUDIT_CATEGORIES: { id: AuditCategory; label: string }[] = [
   { id: '', label: 'All' },
   { id: 'auth.', label: 'Auth' },
+  { id: 'api_key.', label: 'API Keys' },
   { id: 'iam.', label: 'IAM' },
   { id: 'security.', label: 'Security' },
   { id: 'settings.', label: 'Settings' },
+  { id: 'integration.', label: 'Integrations' },
+  { id: 'library.', label: 'Libraries' },
+  { id: 'media.', label: 'Media' },
+  { id: 'system.', label: 'System' },
 ];
 
 const auth = useAuthStore();
@@ -151,7 +166,14 @@ function applyPreset(presetId: string): void {
 }
 
 function auditBadgeClass(eventType: string): string {
-  if (eventType.includes('failed') || eventType.includes('deleted') || eventType.includes('revoked')) {
+  if (
+    eventType.includes('failed') ||
+    eventType.includes('deleted') ||
+    eventType.includes('revoked') ||
+    eventType.includes('denied') ||
+    eventType.includes('rejected') ||
+    eventType.includes('rate_limited')
+  ) {
     return 'border-err/40 bg-err-soft text-err';
   }
   if (eventType.includes('success') || eventType.includes('created')) {

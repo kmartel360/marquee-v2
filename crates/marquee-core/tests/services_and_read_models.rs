@@ -776,7 +776,11 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
     assert!(
         runtime
             .iam
-            .delete_user(admin.user_id, Some(admin.user_id))
+            .delete_user(
+                admin.user_id,
+                Some(admin.user_id),
+                marquee_core::AuditContext::default(),
+            )
             .await
             .is_err()
     );
@@ -793,6 +797,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                     disabled: Some(true),
                 },
                 Some(admin.user_id),
+                marquee_core::AuditContext::default(),
             )
             .await
             .is_err()
@@ -807,7 +812,11 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
     assert!(
         runtime
             .iam
-            .delete_role(viewer.id, Some(admin.user_id))
+            .delete_role(
+                viewer.id,
+                Some(admin.user_id),
+                marquee_core::AuditContext::default(),
+            )
             .await
             .is_err(),
         "built-in Viewer role must not be deletable"
@@ -823,6 +832,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                     permissions: viewer.permissions.clone(),
                 },
                 Some(admin.user_id),
+                marquee_core::AuditContext::default(),
             )
             .await
             .is_err(),
@@ -838,6 +848,10 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 permissions: vec!["library.view".to_string()],
             },
             Some(admin.user_id),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("MarqueeTest/1.0".to_string()),
+            ),
         )
         .await
         .expect("updating permissions on built-in non-system role must succeed");
@@ -853,6 +867,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 permissions: vec!["library.view".to_string(), "library.manage".to_string()],
             },
             None,
+            marquee_core::AuditContext::default(),
         )
         .await
         .expect("create role");
@@ -868,6 +883,10 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 disabled: false,
             },
             Some(admin.user_id),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("MarqueeTest/1.0".to_string()),
+            ),
         )
         .await
         .expect("create user");
@@ -882,6 +901,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 effect: PermissionEffect::Deny,
             }],
             Some(admin.user_id),
+            marquee_core::AuditContext::default(),
         )
         .await
         .expect("set overrides");
@@ -1160,6 +1180,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 disabled: false,
             },
             Some(admin.user_id),
+            marquee_core::AuditContext::default(),
         )
         .await
         .expect_err("email > 254 chars must fail validation");

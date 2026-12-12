@@ -23,7 +23,9 @@ use marquee_domain::{
     },
 };
 
-use crate::auth::{AuthService, ensure_not_last_admin, load_principal_conn, record_audit_tx};
+use crate::auth::{
+    AuditContext, AuthService, ensure_not_last_admin, load_principal_conn, record_audit_tx,
+};
 use crate::error::{CoreError, is_unique_violation};
 use crate::jobs::{JobContext, JobHandler};
 
@@ -341,6 +343,7 @@ impl IamService {
         &self,
         input: CreateUserInput,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<UserView, CoreError> {
         let username = input.username.trim().to_string();
         if username.is_empty() || username.len() > 64 {
@@ -386,6 +389,7 @@ impl IamService {
                 let password_hash = password_hash.clone();
                 let role_ids = role_ids.clone();
                 let actor_str = actor_str.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     let row = users::ActiveModel {
                         id: Set(new_id.to_string()),
@@ -429,8 +433,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.user_created",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "target_user_id": row.id, "username": username })),
                     )
                     .await?;
@@ -448,6 +452,7 @@ impl IamService {
         id: UserId,
         input: UpdateUserInput,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<UserView, CoreError> {
         let new_pw_hash = match input.password.as_deref().filter(|s| !s.is_empty()) {
             Some(pw) => Some(self.auth.hash_password_for_user(pw).await?),
@@ -463,6 +468,7 @@ impl IamService {
                 let input_username = input.username.clone();
                 let input_email = input.email.clone();
                 let input_role_ids = input.role_ids.clone();
+                let audit = audit.clone();
                 let input_disabled = input.disabled;
                 let new_pw_hash = new_pw_hash.clone();
                 let actor_str = actor_str.clone();
@@ -578,8 +584,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.user_updated",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "target_user_id": uid_str })),
                     )
                     .await?;
@@ -597,6 +603,7 @@ impl IamService {
         &self,
         id: UserId,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<(), CoreError> {
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
@@ -604,6 +611,7 @@ impl IamService {
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     ensure_not_last_admin(tx, id).await?;
                     let res = users::Entity::delete_by_id(&uid_str).exec(tx).await?;
@@ -615,8 +623,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.user_deleted",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "target_user_id": uid_str })),
                     )
                     .await?;
@@ -633,6 +641,7 @@ impl IamService {
         id: UserId,
         overrides: Vec<PermissionOverrideInput>,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<UserView, CoreError> {
         let mut deduped = std::collections::BTreeMap::new();
         for ov in overrides {
@@ -659,6 +668,7 @@ impl IamService {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
                 let overrides = overrides.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     let exists = users::Entity::find_by_id(&uid_str)
                         .one(tx)
@@ -688,8 +698,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.user_overrides_updated",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "target_user_id": uid_str })),
                     )
                     .await?;
@@ -785,6 +795,7 @@ impl IamService {
         &self,
         input: SaveRoleInput,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<RoleView, CoreError> {
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 64 {
@@ -804,6 +815,7 @@ impl IamService {
                 let desc = input.description.clone();
                 let perms = perms.clone();
                 let actor_str = actor_str.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     let row = roles::ActiveModel {
                         name: Set(name.clone()),
@@ -835,8 +847,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.role_created",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "role_id": row.id, "role_name": name, "permissions": perms })),
                     )
                     .await?;
@@ -865,6 +877,7 @@ impl IamService {
         id: RoleId,
         input: SaveRoleInput,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<RoleView, CoreError> {
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 64 {
@@ -884,6 +897,7 @@ impl IamService {
                 let desc = input.description.clone();
                 let perms = perms.clone();
                 let actor_str = actor_str.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -930,8 +944,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.role_updated",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "role_id": row.id, "role_name": name, "permissions": perms })),
                     )
                     .await?;
@@ -961,11 +975,13 @@ impl IamService {
         &self,
         id: RoleId,
         actor_id: Option<UserId>,
+        audit: AuditContext,
     ) -> Result<(), CoreError> {
         let actor_str = actor_id.map(|u| u.to_string());
         self.db
             .write_tx(|tx| {
                 let actor_str = actor_str.clone();
+                let audit = audit.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -985,8 +1001,8 @@ impl IamService {
                         actor_str.as_deref(),
                         "iam.role_deleted",
                         None,
-                        None,
-                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
                         Some(json!({ "role_id": id.as_i64(), "role_name": role_name })),
                     )
                     .await?;

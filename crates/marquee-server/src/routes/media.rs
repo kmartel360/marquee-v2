@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -33,6 +33,7 @@ use marquee_domain::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 use crate::routes::routing::{MoveCollisionActionBody, RoutingSuggestionResponse};
 
@@ -1216,6 +1217,7 @@ async fn get_media_item(
 )]
 async fn delete_media_item(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Query(q): Query<DeleteTargetQuery>,
@@ -1230,6 +1232,19 @@ async fn delete_media_item(
             q.add_import_exclusion,
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.item_deleted",
+            None,
+            &ctx,
+            json!({
+                "media_item_id": id,
+                "delete_files": q.delete_files,
+                "add_import_exclusion": q.add_import_exclusion,
+            }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1605,6 +1620,7 @@ pub struct DeleteTargetQuery {
 )]
 async fn delete_target(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Query(q): Query<DeleteTargetQuery>,
@@ -1619,6 +1635,19 @@ async fn delete_target(
             q.add_import_exclusion,
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.target_deleted",
+            None,
+            &ctx,
+            json!({
+                "target_id": id,
+                "delete_files": q.delete_files,
+                "add_import_exclusion": q.add_import_exclusion,
+            }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1746,6 +1775,7 @@ async fn bulk_edit_targets(
 )]
 async fn delete_media_file(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Json<MediaFileResponse>, ApiError> {
@@ -1755,6 +1785,18 @@ async fn delete_media_file(
         .targets
         .remove_media_file(MediaFileId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.file_deleted",
+            None,
+            &ctx,
+            json!({
+                "media_file_id": id,
+                "relative_path": removed.relative_path,
+            }),
+        )
+        .await;
     Ok(Json(removed.into()))
 }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -20,6 +20,7 @@ use marquee_domain::{PermissionEffect, RoleId, UserId, UserIdentityId};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -220,6 +221,7 @@ async fn list_users(
 )]
 async fn create_user(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<CreateUserBody>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
@@ -236,6 +238,7 @@ async fn create_user(
                 disabled: body.disabled,
             },
             Some(principal.user_id),
+            ctx.audit_context(),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(saved.into())))
@@ -276,6 +279,7 @@ async fn get_user(
 )]
 async fn update_user(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateUserBody>,
@@ -294,6 +298,7 @@ async fn update_user(
                 disabled: body.disabled,
             },
             Some(principal.user_id),
+            ctx.audit_context(),
         )
         .await?;
     Ok(Json(updated.into()))
@@ -312,6 +317,7 @@ async fn update_user(
 )]
 async fn delete_user(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -319,7 +325,7 @@ async fn delete_user(
     state
         .runtime
         .iam
-        .delete_user(UserId::new(id), Some(principal.user_id))
+        .delete_user(UserId::new(id), Some(principal.user_id), ctx.audit_context())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -335,6 +341,7 @@ async fn delete_user(
 )]
 async fn set_user_overrides(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<Uuid>,
     Json(body): Json<SetOverridesBody>,
@@ -347,6 +354,7 @@ async fn set_user_overrides(
             UserId::new(id),
             body.overrides.into_iter().map(Into::into).collect(),
             Some(principal.user_id),
+            ctx.audit_context(),
         )
         .await?;
     Ok(Json(updated.into()))
@@ -378,6 +386,7 @@ async fn list_roles(
 )]
 async fn create_role(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<SaveRoleBody>,
 ) -> Result<(StatusCode, Json<RoleResponse>), ApiError> {
@@ -392,6 +401,7 @@ async fn create_role(
                 permissions: body.permissions,
             },
             Some(principal.user_id),
+            ctx.audit_context(),
         )
         .await?;
     Ok((StatusCode::CREATED, Json(saved.into())))
@@ -408,6 +418,7 @@ async fn create_role(
 )]
 async fn update_role(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<SaveRoleBody>,
@@ -424,6 +435,7 @@ async fn update_role(
                 permissions: body.permissions,
             },
             Some(principal.user_id),
+            ctx.audit_context(),
         )
         .await?;
     Ok(Json(updated.into()))
@@ -439,6 +451,7 @@ async fn update_role(
 )]
 async fn delete_role(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -446,7 +459,7 @@ async fn delete_role(
     state
         .runtime
         .iam
-        .delete_role(RoleId::new(id), Some(principal.user_id))
+        .delete_role(RoleId::new(id), Some(principal.user_id), ctx.audit_context())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

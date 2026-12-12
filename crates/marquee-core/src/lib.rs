@@ -37,7 +37,8 @@ pub use acquisition::{
     TrackedDownloadView,
 };
 pub use auth::{
-    ALL_PERMISSIONS, ApiKeySummary, AuthMethod, AuthPrincipal, AuthService, SetupRequest,
+    ALL_PERMISSIONS, ApiKeySummary, AuditContext, AuthMethod, AuthPrincipal, AuthService,
+    SetupRequest,
 };
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -22,6 +22,7 @@ use marquee_domain::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -318,11 +319,21 @@ async fn update_library(
 )]
 async fn delete_library(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("library.delete")?;
     state.runtime.libraries.delete(LibraryId::new(id)).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.deleted",
+            None,
+            &ctx,
+            json!({ "library_id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -367,6 +378,7 @@ async fn add_root_folder(
 )]
 async fn delete_root_folder(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -376,6 +388,15 @@ async fn delete_root_folder(
         .libraries
         .delete_root_folder(RootFolderId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.root_folder_deleted",
+            None,
+            &ctx,
+            json!({ "root_folder_id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

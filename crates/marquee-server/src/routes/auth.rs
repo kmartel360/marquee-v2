@@ -816,7 +816,10 @@ async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerState>> {
+pub fn router(
+    rate_limiter: Arc<AuthRateLimiter>,
+    audit_state: Option<Arc<ServerState>>,
+) -> OpenApiRouter<Arc<ServerState>> {
     let limited = OpenApiRouter::new()
         .routes(routes!(setup))
         .routes(routes!(login))
@@ -828,7 +831,7 @@ pub fn router(rate_limiter: Arc<AuthRateLimiter>) -> OpenApiRouter<Arc<ServerSta
         .routes(routes!(oidc_callback))
         .routes(routes!(forward_auth_login))
         .route_layer(middleware::from_fn_with_state(
-            rate_limiter,
+            (rate_limiter, audit_state),
             auth_rate_limit_middleware,
         ));
 
