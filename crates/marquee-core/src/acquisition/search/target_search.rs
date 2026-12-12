@@ -1,0 +1,591 @@
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use marquee_db::entities::{
+    download_blocklist, episodes, indexer_tags, indexers, media_external_ids, media_file_episodes,
+    media_files, media_items, version_target_episodes, version_target_tags, version_targets,
+};
+use marquee_domain::parser::parse_release_name;
+use marquee_domain::quality::release_profiles::evaluate_release_profiles;
+use marquee_domain::quality::{
+    CompiledRuleset, QualityProfile, ReleaseEvaluation, ScoreContext, score_release_with_context,
+};
+use marquee_domain::{
+    DownloadProtocol, FreeleechMode, IndexerId, MediaType, QualityProfileId, TagId, VersionTargetId,
+};
+use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
+use marquee_integrations::indexers::{IndexerClient, RawRelease, SearchQueryParams};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
+
+use crate::acquisition::{AcquisitionService, classify_indexer_error};
+use crate::error::CoreError;
+
+use super::matching::{
+    ItemExternalIds, UpgradeTargetContext, evaluate_upgrade_over_target, looks_like_tv_release,
+    match_release_to_item_episodes, release_external_id_matches,
+};
+use super::{EvaluatedReleaseView, TargetSearchResult, indexer_matches_target_tags};
+
+struct TargetSearchContext {
+    target: version_targets::Model,
+    item: media_items::Model,
+    ext_ids: Vec<media_external_ids::Model>,
+    tag_ids: Vec<TagId>,
+    existing_files: Vec<media_files::Model>,
+    file_ep_map: HashMap<i64, Vec<i64>>,
+    item_episodes: Vec<episodes::Model>,
+    target_ep_mon: HashMap<i64, bool>,
+    blocklist_rows: Vec<download_blocklist::Model>,
+    eligible_indexers: Vec<indexers::Model>,
+}
+
+struct TargetEvalEnv<'a> {
+    ctx: &'a TargetSearchContext,
+    profile: Option<&'a QualityProfile>,
+    ruleset: &'a CompiledRuleset,
+    item_ext_ids: ItemExternalIds,
+    block_titles: HashSet<String>,
+    block_hashes: HashSet<String>,
+    ep_by_id: HashMap<i64, &'a episodes::Model>,
+    prefer_freeleech_map: HashMap<i64, FreeleechMode>,
+    bad_groups: Vec<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    interactive: bool,
+}
+
+impl AcquisitionService {
+    pub async fn search_target(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+        interactive: bool,
+    ) -> Result<TargetSearchResult, CoreError> {
+        let now = Utc::now();
+        let ctx = self
+            .load_target_search_context(target_id, interactive, now)
+            .await?;
+
+        let profile = match ctx.target.quality_profile_id {
+            Some(profile_id) => Some(
+                self.quality
+                    .get_domain_profile(QualityProfileId::new(profile_id))
+                    .await?,
+            ),
+            None if interactive => None,
+            None => {
+                return Err(CoreError::validation(
+                    "Target has no quality_profile_id assigned",
+                    Some("quality_profile_id"),
+                ));
+            }
+        };
+        let ruleset = self.quality.compiled_ruleset().await?;
+        let query_params = build_search_query_params(&ctx.item, &ctx.ext_ids, season, episode);
+
+        let (raw_hits, indexer_errors) = self
+            .query_eligible_indexers(&ctx.eligible_indexers, &query_params)
+            .await;
+
+        let prefer_freeleech_map: HashMap<i64, FreeleechMode> = ctx
+            .eligible_indexers
+            .iter()
+            .map(|i| {
+                (
+                    i.id,
+                    i.freeleech_mode
+                        .parse::<FreeleechMode>()
+                        .unwrap_or(FreeleechMode::None),
+                )
+            })
+            .collect();
+
+        let eval_env = TargetEvalEnv {
+            ctx: &ctx,
+            profile: profile.as_ref(),
+            ruleset: &ruleset,
+            item_ext_ids: ItemExternalIds::from_rows(&ctx.ext_ids),
+            block_titles: ctx
+                .blocklist_rows
+                .iter()
+                .map(|b| b.release_title.trim().to_ascii_lowercase())
+                .collect(),
+            block_hashes: ctx
+                .blocklist_rows
+                .iter()
+                .filter_map(|b| b.download_id.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect(),
+            ep_by_id: ctx.item_episodes.iter().map(|e| (e.id, e)).collect(),
+            prefer_freeleech_map: prefer_freeleech_map.clone(),
+            bad_groups: self.quality.active_bad_groups().await,
+            season,
+            episode,
+            interactive,
+        };
+
+        let mut evaluated = Vec::with_capacity(raw_hits.len());
+        for (idx_row, rel) in raw_hits {
+            evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
+        }
+
+        sort_evaluated_releases(&mut evaluated, &prefer_freeleech_map, season, episode);
+
+        Ok(TargetSearchResult {
+            version_target_id: target_id,
+            query_used: ctx.item.title,
+            has_quality_profile: profile.is_some(),
+            indexers_queried: ctx.eligible_indexers.len(),
+            indexer_errors,
+            releases: evaluated,
+        })
+    }
+
+    async fn load_target_search_context(
+        &self,
+        target_id: VersionTargetId,
+        interactive: bool,
+        now: DateTime<Utc>,
+    ) -> Result<TargetSearchContext, CoreError> {
+        let conn = self.db.read().conn();
+        let target = version_targets::Entity::find_by_id(target_id.as_i64())
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Version target {} not found", target_id.as_i64()))
+            })?;
+        let item = media_items::Entity::find_by_id(target.media_item_id)
+            .one(conn)
+            .await?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Media item {} not found", target.media_item_id))
+            })?;
+        let ext_ids = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::MediaItemId.eq(item.id))
+            .all(conn)
+            .await?;
+        let tag_ids = version_target_tags::Entity::find()
+            .filter(version_target_tags::Column::VersionTargetId.eq(target.id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|r| TagId::new(r.tag_id))
+            .collect::<Vec<_>>();
+        let existing_files = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.eq(target.id))
+            .all(conn)
+            .await?;
+        let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+        if !existing_files.is_empty() {
+            let fids: Vec<i64> = existing_files.iter().map(|f| f.id).collect();
+            for j in media_file_episodes::Entity::find()
+                .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
+                .all(conn)
+                .await?
+            {
+                file_ep_map
+                    .entry(j.media_file_id)
+                    .or_default()
+                    .push(j.episode_id);
+            }
+        }
+        let item_episodes = if item.media_type != "movie" {
+            episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.eq(item.id))
+                .order_by_asc(episodes::Column::SeasonNumber)
+                .order_by_asc(episodes::Column::EpisodeNumber)
+                .all(conn)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let target_ep_mon: HashMap<i64, bool> = version_target_episodes::Entity::find()
+            .filter(version_target_episodes::Column::VersionTargetId.eq(target.id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|v| (v.episode_id, v.monitored))
+            .collect();
+        let blocklist_rows = download_blocklist::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(download_blocklist::Column::MediaItemId.eq(item.id))
+                    .add(download_blocklist::Column::MediaItemId.is_null()),
+            )
+            .all(conn)
+            .await?;
+        let mut idx_q = indexers::Entity::find()
+            .filter(indexers::Column::Enabled.eq(true))
+            .order_by_asc(indexers::Column::Priority)
+            .order_by_asc(indexers::Column::Id);
+        if interactive {
+            idx_q = idx_q.filter(indexers::Column::EnableInteractiveSearch.eq(true));
+        } else {
+            idx_q = idx_q.filter(indexers::Column::EnableAutomaticSearch.eq(true));
+        }
+        let all_enabled = idx_q.all(conn).await?;
+        let mut idx_tags_map: HashMap<i64, Vec<TagId>> = HashMap::new();
+        if !all_enabled.is_empty() {
+            let idx_ids: Vec<i64> = all_enabled.iter().map(|i| i.id).collect();
+            for jt in indexer_tags::Entity::find()
+                .filter(indexer_tags::Column::IndexerId.is_in(idx_ids))
+                .all(conn)
+                .await?
+            {
+                idx_tags_map
+                    .entry(jt.indexer_id)
+                    .or_default()
+                    .push(TagId::new(jt.tag_id));
+            }
+        }
+        let eligible_indexers: Vec<indexers::Model> = all_enabled
+            .into_iter()
+            .filter(|idx| {
+                idx.backoff_until
+                    .is_none_or(|dt| dt.with_timezone(&Utc) <= now)
+            })
+            .filter(|idx| {
+                let itags = idx_tags_map
+                    .get(&idx.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                indexer_matches_target_tags(itags, &tag_ids)
+            })
+            .collect();
+
+        Ok(TargetSearchContext {
+            target,
+            item,
+            ext_ids,
+            tag_ids,
+            existing_files,
+            file_ep_map,
+            item_episodes,
+            target_ep_mon,
+            blocklist_rows,
+            eligible_indexers,
+        })
+    }
+
+    async fn query_eligible_indexers<'a>(
+        &self,
+        eligible_indexers: &'a [indexers::Model],
+        query_params: &SearchQueryParams,
+    ) -> (Vec<(&'a indexers::Model, RawRelease)>, Vec<String>) {
+        let mut raw_hits: Vec<(&'a indexers::Model, RawRelease)> = Vec::new();
+        let mut indexer_errors = Vec::new();
+
+        for idx_row in eligible_indexers {
+            let client = match self.build_indexer_adapter(idx_row) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = redact_urls_in_text(&err.to_string());
+                    self.record_indexer_outcome(
+                        idx_row.id,
+                        false,
+                        0,
+                        Some(msg.clone()),
+                        None,
+                        true,
+                    )
+                    .await;
+                    indexer_errors.push(format!("{}: {}", idx_row.name, msg));
+                    continue;
+                }
+            };
+            let started = Instant::now();
+            match client.search(query_params).await {
+                Ok(releases) => {
+                    let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                    self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
+                        .await;
+                    for rel in releases {
+                        raw_hits.push((idx_row, rel));
+                    }
+                }
+                Err(err) => {
+                    let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                    let (retry_after, is_local) = classify_indexer_error(&err);
+                    let msg = redact_urls_in_text(&err.to_string());
+                    self.record_indexer_outcome(
+                        idx_row.id,
+                        false,
+                        latency,
+                        Some(msg.clone()),
+                        retry_after,
+                        is_local,
+                    )
+                    .await;
+                    indexer_errors.push(format!("{}: {}", idx_row.name, msg));
+                }
+            }
+        }
+
+        (raw_hits, indexer_errors)
+    }
+
+    async fn evaluate_target_release(
+        &self,
+        idx_row: &indexers::Model,
+        rel: RawRelease,
+        env: &TargetEvalEnv<'_>,
+    ) -> EvaluatedReleaseView {
+        let is_blocklisted = env
+            .block_titles
+            .contains(&rel.title.trim().to_ascii_lowercase())
+            || rel
+                .info_hash
+                .as_deref()
+                .is_some_and(|h| env.block_hashes.contains(&h.trim().to_ascii_lowercase()));
+
+        let (eval, mut reasons) = if let Some(prof) = env.profile {
+            let ctx = ScoreContext {
+                size_bytes: rel.size_bytes,
+                runtime_mins: env.ctx.item.runtime_mins,
+                indexer_flags: &rel.flags,
+                original_language: env.ctx.item.original_language.as_deref(),
+                community_bad_groups: &env.bad_groups,
+                seadex_match: None,
+            };
+            let mut e = score_release_with_context(&rel.title, prof, env.ruleset, &ctx);
+            let r = std::mem::take(&mut e.rejection_reasons);
+            (e, r)
+        } else {
+            let parsed = parse_release_name(&rel.title);
+            let quality = marquee_domain::quality::resolve_quality_name(&parsed);
+            (
+                ReleaseEvaluation {
+                    raw_title: rel.title.clone(),
+                    parsed,
+                    quality,
+                    quality_rank: None,
+                    quality_allowed: true,
+                    matched_formats: Vec::new(),
+                    custom_format_score: 0,
+                    accepted: true,
+                    rejection_reasons: Vec::new(),
+                },
+                Vec::new(),
+            )
+        };
+
+        if is_blocklisted {
+            reasons.push("Release is on the download blocklist".to_string());
+        }
+        if rel.protocol == DownloadProtocol::Torrent
+            && idx_row.minimum_seeders > 0
+            && rel.seeders.unwrap_or(0) < idx_row.minimum_seeders
+        {
+            reasons.push(format!(
+                "Insufficient seeders ({} < minimum {})",
+                rel.seeders.unwrap_or(0),
+                idx_row.minimum_seeders
+            ));
+        }
+        let fl_mode = env
+            .prefer_freeleech_map
+            .get(&idx_row.id)
+            .copied()
+            .unwrap_or(FreeleechMode::None);
+        if fl_mode == FreeleechMode::Only && !rel.is_freeleech {
+            reasons.push("Indexer requires freeleech releases only".to_string());
+        }
+
+        let rp_rejections = evaluate_release_profiles(
+            &rel.title,
+            Some(IndexerId::new(idx_row.id)),
+            &env.ctx.tag_ids,
+            env.ruleset,
+        );
+        reasons.extend(rp_rejections);
+
+        if release_external_id_matches(&env.item_ext_ids, &rel) == Some(false) {
+            reasons.push("Release external ID does not match media item".to_string());
+        }
+
+        let (matched_eps, is_season_pack) = if env.ctx.item.media_type == "movie" {
+            if looks_like_tv_release(&eval.parsed, &rel.categories) {
+                reasons.push("TV/episodic release rejected for movie target".to_string());
+            }
+            (Vec::new(), false)
+        } else {
+            let (eps, sp) = match_release_to_item_episodes(
+                &env.ctx.item.media_type,
+                &eval.parsed,
+                &env.ctx.item_episodes,
+            );
+            if eps.is_empty() {
+                reasons.push("Could not match release to any known episode".to_string());
+            } else {
+                // Enforce requested season/episode scope when searching a specific season or episode
+                if let Some(req_s) = env.season {
+                    let in_scope = eps.iter().any(|eid| {
+                        env.ep_by_id.get(&eid.as_i64()).is_some_and(|e| {
+                            e.season_number == req_s
+                                && env.episode.is_none_or(|req_e| e.episode_number == req_e)
+                        })
+                    });
+                    if !in_scope {
+                        reasons.push(match env.episode {
+                            Some(req_e) => {
+                                format!("Release does not match requested S{req_s:02}E{req_e:02}")
+                            }
+                            None => format!("Release does not match requested Season {req_s}"),
+                        });
+                    }
+                }
+                if !env.interactive
+                    && !eps.iter().any(|eid| {
+                        env.ctx
+                            .target_ep_mon
+                            .get(&eid.as_i64())
+                            .copied()
+                            .unwrap_or(true)
+                    })
+                {
+                    reasons.push("Matched episode(s) are unmonitored".to_string());
+                }
+            }
+            (eps, sp)
+        };
+
+        let (upgrade_ok, is_upgrade_candidate, upgrade_reason) = if let Some(prof) = env.profile {
+            if env.ctx.item.media_type != "movie" && matched_eps.is_empty() {
+                (true, false, None)
+            } else {
+                evaluate_upgrade_over_target(
+                    &eval,
+                    &UpgradeTargetContext {
+                        matched_ep_ids: &matched_eps,
+                        existing_files: &env.ctx.existing_files,
+                        file_ep_map: &env.ctx.file_ep_map,
+                        target_ep_mon: &env.ctx.target_ep_mon,
+                        runtime_mins: env.ctx.item.runtime_mins,
+                        original_language: env.ctx.item.original_language.as_deref(),
+                        profile: prof,
+                        ruleset: env.ruleset,
+                    },
+                )
+            }
+        } else {
+            (true, false, None)
+        };
+        if !upgrade_ok && let Some(reason) = upgrade_reason {
+            reasons.push(reason);
+        }
+
+        let accepted = reasons.is_empty();
+        let download_url_redacted = redact_url_secrets(&rel.download_url);
+        if download_url_redacted != rel.download_url {
+            self.remember_grab_url(idx_row.id, &download_url_redacted, &rel.download_url)
+                .await;
+        }
+        EvaluatedReleaseView {
+            indexer_id: IndexerId::new(idx_row.id),
+            indexer_name: idx_row.name.clone(),
+            guid: rel.guid,
+            title: rel.title,
+            download_url: rel.download_url,
+            download_url_redacted,
+            info_url: rel.info_url,
+            protocol: rel.protocol,
+            size_bytes: rel.size_bytes,
+            seeders: rel.seeders,
+            leechers: rel.leechers,
+            peers: rel.peers,
+            grabs: rel.grabs,
+            info_hash: rel.info_hash,
+            published_at: rel.published_at,
+            age_hours: rel.age_hours,
+            is_freeleech: rel.is_freeleech,
+            flags: rel.flags,
+            quality: eval.quality,
+            quality_rank: eval.quality_rank,
+            matched_formats: eval.matched_formats,
+            custom_format_score: eval.custom_format_score,
+            accepted,
+            rejection_reasons: reasons,
+            is_blocklisted,
+            is_upgrade: is_upgrade_candidate,
+            matched_episode_ids: matched_eps,
+            is_season_pack,
+        }
+    }
+}
+
+fn build_search_query_params(
+    item: &media_items::Model,
+    ext_ids: &[media_external_ids::Model],
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> SearchQueryParams {
+    let mut query_params = SearchQueryParams {
+        query: Some(item.title.clone()),
+        media_type: item.media_type.parse::<MediaType>().ok(),
+        year: item.year,
+        season,
+        episode,
+        ..Default::default()
+    };
+    for ext in ext_ids {
+        match ext.provider.as_str() {
+            "tmdb_movie" | "tmdb_tv" => {
+                if let Ok(v) = ext.external_id.parse::<i32>() {
+                    query_params.tmdb_id = Some(v);
+                }
+            }
+            "tvdb" => {
+                if let Ok(v) = ext.external_id.parse::<i32>() {
+                    query_params.tvdb_id = Some(v);
+                }
+            }
+            "imdb" => {
+                query_params.imdb_id = Some(ext.external_id.clone());
+            }
+            _ => {}
+        }
+    }
+    query_params
+}
+
+fn sort_evaluated_releases(
+    evaluated: &mut [EvaluatedReleaseView],
+    prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
+    season: Option<i32>,
+    episode: Option<i32>,
+) {
+    evaluated.sort_by(|a, b| {
+        let pack_cmp = if season.is_some() && episode.is_none() {
+            b.is_season_pack.cmp(&a.is_season_pack)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        b.accepted
+            .cmp(&a.accepted)
+            .then(pack_cmp)
+            .then_with(|| {
+                a.quality_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.quality_rank.unwrap_or(usize::MAX))
+            })
+            .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
+            .then_with(|| {
+                let a_fl = prefer_freeleech_map
+                    .get(&a.indexer_id.as_i64())
+                    .copied()
+                    .unwrap_or(FreeleechMode::None)
+                    == FreeleechMode::Prefer
+                    && a.is_freeleech;
+                let b_fl = prefer_freeleech_map
+                    .get(&b.indexer_id.as_i64())
+                    .copied()
+                    .unwrap_or(FreeleechMode::None)
+                    == FreeleechMode::Prefer
+                    && b.is_freeleech;
+                b_fl.cmp(&a_fl)
+            })
+            .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
+    });
+}
